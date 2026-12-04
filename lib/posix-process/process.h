@@ -197,6 +197,18 @@ void uk_process_mmap_exec_commit(void);
 void uk_process_mmap_exec_abort(void);
 #endif
 
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
+    CONFIG_LIBPOSIX_MMAP
+/* A clone child's TID word is cleared after it is off its CPU, which may
+ * be after its process has ended or exec'd: its image is held from its
+ * exit until then.  Take the hold from the child (whose TLS a joiner may
+ * free once the word clears) before the clear; drop it after.
+ */
+int pprocess_clone_child(const struct uk_thread *t);
+void *pprocess_mmap_take(struct uk_thread *t);
+void pprocess_mmap_drop(void *hold);
+#endif
+
 /* Wake every thread of @pprocess waiting in wait(), to look again */
 void pprocess_wake_waiters(struct posix_process *pprocess);
 

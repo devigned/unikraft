@@ -174,6 +174,8 @@ static void hyperlight_report_exit(void)
 	(void)hl_hcall_int("Exited", p, 1, &out);
 }
 
+static int hyperlight_crash(void);
+
 static int hyperlight_shutdown(void)
 {
 	/*
@@ -196,6 +198,16 @@ static int hyperlight_shutdown(void)
 	 * action, in an entry that may not allow a host call, finds the transport
 	 * already abandoned or the canary already checked.
 	 */
+#if CONFIG_HYPERLIGHT_SMP
+	/* The exit report, the step state and the halt are CPU 0's.  An
+	 * AP cannot yet hand the shutdown to it: it stops the VM instead.
+	 */
+	if (unlikely(ukplat_smp_idx() != 0)) {
+		uk_pr_crit("Shutdown on CPU %u: only CPU 0 may shut down\n",
+			   ukplat_smp_idx());
+		hyperlight_crash();
+	}
+#endif /* CONFIG_HYPERLIGHT_SMP */
 	if (unlikely(!hyperlight_boot_stack_intact()))
 		hyperlight_boot_stack_crash();
 	hyperlight_report_exit();

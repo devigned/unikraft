@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 /*
- * AP entry and resume (CONFIG_HYPERLIGHT_SMP_TEST).
+ * AP entry and resume, and parking from the idle thread.
  *
  * The host enters with RSP = the start block's stack, RDI = vCPU index,
  * RSI = its argument, interrupts off, and CR4 without FSGSBASE.  Both
@@ -36,3 +36,37 @@ END(\name)
 
 AP_ENTRY hl_smp_ap_entry, 0
 AP_ENTRY hl_smp_ap_resume, 1
+
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+/*
+ * hl_smp_park_switch(saved_sp, stack, deadline_ns): save the callee-saved
+ * registers and the stack pointer in *saved_sp, then park from @stack.
+ * Interrupts are off.  The resume entry comes back through
+ * hl_smp_park_return(saved_sp), which returns from here.
+ */
+ENTRY(hl_smp_park_switch)
+	pushq	%rbp
+	pushq	%rbx
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	movq	%rsp, (%rdi)
+	movq	%rsi, %rsp
+	xorl	%ebp, %ebp
+	movq	%rdx, %rdi
+	call	hl_smp_park
+	ud2
+END(hl_smp_park_switch)
+
+ENTRY(hl_smp_park_return)
+	movq	%rdi, %rsp
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%rbx
+	popq	%rbp
+	ret
+END(hl_smp_park_return)
+#endif

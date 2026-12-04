@@ -100,11 +100,47 @@ static void exec_owner_drop(struct posix_thread *thread)
 	owner_put(owner);
 }
 
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
+    CONFIG_LIBPOSIX_MMAP
+/* The image a clone child's TID word lies in, while the child exits */
+static __uk_tls struct process_mmap_owner *release_owner;
+
+static void mmap_hold(struct uk_thread *t, struct posix_thread *thread)
+{
+	struct process_mmap_owner *owner = thread->process->mmap_owner;
+
+	if (!owner || !pprocess_clone_child(t) ||
+	    uk_thread_uktls_var(t, release_owner))
+		return;
+	uk_refcount_acquire(&owner->references);
+	uk_thread_uktls_var(t, release_owner) = owner;
+}
+
+void *pprocess_mmap_take(struct uk_thread *t)
+{
+	struct process_mmap_owner *owner = uk_thread_uktls_var(t, release_owner);
+
+	uk_thread_uktls_var(t, release_owner) = __NULL;
+	return owner;
+}
+
+void pprocess_mmap_drop(void *hold)
+{
+	owner_put(hold);
+}
+#endif
+
 static int memory_thread_exit(void *arg)
 {
 	struct posix_process_ptexit_event_data *event = arg;
+	struct posix_thread *thread;
 
-	exec_owner_drop(uk_thread_uktls_var(event->thread, pthread_self));
+	thread = uk_thread_uktls_var(event->thread, pthread_self);
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
+    CONFIG_LIBPOSIX_MMAP
+	mmap_hold(event->thread, thread);
+#endif
+	exec_owner_drop(thread);
 	return UK_EVENT_HANDLED_CONT;
 }
 

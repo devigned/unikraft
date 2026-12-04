@@ -20,6 +20,9 @@
 #include <vfscore/mount.h>
 
 #include <hyperlight/hcall.h>
+#include <hyperlight/transport.h>
+#include <uk/spinlock.h>
+#include <uk/lcpu.h>
 
 #include "hostfs.h"
 
@@ -34,26 +37,42 @@ struct hostfs_buffer {
 };
 
 static UK_LIST_HEAD(hostfs_buffers);
+/* Threads on any CPU end, and so walk the list (hostfs_thread_term()) */
+static uk_spinlock hostfs_buffers_lock = UK_SPINLOCK_INITIALIZER();
 
 __u8 *hostfs_io_acquire(void)
 {
-	struct hostfs_buffer *buf = malloc(sizeof(*buf) + hostfs_io.result_max);
+	struct hostfs_buffer *buf;
+	unsigned long irqf;
 
+	/* Host file systems are CPU 0's until they are made safe for APs */
+	if (hl_transport_barred())
+		return NULL;
+	buf = malloc(sizeof(*buf) + hostfs_io.result_max);
 	if (!buf)
 		return NULL;
 	buf->owner = uk_thread_current();
+	irqf = uk_lcpu_save_irqf();
+	uk_spin_lock(&hostfs_buffers_lock);
 	uk_list_add_tail(&buf->link, &hostfs_buffers);
+	uk_spin_unlock(&hostfs_buffers_lock);
+	uk_lcpu_restore_irqf(irqf);
 	return buf->data;
 }
 
 void hostfs_io_release(__u8 **data)
 {
 	struct hostfs_buffer *buf;
+	unsigned long irqf;
 
 	if (!*data)
 		return;
 	buf = __containerof(*data, struct hostfs_buffer, data);
+	irqf = uk_lcpu_save_irqf();
+	uk_spin_lock(&hostfs_buffers_lock);
 	uk_list_del(&buf->link);
+	uk_spin_unlock(&hostfs_buffers_lock);
+	uk_lcpu_restore_irqf(irqf);
 	free(buf);
 	*data = NULL;
 }
@@ -61,13 +80,22 @@ void hostfs_io_release(__u8 **data)
 static void hostfs_thread_term(struct uk_thread *thread)
 {
 	struct hostfs_buffer *buf, *next;
+	UK_LIST_HEAD(mine);
+	unsigned long irqf;
 
+	irqf = uk_lcpu_save_irqf();
+	uk_spin_lock(&hostfs_buffers_lock);
 	uk_list_for_each_entry_safe(buf, next, &hostfs_buffers, link) {
 		if (buf->owner == thread) {
 			uk_list_del(&buf->link);
-			free(buf);
+			uk_list_add_tail(&buf->link, &mine);
 		}
 	}
+	uk_spin_unlock(&hostfs_buffers_lock);
+	uk_lcpu_restore_irqf(irqf);
+	/* free() unlocked */
+	uk_list_for_each_entry_safe(buf, next, &mine, link)
+		free(buf);
 }
 
 UK_THREAD_INIT_PRIO_FLAGS(0, hostfs_thread_term, 0, 0);

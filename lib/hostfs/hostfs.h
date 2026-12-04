@@ -8,6 +8,7 @@
 #include <uk/list.h>
 #include <vfscore/mount.h>
 #include <vfscore/vnode.h>
+#include <hyperlight/transport.h>
 
 /*
  * Transfer sizing, set up by the first mount (hostfs_io_init):
@@ -40,7 +41,7 @@ void hostfs_io_release(__u8 **buf);
  */
 #define HOSTFS_IO_BUFFER(name) \
 	__u8 *name __attribute__((cleanup(hostfs_io_release))) = hostfs_io_acquire(); \
-	if (!name) return ENOMEM
+	if (!name) return hl_transport_barred() ? EIO : ENOMEM
 
 /*
  * The hostfs mounts, in mount order, as hostfs_vfsops registers them.

@@ -49,6 +49,15 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 				     struct uk_alloc *axusa,
 				     struct uk_alloc *tls_a);
 
+/*
+ * Make application processor @cpu's idle thread; call it on CPU 0.  The
+ * platform starts the CPU in it, current and with oncpu set.  Its first
+ * act is uk_sched_cpu_ready(@cpu).  Not for CPU 0, whose idle thread
+ * uk_schedcoop_create() makes.
+ */
+struct uk_thread *uk_schedcoop_idle_create(struct uk_sched *s,
+					   unsigned int cpu);
+
 #ifdef __cplusplus
 }
 #endif

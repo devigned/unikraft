@@ -103,13 +103,17 @@ static __ssz hl_console_write(const char *buf, __sz len, int err, int async)
 	__ssz sent = 0;
 
 #if CONFIG_HYPERLIGHT_SMP
-	/* An SMP host takes neither DebugPrint nor a call from an AP, whose
-	 * per-vCPU queue the kernel does not yet drive: such output is lost.
+	/* An SMP host takes no DebugPrint.  With HYPERLIGHT_SMP_SCHED an AP
+	 * writes through its own G2H lane; without it, its output is lost.
 	 */
 	if (ukplat_smp_idx() != 0) {
-#if CONFIG_HYPERLIGHT_SMP_TEST
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+		if (hl_hcall_ready())
+			(void)(err ? hl_call_host_write_err(buf, len) :
+				     hl_call_host_write(buf, len));
+#elif CONFIG_HYPERLIGHT_SMP_TEST
 		hl_ap_log_put(buf, len);
-#endif /* CONFIG_HYPERLIGHT_SMP_TEST */
+#endif
 		return len;
 	}
 	if (hl_transport_num_vcpus_meta() > 1) {

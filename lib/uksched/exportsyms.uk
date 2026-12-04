@@ -41,3 +41,12 @@ __uk_sched_thread_current
 sched_yield
 sched_getaffinity
 sched_setaffinity
+uk_sched_cpu_ready
+uk_sched_cpu_next
+uk_sched_cpu_nthreads
+uk_sched_ap_nthreads
+uk_sched_thread_add_cpu
+uk_sched_ctx_switch_release
+uk_sched_rq_lock
+uk_sched_cpu_parked
+uk_sched_cpu_is_ready

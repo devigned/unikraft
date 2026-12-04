@@ -99,13 +99,44 @@ static __thread uint32_t cl_uktls_magic = CL_UKTLS_SANITY_MAGIC;
  *                       int *child_tid);
  *       "
  */
+#if CONFIG_UKPLAT_SMP_SYNC
+/* lib/posix-futex: the child's TID word, cleared once @t is off its
+ * stack; only threads released through _clone_child_gc() are tracked
+ */
+void pfutex_child_track(struct uk_thread *t) __weak;
+void pfutex_child_released(struct uk_thread *t) __weak;
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
+
+/* Runs at release: the child has left its CPU for good */
 static void _clone_child_gc(struct uk_thread *t)
 {
+#if CONFIG_UKPLAT_SMP_SYNC
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+	void *hold = pprocess_mmap_take(t);
+#endif
+
+	/* Nothing in @t's TLS is touched after this: it may be the
+	 * joiner's, and freed once the TID word clears
+	 */
+	if (pfutex_child_released)
+		pfutex_child_released(t);
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+	pprocess_mmap_drop(hold);
+#endif
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 	if (t->name) {
 		free(DECONST(char *, t->name));
 		t->name = NULL;
 	}
 }
+
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
+    CONFIG_LIBPOSIX_MMAP
+int pprocess_clone_child(const struct uk_thread *t)
+{
+	return t->dtor == _clone_child_gc;
+}
+#endif
 
 /*
  * NOTE: The clone system call and the handling of the TLS
@@ -304,6 +335,10 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		ret = -ENOMEM;
 		goto err_out;
 	}
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (pfutex_child_track)
+		pfutex_child_track(child);
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 #ifdef CONFIG_LIBUKDEBUG_ENABLE_ASSERT
 	/* Sanity check that the UKTLS of the child is really a Unikraft TLS:
 	 * Do we find our magic on the TLS, is Bobo's banana there?
@@ -422,24 +457,34 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		    t, t->name ? child->name : "<unnamed>",
 		    child, child->name ? child->name : "<unnamed>", ret);
 
+	/* Threads of a process spread over the CPUs, in turn; they stay
+	 * where they start.  Any other child starts on its parent's CPU,
+	 * where it cannot run before the parent yields: a vfork() parent,
+	 * thread or not, blocks first.  clone_setup_child_ctx() reads the
+	 * choice.
+	 */
+	child->cpu = ((cl_args->flags & (CLONE_THREAD | CLONE_VFORK))
+		      == CLONE_THREAD) ? uk_sched_cpu_next() : t->cpu;
 	clone_setup_child_ctx(execenv, child, (__uptr)stack, utlsp);
 
 	uk_thread_set_runnable(child);
 
-	/* Assign the child to the scheduler */
-	ret = uk_sched_thread_add(s, child);
-	if (unlikely(ret)) {
-		uk_pr_err("Unable to add tid %d to scheduler (%d)\n",
-			  child_tid, ret);
-		goto err_free_child;
-	}
-
-	/* Can't fail past this point, update user parameters */
+	/* Update user parameters before the child can run, on another CPU
+	 * perhaps, and exit, clearing its TID.
+	 */
 	if (flags & CLONE_CHILD_SETTID)
 		*((pid_t *)cl_args->child_tid) = child_tid;
 
 	if (flags & CLONE_PARENT_SETTID)
 		*((pid_t *)cl_args->parent_tid) = child_tid;
+
+	/* Assign the child to the scheduler */
+	ret = uk_sched_thread_add_cpu(s, child, child->cpu);
+	if (unlikely(ret)) {
+		uk_pr_err("Unable to add tid %d to scheduler (%d)\n",
+			  child_tid, ret);
+		goto err_free_child;
+	}
 
 	/* Set the return value depending on whether
 	 * a thread or a process is created.

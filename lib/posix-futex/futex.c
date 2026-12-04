@@ -103,7 +103,19 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
 	struct uk_thread *current = uk_thread_current();
 	struct uk_futex f = {.uaddr = uaddr, .thread = current};
 
+	/*
+	 * Compare, enqueue and block under the list lock: a waker on
+	 * another CPU stores the word first and then takes the lock, so it
+	 * either finds us blocked in the list or we see its store.  Read
+	 * the word once first, so that any fault on it is taken unlocked.
+	 */
+	if (uk_load_n(uaddr) != val)
+		return -EAGAIN;
+	irqf = uk_lcpu_save_irqf();
+	uk_spin_lock(&futex_list_lock);
 	if (uk_load_n(uaddr) != val) {
+		uk_spin_unlock(&futex_list_lock);
+		uk_lcpu_restore_irqf(irqf);
 		uk_pr_debug("FUTEX_WAIT: Condition not met (*uaddr != %"PRIu32", uaddr: %p)\n",
 			    val, uaddr);
 		return -EAGAIN;
@@ -114,22 +126,17 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
 			val, uaddr);
 
 	/* Enqueue thread to wait list */
-	irqf = uk_lcpu_save_irqf();
-	uk_spin_lock(&futex_list_lock);
 	uk_list_add_tail(&f.list_node, &futex_list);
-	uk_spin_unlock(&futex_list_lock);
-	uk_lcpu_restore_irqf(irqf);
 
 	if (timeout) {
 		/* Block at most until `timeout` nanosecs */
-		uk_pr_debug("FUTEX_WAIT: Wait %"__PRIsnsec" nsec for wake-up\n",
-				(__snsec) (*timeout));
 		uk_thread_block_until(current, (__snsec) (*timeout));
 	} else {
 		/* Block indefinitely */
-		uk_pr_debug("FUTEX_WAIT: Wait indefinitely for wake-up\n");
 		uk_thread_block(current);
 	}
+	uk_spin_unlock(&futex_list_lock);
+	uk_lcpu_restore_irqf(irqf);
 	uk_sched_yield();
 
 	uk_pr_debug("FUTEX_WAIT: Woke up (uaddr: %p)\n", uaddr);
@@ -387,6 +394,15 @@ UK_LLSYSCALL_R_DEFINE(int, futex, uint32_t *, uaddr, int, futex_op,
  */
 static __uk_tls pid_t *child_tid_clear_ref = NULL;
 
+#if CONFIG_UKPLAT_SMP_SYNC
+/*
+ * A clone child clears its TID when it is released, not when it exits:
+ * until it has switched off its CPU it still runs on the stack that a
+ * joiner frees once the TID reads 0 (pfutex_child_released()).
+ */
+static __uk_tls int child_tid_at_release;
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
+
 /* Store reference for clearing child TID on exit */
 static int pfutex_child_cleartid(void *arg)
 {
@@ -400,17 +416,42 @@ static int pfutex_child_cleartid(void *arg)
 
 	cl_args = event_data->cl_args;
 	UK_ASSERT(cl_args);
+	child = event_data->child;
 
 	if (!(cl_args->flags & CLONE_CHILD_CLEARTID))
 		return UK_EVENT_NOT_HANDLED;
 
 	child_tid = (pid_t *)cl_args->child_tid;
-	child = event_data->child;
-
 	uk_thread_uktls_var(child, child_tid_clear_ref) = child_tid;
 
 	return UK_EVENT_HANDLED_CONT;
 }
+
+#if CONFIG_UKPLAT_SMP_SYNC
+/*
+ * Called by lib/posix-process for a clone child @t that it releases
+ * through pfutex_child_released(): its reference, from clone or from
+ * set_tid_address(), is cleared there.
+ */
+void pfutex_child_track(struct uk_thread *t)
+{
+	uk_thread_uktls_var(t, child_tid_at_release) = 1;
+}
+
+/* Called by lib/posix-process as it releases clone child @t */
+void pfutex_child_released(struct uk_thread *t)
+{
+	pid_t *ref;
+
+	if (!uk_thread_uktls_var(t, child_tid_at_release))
+		return;
+	ref = uk_thread_uktls_var(t, child_tid_clear_ref);
+	if (ref) {
+		__atomic_store_n(ref, 0, __ATOMIC_RELEASE);
+		futex_wake((uint32_t *)ref, 0);
+	}
+}
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 
 POSIX_PROCESS_CLONE_HANDLER(CLONE_CHILD_CLEARTID, pfutex_child_cleartid);
 
@@ -445,9 +486,16 @@ static int pthread_exit_handler(void *arg)
 	child = event_data->thread;
 
 	/* Clear child TID at the stored reference */
-	if (child_tid_clear_ref != NULL) {
-		*((pid_t *)child_tid_clear_ref) = 0;
-		futex_wake((uint32_t *)child_tid_clear_ref, 0);
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (uk_thread_uktls_var(child, child_tid_at_release))
+		; /* at release: pfutex_child_released() */
+	else
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
+	if (uk_thread_uktls_var(child, child_tid_clear_ref) != NULL) {
+		pid_t *ref = uk_thread_uktls_var(child, child_tid_clear_ref);
+
+		*ref = 0;
+		futex_wake((uint32_t *)ref, 0);
 	}
 
 	/* Clear this thread's entries from the list */

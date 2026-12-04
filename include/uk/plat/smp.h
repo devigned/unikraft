@@ -26,6 +26,7 @@
 #include <uk/config.h>
 #include <uk/essentials.h>
 #include <uk/arch/types.h>
+#include <uk/arch/time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +46,20 @@ __u64 ukplat_smp_online(void);
 /* See above */
 void ukplat_smp_sync(void);
 void ukplat_smp_poll(void);
+
+/*
+ * Make CPU @cpu look at its run queue: a thread was queued there.  CPU 0
+ * stops waiting for its deadline; a parked CPU comes back.
+ */
+void ukplat_smp_kick(unsigned int cpu);
+
+/*
+ * Leave the guest from an application processor until @until
+ * (monotonic ns; 0 for no deadline) or a kick.  Returns on this CPU,
+ * on the caller's stack, with its interrupt state.  It may return
+ * early.
+ */
+void ukplat_smp_idle(__nsec until);
 
 typedef __spinlock uk_smp_lock_t;
 #define UK_SMP_LOCK_INITIALIZER()	UKARCH_SPINLOCK_INITIALIZER()
@@ -73,6 +88,7 @@ static inline unsigned int ukplat_smp_count(void) { return 1; }
 static inline __u64 ukplat_smp_online(void) { return 1; }
 static inline void ukplat_smp_sync(void) {}
 static inline void ukplat_smp_poll(void) {}
+static inline void ukplat_smp_kick(unsigned int cpu __unused) {}
 
 typedef struct { } uk_smp_lock_t;
 #define UK_SMP_LOCK_INITIALIZER()	{ }

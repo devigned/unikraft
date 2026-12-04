@@ -8,14 +8,20 @@
 
 void uk_thread_wake_isr(struct uk_thread *thread)
 {
+	unsigned int cpu = thread->cpu;
 	unsigned long flags;
+	int kick = 0;
 
-	flags = uk_lcpu_save_irqf();
+	flags = uk_sched_cpu_lock(cpu);
 	if (!uk_thread_is_runnable(thread)) {
 		uk_thread_set_runnable(thread);
-		if (thread->sched)
+		if (thread->sched) {
 			uk_sched_thread_woken_isr(thread);
+			kick = uk_sched_cpu_needs_kick(cpu);
+		}
 	}
 	thread->wakeup_time = 0LL;
-	uk_lcpu_restore_irqf(flags);
+	uk_sched_cpu_unlock(cpu, flags);
+	if (kick)
+		ukplat_smp_kick(cpu);
 }

@@ -201,6 +201,93 @@ err_out:
 	return NULL;
 }
 
+#if CONFIG_UKPLAT_SMP_SYNC
+uk_smp_lock_t uk_sched_rq_lock[UK_SCHED_NCPU];
+#endif
+__u8 uk_sched_cpu_parked[UK_SCHED_NCPU];
+
+/* Guards every scheduler's thread_list */
+static uk_smp_lock_t sched_list_lock = UK_SMP_LOCK_INITIALIZER();
+static __u64 sched_cpu_ready = 1;
+static unsigned int sched_cpu_rr;
+static unsigned int sched_cpu_nthr[UK_SCHED_NCPU];
+/* The APs' together: one read is a snapshot of them all */
+static unsigned int sched_ap_nthr;
+
+static void sched_nthr_add(unsigned int cpu)
+{
+	if (cpu)
+		__atomic_fetch_add(&sched_ap_nthr, 1, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&sched_cpu_nthr[cpu], 1, __ATOMIC_RELEASE);
+}
+
+static void sched_nthr_sub(unsigned int cpu)
+{
+	__atomic_fetch_sub(&sched_cpu_nthr[cpu], 1, __ATOMIC_RELEASE);
+	/* The last AP thread gone: CPU 0 may be waiting on a far timer
+	 * with nothing else to wake it (hyperlight_step_halt())
+	 */
+	if (cpu && __atomic_sub_fetch(&sched_ap_nthr, 1, __ATOMIC_SEQ_CST) == 0)
+		ukplat_smp_kick(0);
+}
+
+static void sched_list_add(struct uk_sched *s, struct uk_thread *t)
+{
+	unsigned long flags = uk_smp_lock(&sched_list_lock);
+
+	UK_TAILQ_INSERT_TAIL(&s->thread_list, t, thread_list);
+	uk_smp_unlock(&sched_list_lock, flags);
+}
+
+static void sched_list_del(struct uk_sched *s, struct uk_thread *t)
+{
+	unsigned long flags = uk_smp_lock(&sched_list_lock);
+
+	UK_TAILQ_REMOVE(&s->thread_list, t, thread_list);
+	uk_smp_unlock(&sched_list_lock, flags);
+}
+
+void uk_sched_cpu_ready(unsigned int cpu)
+{
+	UK_ASSERT(cpu < UK_SCHED_NCPU);
+	__atomic_fetch_or(&sched_cpu_ready, 1ULL << cpu, __ATOMIC_SEQ_CST);
+}
+
+int uk_sched_cpu_is_ready(unsigned int cpu)
+{
+	UK_ASSERT(cpu < UK_SCHED_NCPU);
+	return !!(__atomic_load_n(&sched_cpu_ready, __ATOMIC_ACQUIRE) &
+		  (1ULL << cpu));
+}
+
+unsigned int uk_sched_cpu_nthreads(unsigned int cpu)
+{
+	UK_ASSERT(cpu < UK_SCHED_NCPU);
+	return __atomic_load_n(&sched_cpu_nthr[cpu], __ATOMIC_ACQUIRE);
+}
+
+unsigned int uk_sched_ap_nthreads(void)
+{
+	return __atomic_load_n(&sched_ap_nthr, __ATOMIC_ACQUIRE);
+}
+
+unsigned int uk_sched_cpu_next(void)
+{
+	__u64 ready = __atomic_load_n(&sched_cpu_ready, __ATOMIC_ACQUIRE);
+	unsigned int n, cpu, nready = 0;
+	__u64 r;
+
+	if (ready == 1)
+		return 0;
+	/* No __builtin_popcountll(): it needs libgcc without POPCNT */
+	for (r = ready; r; r &= r - 1)
+		nready++;
+	n = __atomic_fetch_add(&sched_cpu_rr, 1, __ATOMIC_RELAXED) % nready;
+	for (cpu = 0; ; cpu++)
+		if ((ready & (1ULL << cpu)) && n-- == 0)
+			return cpu;
+}
+
 int uk_sched_start(struct uk_sched *s)
 {
 	struct uk_thread *main_thread;
@@ -234,12 +321,15 @@ int uk_sched_start(struct uk_sched *s)
 	 * the thread as RUNNABLE.
 	 */
 	uk_thread_set_runnable(main_thread);
+	main_thread->cpu = 0;
+	main_thread->oncpu = 1;
 
 	/* Set main_thread as current scheduled thread */
 	uk_pcpuvar_current_set(__uk_sched_thread_current, main_thread);
 
 	/* Add main to the scheduler's thread list */
-	UK_TAILQ_INSERT_TAIL(&s->thread_list, main_thread, thread_list);
+	sched_list_add(s, main_thread);
+	sched_nthr_add(0);
 
 	/* Enable scheduler, like time slicing, etc. and notify that `s`
 	 * has an (already) scheduled thread
@@ -264,20 +354,30 @@ err_out:
 
 unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 {
-	struct uk_thread *thread, *tmp;
+	unsigned int cpu = uk_sched_cpu_idx();
+	struct uk_thread *thread;
 	unsigned int num = 0;
+	unsigned long flags;
 
 	/* A destructor that makes a thread collects them too (see
 	 * uk_sched_thread_gc_current()): not from within this walk, whose
-	 * next entry it could release
+	 * next entry it could release.  Each CPU frees only what exited
+	 * there: those threads are off its stack once it runs this.
 	 */
-	if (sched->collecting)
+	if (sched->collecting[cpu])
 		return 0;
-	sched->collecting = true;
+	sched->collecting[cpu] = true;
 
-	/* Cleanup finished threads */
-	UK_TAILQ_FOREACH_SAFE(thread, &sched->exited_threads,
-			      thread_list, tmp) {
+	for (;;) {
+		flags = uk_sched_cpu_lock(cpu);
+		thread = UK_TAILQ_FIRST(&sched->exited_threads[cpu]);
+		if (thread)
+			UK_TAILQ_REMOVE(&sched->exited_threads[cpu], thread,
+					thread_list);
+		uk_sched_cpu_unlock(cpu, flags);
+		if (!thread)
+			break;
+
 		UK_ASSERT(thread != uk_thread_current());
 		UK_ASSERT(uk_thread_is_exited(thread));
 
@@ -285,14 +385,14 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 			    sched, thread,
 			    thread->name ? thread->name : "<unnamed>");
 
-		UK_TAILQ_REMOVE(&sched->exited_threads, thread, thread_list);
 		if (thread->_gc_fn)
 			thread->_gc_fn(thread,  thread->_gc_argp);
 		uk_thread_release(thread);
+		sched_nthr_sub(cpu);
 		++num;
 	}
 
-	sched->collecting = false;
+	sched->collecting[cpu] = false;
 	return num;
 }
 
@@ -309,9 +409,102 @@ void uk_sched_thread_gc_current(void)
 	uk_lcpu_restore_irqf(flags);
 }
 
+/* Take @t off its home CPU's queues; from here nothing queues it */
+static void sched_thread_stop(struct uk_sched *s, struct uk_thread *t)
+{
+	unsigned int cpu = t->cpu;
+	unsigned long flags;
+
+	flags = uk_sched_cpu_lock(cpu);
+	uk_thread_flags_set(t, UK_THREADF_STOP);
+	s->thread_remove(s, t);
+	uk_sched_cpu_unlock(cpu, flags);
+}
+
+/*
+ * A thread counts on its CPU (uk_sched_cpu_nthreads()) until it is
+ * gone: a thread that ends itself, until that CPU has collected it.
+ */
+static void sched_thread_unlist(struct uk_sched *s, struct uk_thread *t,
+				bool uncount)
+{
+	unsigned int cpu = t->cpu;
+
+	t->sched = NULL;
+	sched_list_del(s, t);
+	if (uncount)
+		sched_nthr_sub(cpu);
+}
+
+/*
+ * The current thread ends itself.  Its CPU frees it, from another
+ * thread, once it has switched away (uk_sched_thread_gc()).
+ */
+static void __noreturn sched_thread_exit_self(struct uk_sched *sched,
+					      struct uk_thread *thread)
+{
+	unsigned int cpu = thread->cpu;
+	unsigned long flags;
+
+	if (uk_thread_in_waitq(thread))
+		uk_waitq_cancel(thread);
+	sched_thread_stop(sched, thread);
+	sched_thread_unlist(sched, thread, false);
+	/* causes calling termination table */
+	uk_thread_set_exited(thread);
+
+	uk_pr_debug("%p: thread %p (%s) on gc list\n",
+		    sched, thread, thread->name ? thread->name : "<unnamed>");
+	flags = uk_sched_cpu_lock(cpu);
+	UK_TAILQ_INSERT_TAIL(&sched->exited_threads[cpu], thread,
+			     thread_list);
+	uk_sched_cpu_unlock(cpu, flags);
+
+	/* leave this thread */
+	sched->yield(sched); /* we won't return */
+	UK_CRASH("Unexpectedly returned to exited thread %p\n", thread);
+}
+
+/*
+ * End @thread, which is not the current thread, and free it.  It may be
+ * running on its home CPU: once stopped it is never queued again, so it
+ * leaves that CPU at its next block or yield.  Wait for that before its
+ * wait ticket is cancelled (a woken thread still on its CPU unlinks the
+ * ticket itself), the termination table runs and its stack goes.
+ *
+ * The wait yields, so that the caller's own CPU goes on: a thread that
+ * another CPU ends meanwhile leaves here for good.  Two threads that end
+ * each other therefore both stop, and neither is freed.
+ */
+static void sched_thread_end_other(struct uk_sched *sched,
+				   struct uk_thread *thread)
+{
+	sched_thread_stop(sched, thread);
+
+	while (__atomic_load_n(&thread->oncpu, __ATOMIC_ACQUIRE)) {
+		ukplat_smp_poll();
+		/* An idle thread never yields: it is what runs instead */
+		if (uk_thread_current() !=
+		    uk_sched_idle_thread(sched, uk_sched_cpu_idx()))
+			uk_sched_yield();
+		uk_arch_spinwait();
+	}
+
+	/* It may have blocked once more on its way off the CPU */
+	sched_thread_stop(sched, thread);
+	if (uk_thread_in_waitq(thread))
+		uk_waitq_cancel(thread);
+	sched_thread_unlist(sched, thread, true);
+	/* causes calling termination table */
+	uk_thread_set_exited(thread);
+	/* free thread resources immediately */
+	uk_thread_release(thread);
+}
+
 void uk_sched_thread_terminate(struct uk_thread *thread)
 {
 	struct uk_sched *sched;
+	__u32 old;
 
 	UK_ASSERT(thread);
 	 /* NOTE: The following assertion can also fail on a double-termination.
@@ -327,28 +520,21 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 	uk_pr_debug("%p: thread %p (%s) terminated\n",
 		    sched, thread, thread->name ? thread->name : "<unnamed>");
 
-	if (uk_thread_in_waitq(thread))
-		uk_waitq_cancel(thread);
-	/* remove from scheduling queue */
-	uk_sched_thread_remove(thread);
-	/* causes calling termination table */
-	uk_thread_set_exited(thread);
-
+	/* One end per thread: it may end itself while another CPU ends it */
+	old = __atomic_fetch_or(&thread->flags, UK_THREADF_DYING,
+				__ATOMIC_ACQ_REL);
 	if (thread == uk_thread_current()) {
-		/* enqueue thread for garbage collecting */
-		uk_pr_debug("%p: thread %p (%s) on gc list\n",
-			    sched, thread, thread->name ?
-					   thread->name : "<unnamed>");
-		UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread,
-				     thread_list);
-
-		/* leave this thread */
-		sched->yield(sched); /* we won't return */
-		UK_CRASH("Unexpectedly returned to exited thread %p\n", thread);
-	} else {
-		/* free thread resources immediately */
-		uk_thread_release(thread);
+		if (!(old & UK_THREADF_DYING))
+			sched_thread_exit_self(sched, thread);
+		/* Another CPU ends us and waits for us to leave: block */
+		for (;;) {
+			uk_thread_block(thread);
+			sched->yield(sched);
+		}
 	}
+	if (old & UK_THREADF_DYING)
+		return;
+	sched_thread_end_other(sched, thread);
 }
 
 /* This function has the __noreturn attribute set */
@@ -377,42 +563,62 @@ void uk_sched_thread_sleep(__nsec nsec)
 	uk_sched_yield();
 }
 
-int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
+int uk_sched_thread_add_cpu(struct uk_sched *s, struct uk_thread *t,
+			    unsigned int cpu)
 {
 	unsigned long flags;
+	int kick = 0;
 	int rc;
 
 	UK_ASSERT(s);
 	UK_ASSERT(t);
 	UK_ASSERT(!t->sched);
+	UK_ASSERT(cpu < UK_SCHED_NCPU);
+	UK_ASSERT(__atomic_load_n(&sched_cpu_ready, __ATOMIC_ACQUIRE) &
+		  (1ULL << cpu));
 
-	flags = uk_lcpu_save_irqf();
-
-	rc = s->thread_add(s, t);
-	if (rc < 0)
-		goto out;
-
+	t->cpu = cpu;
+	t->oncpu = 0;
 	t->sched = s;
-	UK_TAILQ_INSERT_TAIL(&s->thread_list, t, thread_list);
-out:
-	uk_lcpu_restore_irqf(flags);
+	sched_list_add(s, t);
+	sched_nthr_add(cpu);
+
+	flags = uk_sched_cpu_lock(cpu);
+	rc = s->thread_add(s, t);
+	if (rc >= 0 && uk_thread_is_runnable(t))
+		kick = uk_sched_cpu_needs_kick(cpu);
+	uk_sched_cpu_unlock(cpu, flags);
+
+	if (rc < 0) {
+		sched_thread_unlist(s, t, true);
+		return rc;
+	}
+	if (kick)
+		ukplat_smp_kick(cpu);
 	return rc;
+}
+
+int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
+{
+	/* Kernel threads stay with the boot CPU: drivers and the
+	 * platform's host interface run there.
+	 */
+	return uk_sched_thread_add_cpu(s, t, 0);
 }
 
 int uk_sched_thread_remove(struct uk_thread *t)
 {
-	unsigned long flags;
 	struct uk_sched *s;
+	unsigned long flags;
 
 	UK_ASSERT(t);
 	UK_ASSERT(t->sched);
 
-	flags = uk_lcpu_save_irqf();
 	s = t->sched;
+	flags = uk_sched_cpu_lock(t->cpu);
 	s->thread_remove(s, t);
-	t->sched = NULL;
-	UK_TAILQ_REMOVE(&s->thread_list, t, thread_list);
-	uk_lcpu_restore_irqf(flags);
+	uk_sched_cpu_unlock(t->cpu, flags);
+	sched_thread_unlist(s, t, true);
 	return 0;
 }
 

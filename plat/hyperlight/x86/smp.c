@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 /*
  * Translation synchronisation across the vCPUs of a Hyperlight SMP
- * partition (<uk/plat/smp.h>), and the test-only AP bring-up.
+ * partition (<uk/plat/smp.h>), AP start, park and wake for the
+ * scheduler (HYPERLIGHT_SMP_SCHED), and the test-only AP bring-up.
  *
  * The host loads IA32_TSC_AUX with the vCPU index; RDTSCP reads it in
  * any context.  An AP leaves the guest only by parking (port 112) and
@@ -32,6 +33,14 @@
 #elif CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+#include <errno.h>
+#include <uk/init.h>
+#include <uk/plat/time.h>
+#include <uk/sched.h>
+#include <uk/schedcoop.h>
+#include <uk/thread.h>
+#endif
 
 #include <hyperlight/dispatch.h>
 #include <hyperlight/mem.h>
@@ -45,6 +54,8 @@
 
 #define SYNC_VECTOR		0xf2
 #define SYNC_IRQ		(SYNC_VECTOR - 32)
+#define WAKE_VECTOR		0xf3
+#define WAKE_IRQ		(WAKE_VECTOR - 32)
 
 #define XAPIC_EOI		0xfee000b0UL
 #define CR4_PGE			(1UL << 7)
@@ -228,8 +239,16 @@ static int smp_ipi_handler(void *data)
 {
 	struct uk_lcpu_except_irq_ctx *ctx = data;
 	unsigned int me;
+	unsigned long irq = uk_lcpu_except_irq_ctx_get_irq(ctx);
 
-	if (uk_lcpu_except_irq_ctx_get_irq(ctx) != SYNC_IRQ)
+	/* A wake only brings a parked AP back (ukplat_smp_idle()); its
+	 * idle thread then looks at the run queue.
+	 */
+	if (irq == WAKE_IRQ) {
+		*(volatile __u32 *)XAPIC_EOI = 0;
+		return UK_EVENT_HANDLED;
+	}
+	if (irq != SYNC_IRQ)
 		return UK_EVENT_NOT_HANDLED;
 
 	me = ukplat_smp_idx();
@@ -268,29 +287,18 @@ void __noreturn hl_smp_park(__u64 deadline_ns)
 
 int hl_smp_aps_started;
 
-/* ── Test-only AP bring-up ─────────────────────────────────────── */
-
-#if CONFIG_HYPERLIGHT_SMP_TEST
-#define AP_STACK_SIZE		(16 * 4096)
-
-struct ap_job {
-	hl_smp_fn_t fn;
-	void *arg;
-	void *vas;
-	void *tls;
-	__u32 started;
-};
-
-static struct ap_job ap_job[MAXCPU];
-static __u8 ap_stack[MAXCPU][AP_STACK_SIZE] __align(64);
-
+#if CONFIG_HYPERLIGHT_SMP_TEST || CONFIG_HYPERLIGHT_SMP_SCHED
 extern char hl_smp_ap_entry[], hl_smp_ap_resume[];
 
 void __noreturn hl_smp_ap_main(__u64 id, __u64 arg __unused, __u64 resumed);
 
-void __noreturn hl_smp_ap_main(__u64 id, __u64 arg __unused, __u64 resumed)
+/*
+ * What every AP entry does, cold or resumed: the host sets up nothing
+ * but RIP, RSP, RDI and RSI (smp_entry.S), so the CPU state the kernel
+ * depends on is set here, then the AP rejoins translation sync.
+ */
+static void ap_setup(__u64 id, __u64 resumed, void *vas, __uptr tlsp)
 {
-	struct ap_job *job = &ap_job[id];
 	__u64 cr4, xcr0;
 	int rc;
 
@@ -314,7 +322,7 @@ void __noreturn hl_smp_ap_main(__u64 id, __u64 arg __unused, __u64 resumed)
 	}
 
 	/* Library code (e.g. the syscall shim) uses __thread variables */
-	ukarch_tls_set(job->tls);
+	uk_lcpu_tlsp_set(tlsp);
 
 	__atomic_fetch_or(&smp_online, 1ULL << id, __ATOMIC_SEQ_CST);
 	/* An IPI taken while parking left its flag set; with it set, no
@@ -323,15 +331,207 @@ void __noreturn hl_smp_ap_main(__u64 id, __u64 arg __unused, __u64 resumed)
 	 */
 	__atomic_store_n(&smp_cpu[id].pending, 0, __ATOMIC_SEQ_CST);
 #if CONFIG_LIBUKVMEM
-	rc = uk_vas_set_active(job->vas);
+	rc = uk_vas_set_active(vas);
 #else
-	rc = uk_paging_pt_set_active(job->vas);
+	rc = uk_paging_pt_set_active(vas);
 #endif
 	if (unlikely(rc))
 		UK_CRASH("AP %lu cannot load its tables: %d\n",
 			 (unsigned long)id, rc);
 	/* The CR3 write above discarded everything: take what is current */
 	ukplat_smp_poll();
+}
+
+static void *ap_current_vas(void)
+{
+#if CONFIG_LIBUKVMEM
+	return uk_vas_get_active();
+#else
+	return uk_paging_pt_get_active();
+#endif
+}
+
+/* Fill AP @id's start block and start it on @stack_top */
+static void ap_kick_off(unsigned int id, volatile __u64 *blk, void *stack_top)
+{
+	uk_pcpuvar_lval(id, uk_pcpuvar_cpu_idx) = id;
+	uk_pcpuvar_lval(id, uk_pcpuvar_cpu_id) = id;
+	uk_pcpuvar_lval(id, uk_lcpus).state = UK_LCPU_STATE_INIT;
+
+	__atomic_store_n(&hl_smp_aps_started, 1, __ATOMIC_RELAXED);
+	blk[0] = (__u64)hl_smp_ap_entry;
+	blk[1] = (__u64)hl_smp_ap_resume;
+	blk[2] = (__u64)stack_top;
+	blk[3] = 0;		/* GS base: set by the entry */
+	blk[4] = 0;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	hyperlight_out32(PORT_START_VCPU, id);
+}
+#endif /* CONFIG_HYPERLIGHT_SMP_TEST || CONFIG_HYPERLIGHT_SMP_SCHED */
+
+/* Nothing in sched_have_pending_events (x86/time.c) but a flag that
+ * CPU 0's idle wait polls.
+ */
+extern unsigned long sched_have_pending_events;
+
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+/* ── AP scheduling ─────────────────────────────────────────────── */
+
+/*
+ * Each AP runs its own cooperative scheduler queue (ukschedcoop).  It
+ * starts in its idle thread.  The idle thread parks the AP when it has
+ * nothing to run: it saves its callee-saved registers and stack pointer
+ * here, and leaves the guest from the boot stack, which the host hands
+ * back at the resume entry.  The resume path restores the CPU state and
+ * returns into the idle thread where it parked.
+ */
+#define AP_BOOT_STACK_SIZE	(4 * 4096)
+
+struct ap_cpu {
+	struct uk_thread *idle;
+	void *vas;
+	__u64 saved_sp;		/* the idle thread's, while parked */
+	__u32 started;
+} __align(64);
+
+static struct ap_cpu ap_cpu[MAXCPU];
+static __u8 ap_boot_stack[MAXCPU][AP_BOOT_STACK_SIZE] __align(64);
+
+/* smp_entry.S */
+void hl_smp_park_switch(__u64 *saved_sp, void *stack, __u64 deadline_ns);
+void __noreturn hl_smp_park_return(__u64 saved_sp);
+
+void __noreturn hl_smp_ap_main(__u64 id, __u64 arg __unused, __u64 resumed)
+{
+	struct ap_cpu *ap = &ap_cpu[id];
+	struct uk_thread *idle = ap->idle;
+
+	/* The idle thread is the only one that parks */
+	ap_setup(id, resumed, ap->vas, idle->tlsp);
+	uk_lcpu_set_auxsp(idle->auxsp);
+	if (resumed) {
+		UK_ASSERT(uk_thread_current() == idle);
+		hl_smp_park_return(ap->saved_sp);
+	}
+
+	/* First run: become the idle thread.  Its stack is fresh, so the
+	 * boot stack is free from here on, for parking.
+	 */
+	uk_pcpuvar_current_set(__uk_sched_thread_current, idle);
+	idle->oncpu = 1;
+	__atomic_store_n(&ap->started, 1, __ATOMIC_RELEASE);
+	uk_lcpu_enable_irq();
+	ukarch_ctx_jump(&idle->ctx);
+}
+
+void ukplat_smp_idle(__nsec until)
+{
+	unsigned int me = ukplat_smp_idx();
+	unsigned long flags;
+	__nsec now;
+	__u64 rel = 0;
+
+	UK_ASSERT(me != 0 && ap_cpu[me].idle == uk_thread_current());
+	flags = uk_lcpu_save_irqf();
+	if (until) {
+		now = ukplat_monotonic_clock();
+		if (until <= now) {
+			uk_lcpu_restore_irqf(flags);
+			return;
+		}
+		rel = until - now;
+	}
+	hl_smp_park_switch(&ap_cpu[me].saved_sp,
+			   &ap_boot_stack[me][AP_BOOT_STACK_SIZE], rel);
+	/* Back with interrupts off; a wake pending in the LAPIC is taken
+	 * here, and its handler issues the EOI.
+	 */
+	uk_lcpu_restore_irqf(flags);
+}
+
+void ukplat_smp_kick(unsigned int cpu)
+{
+	if (cpu == 0) {
+		__atomic_fetch_or(&sched_have_pending_events, 1,
+				  __ATOMIC_SEQ_CST);
+		return;
+	}
+	/* The host latches the wake: a park after it returns at once */
+	if (cpu < MAXCPU && __atomic_load_n(&ap_cpu[cpu].started,
+					    __ATOMIC_ACQUIRE))
+		smp_send_ipi(cpu, WAKE_VECTOR);
+}
+
+/*
+ * Start every AP in its idle thread.  After the yield thread
+ * (step.c), so the pump is in place when the APs take threads.
+ */
+static int hl_smp_sched_start(struct uk_init_ctx *ictx __unused)
+{
+	struct uk_sched *s = uk_sched_current();
+	unsigned int id, n = ukplat_smp_count();
+	volatile __u64 *blk;
+
+	if (n < 2)
+		return 0;
+	UK_ASSERT(s && ukplat_smp_idx() == 0);
+	for (id = 1; id < n; id++) {
+		blk = hl_transport_start_block(id);
+		if (!blk)
+			return -EINVAL;
+		ap_cpu[id].idle = uk_schedcoop_idle_create(s, id);
+		if (!ap_cpu[id].idle)
+			return -ENOMEM;
+		ap_cpu[id].vas = ap_current_vas();
+		ap_kick_off(id, blk, &ap_boot_stack[id][AP_BOOT_STACK_SIZE]);
+		/* Its idle thread marks it ready: then it takes threads */
+		while (!uk_sched_cpu_is_ready(id)) {
+			ukplat_smp_poll();
+			__asm__ __volatile__("pause" ::: "memory");
+		}
+	}
+	uk_pr_info("smp: %u CPUs scheduling\n", n);
+	return 0;
+}
+uk_late_initcall(hl_smp_sched_start, 0x0);
+
+#else /* !CONFIG_HYPERLIGHT_SMP_SCHED */
+
+/* No threads run on an AP: only CPU 0 is ever kicked, and no AP idles */
+void ukplat_smp_kick(unsigned int cpu)
+{
+	if (cpu == 0)
+		__atomic_fetch_or(&sched_have_pending_events, 1,
+				  __ATOMIC_SEQ_CST);
+}
+
+void ukplat_smp_idle(__nsec until __unused)
+{
+	UK_BUG();
+}
+#endif /* !CONFIG_HYPERLIGHT_SMP_SCHED */
+
+/* ── Test-only AP bring-up ─────────────────────────────────────── */
+
+#if CONFIG_HYPERLIGHT_SMP_TEST
+#define AP_STACK_SIZE		(16 * 4096)
+
+struct ap_job {
+	hl_smp_fn_t fn;
+	void *arg;
+	void *vas;
+	void *tls;
+	__u32 started;
+};
+
+static struct ap_job ap_job[MAXCPU];
+static __u8 ap_stack[MAXCPU][AP_STACK_SIZE] __align(64);
+
+void __noreturn hl_smp_ap_main(__u64 id, __u64 arg __unused, __u64 resumed)
+{
+	struct ap_job *job = &ap_job[id];
+
+	ap_setup(id, resumed, job->vas, ukarch_tls_tlsp(job->tls));
 	if (!resumed)
 		__atomic_store_n(&job->started, 1, __ATOMIC_RELEASE);
 
@@ -358,23 +558,8 @@ int hl_smp_start(unsigned int id, hl_smp_fn_t fn, void *arg)
 	}
 	ap_job[id].fn = fn;
 	ap_job[id].arg = arg;
-#if CONFIG_LIBUKVMEM
-	ap_job[id].vas = uk_vas_get_active();
-#else
-	ap_job[id].vas = uk_paging_pt_get_active();
-#endif
-	uk_pcpuvar_lval(id, uk_pcpuvar_cpu_idx) = id;
-	uk_pcpuvar_lval(id, uk_pcpuvar_cpu_id) = id;
-	uk_pcpuvar_lval(id, uk_lcpus).state = UK_LCPU_STATE_INIT;
-
-	__atomic_store_n(&hl_smp_aps_started, 1, __ATOMIC_RELAXED);
-	blk[0] = (__u64)hl_smp_ap_entry;
-	blk[1] = (__u64)hl_smp_ap_resume;
-	blk[2] = (__u64)&ap_stack[id][AP_STACK_SIZE];
-	blk[3] = 0;		/* GS base: set by the entry */
-	blk[4] = 0;
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	hyperlight_out32(PORT_START_VCPU, id);
+	ap_job[id].vas = ap_current_vas();
+	ap_kick_off(id, blk, &ap_stack[id][AP_STACK_SIZE]);
 
 	while (!__atomic_load_n(&ap_job[id].started, __ATOMIC_ACQUIRE)) {
 		ukplat_smp_poll();

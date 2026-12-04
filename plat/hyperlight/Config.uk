@@ -71,9 +71,21 @@ config HYPERLIGHT_SMP
 	  FEATURE_SMP fresh boot only: no snapshot of a running SMP
 	  guest.  Locks the frame allocator, the heap and the page tables,
 	  and synchronises translations across vCPUs on every unmap or
-	  downgrade.  File mappings are refused.  The vCPUs other than
-	  the first are started and parked by the program; there is no
-	  scheduler on them.  See plat/hyperlight/SMP.md.
+	  downgrade.  File mappings are refused.  With
+	  HYPERLIGHT_SMP_SCHED each vCPU runs its own scheduler queue.
+	  See plat/hyperlight/SMP.md.
+
+config HYPERLIGHT_SMP_SCHED
+	bool "Schedule threads on every vCPU"
+	default y
+	depends on HYPERLIGHT_SMP && LIBUKSCHEDCOOP && !HYPERLIGHT_SMP_TEST
+	help
+	  Start each AP in an idle thread of its own cooperative run
+	  queue, and place new threads of a process on the vCPUs in turn.
+	  A thread stays on its vCPU; there is no stealing.  An idle AP
+	  leaves the guest until a wake or its next timer.  An AP may
+	  make generic host calls on its own G2H ring; the BSP keeps H2G,
+	  stdin, files and sockets.
 
 config HYPERLIGHT_SMP_TEST
 	bool "Test-only AP bring-up"
@@ -81,7 +93,8 @@ config HYPERLIGHT_SMP_TEST
 	depends on HYPERLIGHT_SMP
 	help
 	  Provide hl_smp_start(), which starts an AP on one function, for
-	  the kernel's own multi-vCPU tests.  Not a scheduler.
+	  the kernel's own multi-vCPU tests.  Not a scheduler; excludes
+	  HYPERLIGHT_SMP_SCHED.
 
 config HYPERLIGHT_STEP
 	bool

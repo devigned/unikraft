@@ -30,6 +30,7 @@
 #include <stdio.h>
 
 #include <hyperlight/hcall.h>
+#include <hyperlight/transport.h>
 
 /*
  * Transfer buffers, sized from the host's G2H pool (hl_hcall_max_payload)
@@ -343,6 +344,9 @@ static int hostsock_check_ready(int host_fd, int events)
 	req[5] = (events >> 8) & 0xFF;
 	req[6] = 0;
 	req[7] = 0;
+	/* Sockets are the BSP's until they are made safe for APs. */
+	if (hl_transport_barred())
+		return 0;
 
 	struct hl_param p[2];
 
@@ -752,6 +756,8 @@ hostsock_sendto(posix_sock *sock, const void *buf, size_t len,
 		int flags __unused,
 		const struct sockaddr *dest_addr, socklen_t addrlen)
 {
+	if (hl_transport_barred())
+		return -EIO;
 	if (sock_dead(sock))
 		return -EPIPE;
 
@@ -900,6 +906,8 @@ hostsock_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 static ssize_t
 hostsock_write(posix_sock *sock, const struct iovec *iov, size_t iovcnt)
 {
+	if (hl_transport_barred())
+		return -EIO;
 	if (sock_dead(sock))
 		return -EPIPE;
 
@@ -971,6 +979,13 @@ hostsock_close(posix_sock *sock)
 	struct hostsock *hs = hs_of(sock);
 	int fd = hs->state == HS_DEAD ? -1 : hs->host_fd;
 
+	/* An AP may not touch the socket list or the host, and the
+	 * socket goes whatever close returns: CPU 0 would then scan freed
+	 * memory.  Stop instead.
+	 */
+	if (hl_transport_barred())
+		UK_CRASH("hostsock: close on CPU %u: sockets are CPU 0's\n",
+			 ukplat_smp_idx());
 	/* No guest resource or list entry may outlive a cancelled close. */
 	hs_free(hs);
 	return fd < 0 ? 0 : hc_close(fd);

@@ -2,9 +2,10 @@
 /*
  * Hyperlight SMP: parking an AP, and the test-only bring-up.
  *
- * There is no scheduler on the APs, and no per-vCPU transport: an AP
- * makes no host call and prints nothing.  CONFIG_HYPERLIGHT_SMP_TEST
- * starts an AP on one function, for the kernel's own tests.
+ * With CONFIG_HYPERLIGHT_SMP_SCHED the platform starts every AP in
+ * the scheduler itself (ukplat_smp_kick, ukplat_smp_idle).
+ * CONFIG_HYPERLIGHT_SMP_TEST instead starts an AP on one function,
+ * for the kernel's own tests.  See plat/hyperlight/SMP.md.
  */
 #ifndef __HYPERLIGHT_SMP_H__
 #define __HYPERLIGHT_SMP_H__

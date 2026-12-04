@@ -8,6 +8,8 @@
 #include <uk/process.h>
 #include <uk/arch/ctx.h>
 #include <uk/lcpu.h>
+#include <uk/pcpuvar.h>
+#include <uk/sched.h>
 
 void clone_setup_child_ctx(struct ukarch_execenv *pexecenv,
 			   struct uk_thread *child, __uptr sp, __uptr tlsp)
@@ -48,6 +50,15 @@ void clone_setup_child_ctx(struct ukarch_execenv *pexecenv,
 
 	/* Use parent's userland gsbase */
 	gsbase = uk_lcpu_sysctx_get(pexecenv->sysctx, GSBASE);
+#if CONFIG_UKPLAT_SMP_SYNC
+	/* An SMP partition has no SYSCALL entry: every caller is the
+	 * kernel's, and its GS base is its CPU's per-CPU base.  A child
+	 * placed on another CPU takes that CPU's.
+	 */
+	if (child->cpu != uk_sched_cpu_idx())
+		gsbase += ((__sz)_uk_pcpuvar_tmpl_size_ptr) *
+			  ((__s64)child->cpu - (__s64)uk_sched_cpu_idx());
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 	uk_lcpu_sysctx_set(cexecenv->sysctx, GSBASE, gsbase);
 
 	/* tlsp 0: uk_clone chose the parent's TLS (see there) */

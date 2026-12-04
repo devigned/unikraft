@@ -22,6 +22,7 @@
 #include <uk/sched.h>
 #include <uk/sched_impl.h>
 #include <uk/thread.h>
+#include <uk/plat/smp.h>
 #if CONFIG_LIBDEVFS
 #include <vfscore/uio.h>
 #include <devfs/device.h>
@@ -1184,8 +1185,14 @@ static int hl_io_int(const char *name, const struct hl_param *params,
 {
 	__u8 bytes[4];
 	__u64 len;
-	int error = hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes), &len, socket);
+	int error;
 
+	/* Host file systems, sockets and their state are the BSP's until
+	 * they are made safe for APs.
+	 */
+	if (hl_transport_barred())
+		return -EIO;
+	error = hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes), &len, socket);
 	if (error == EAGAIN)
 		return hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
 	if (error)
@@ -1201,8 +1208,11 @@ static int hl_io_vecbytes(const char *name, const struct hl_param *params,
 			 int nparams, void *out, __sz cap, __sz *len, int socket)
 {
 	__u64 completed;
-	int error = hl_io_try_batch(name, params, nparams, out, cap, &completed, socket);
+	int error;
 
+	if (hl_transport_barred())
+		return -EIO;
+	error = hl_io_try_batch(name, params, nparams, out, cap, &completed, socket);
 	if (error == EAGAIN)
 		return hl_hcall_vecbytes(name, params, nparams, out, cap, len) < 0 ? -EIO : 0;
 	if (error)
@@ -1465,6 +1475,28 @@ int hyperlight_step_halt(__nsec wakeup_time)
 	 */
 	if (hl_transport_barred())
 		return 1;
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	/* A halt hands the vCPU back and freezes the APs with it.  While
+	 * an AP has threads, CPU 0 waits in the guest instead: the step
+	 * does not end until they are gone.
+	 */
+	if (uk_sched_ap_nthreads())
+		return 0;
+	/* The last AP thread may have woken one here as it went: its
+	 * kick is set before the count falls.  Let the idle loop run that
+	 * thread first.  A timed wait's busy loop takes the kick itself;
+	 * an untimed one has none, so take it here.
+	 */
+	{
+		extern unsigned long sched_have_pending_events;
+
+		if (wakeup_time ? __atomic_load_n(&sched_have_pending_events,
+						  __ATOMIC_SEQ_CST)
+				: __atomic_exchange_n(&sched_have_pending_events,
+						      0, __ATOMIC_SEQ_CST))
+			return 0;
+	}
+#endif
 #if CONFIG_LIBDEVFS
 	/* Immediate network replies make threads runnable again. Let the
 	 * existing idle loop schedule them before declaring the VM blocked.
