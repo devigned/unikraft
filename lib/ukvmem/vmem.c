@@ -29,6 +29,19 @@
 static struct uk_vas *pinned_vas;
 #endif
 
+#ifdef HL_PRIVATE_BOUNDED_PARK
+#if !CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST || \
+	CONFIG_LIBUKVMEM_DEFAULT_BASE != 0x1000000000ULL || \
+	CONFIG_LIBUKBOOT_HEAP_BASE != 0x400000000ULL || \
+	defined(CONFIG_LIBUKVMEM_ANON_BASE) || defined(CONFIG_LIBUKVMEM_STACK_BASE)
+#error "Bounded rampark requires the private fixture layout"
+#endif
+/* Each window spans one x86 leaf table's VA coverage. No pre-mapping. */
+#define PARK_ANON_BASE	CONFIG_LIBUKVMEM_DEFAULT_BASE
+#define PARK_WINDOW_LEN	0x200000ULL
+#define PARK_STACK_BASE	(PARK_ANON_BASE + PARK_WINDOW_LEN)
+#endif
+
 #ifdef CONFIG_UKPLAT_SMP_SYNC
 /* Active virtual address space, one per CPU */
 static struct uk_vas *vmem_active_vas_cpu[CONFIG_UKPLAT_CPU_MAXCOUNT];
@@ -826,18 +839,42 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 		/* Select the first virtual address range starting at the
 		 * mapping base that can accommodate the requested VMA.
 		 */
+#ifdef HL_PRIVATE_BOUNDED_PARK
+		if (ops == &uk_vma_stack_ops)
+			base = PARK_STACK_BASE;
+		else if (ops == &uk_vma_anon_ops)
+			base = PARK_ANON_BASE;
+		else
+			return -ENOTSUP;
+#else
 		base = (ops->get_base) ? ops->get_base(vas, args, flags) :
 					 vas->vma_base;
+#endif
 
 		va = vmem_first_fit(vas, base, UK_PAGING_PAGE_Lx_SIZE(algn_lvl),
 				    len);
 		if (unlikely(va == UK_PAGING_VADDR_INV))
 			return -ENOMEM;
+#ifdef HL_PRIVATE_BOUNDED_PARK
+		if (len > PARK_WINDOW_LEN || va < base ||
+		    va - base > PARK_WINDOW_LEN - len)
+			return -ENOMEM;
+#endif
 #ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
 		if (hl_pin_refuses(va, len))
 			return -EPERM;
 #endif
 	} else {
+#ifdef HL_PRIVATE_BOUNDED_PARK
+		/* The only fixed mapping needed is the initial kernel heap.
+		 * No replacements, extensions or fixed neighbors to merge.
+		 */
+		if (va != CONFIG_LIBUKBOOT_HEAP_BASE ||
+		    len > PARK_ANON_BASE - va || ops != &uk_vma_anon_ops ||
+		    (flags & UK_VMA_MAP_REPLACE) ||
+		    !uk_list_empty(&vas->vma_list))
+			return -EPERM;
+#endif
 		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl)))
 			return -EINVAL;
 

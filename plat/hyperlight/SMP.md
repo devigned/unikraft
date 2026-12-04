@@ -308,12 +308,32 @@ state. The guest's idle flag is not evidence of retirement.
 
 The fixed `rampark_sites` object labels six worker locations for bounded
 translation checks: the gates, heap array, stack carry, TLS subtotal,
-thread object and last byte of the auxiliary stack. Require all six
-translations before the next call; do not read through these addresses.
+thread object and last byte of the auxiliary stack. Without bounded
+placement, only the gates, heap array and thread have an independently
+bounded VA window. Do not translate the other labels in that build.
 The worker's stack is not the park continuation:
 `ap_cpu[1].saved_sp` belongs to the idle thread. The second call must
 wake the worker, which computes 167 from TLS, stack and heap; the BSP
 requires exactly one completion before `Exited(0)`.
+
+To bound the other labels, build `WP08_CASE=rampark WP08_BOUNDED_PARK=y`
+in a separate directory. This variant uses the same workload and root.
+Under the VAS lock, first-fit must place the entire mapping in one of
+two fixed virtual windows (end exclusive):
+
+| Mapping | VA window | Continuation labels |
+|---|---|---|
+| Anonymous | `0x1000000000` to `0x1000200000` | musl worker stack and TLS |
+| Guarded stack | `0x1000200000` to `0x1000400000` | worker auxiliary stack and AP idle stack |
+
+Each window spans one x86 leaf table's VA range. These are allocation
+limits, not measured addresses or new backing. Stack guards count against
+the limit. Exhaustion fails instead of spilling; the only explicit map
+permitted is the non-replacing kernel heap at startup. For pairing, pin
+the new ELF, verify the linked mapper (not just its compile flags), and
+check each typed address against its window *before* translating it. Use
+only the fixed metadata fields; never read the translation targets. A
+successful translation witnesses the start byte, not an entire object.
 
 This sequence does not change generations. A new entry would need the
 BSP dispatch stack and logical yield thread, plus the AP resume entry
