@@ -356,16 +356,23 @@ static struct uk_vma *vmem_vma_try_merge(struct uk_vma *vma)
 	return vmem_vma_try_merge_with_prev(vma);
 }
 
-int uk_vma_set_name(struct uk_vas *vas, __vaddr_t vaddr, const char *name)
+int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
+		  const struct uk_vma_ops *ops, const char *name)
 {
 	struct uk_vma *vma;
 	int rc = 0;
+
+	UK_ASSERT(ops);
+	UK_ASSERT(!ops->new && !ops->destroy);
 
 	vmem_lock(vas);
 	vma = vmem_vma_find(vas, vaddr, 0);
 	if (unlikely(!vma || vma->start != vaddr))
 		rc = -ENOENT;
 	else {
+		/* Neither type keeps state of its own in the VMA */
+		UK_ASSERT(!vma->ops->new && !vma->ops->destroy);
+		vma->ops = ops;
 		vma->name = name;
 		vmem_vma_try_merge(vma);
 	}

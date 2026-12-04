@@ -487,14 +487,18 @@ void uk_vas_destroy(struct uk_vas *vas);
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
 
 /**
- * Renames the VMA that starts at @vaddr and lets it merge with its
- * neighbors.  A VMA named with a pointer no other VMA uses stays whole
- * until renamed, so it can be changed or unmapped without a split.
+ * Gives the VMA that starts at @vaddr new operations and a new name, and
+ * lets it merge with its neighbors.  A VMA named with a pointer no other
+ * VMA uses stays whole until retyped, so it can be populated, changed or
+ * unmapped without a split.  Neither the old nor the new operations may
+ * keep state in the VMA (no new or destroy operation); the pages already
+ * mapped stay as they are.
  *
  * @return
  *   0 on success, -ENOENT if no VMA starts at @vaddr
  */
-int uk_vma_set_name(struct uk_vas *vas, __vaddr_t vaddr, const char *name);
+int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
+		  const struct uk_vma_ops *ops, const char *name);
 
 /**
  * Locks @vas against changes from other CPUs, so that a VMA uk_vma_find()

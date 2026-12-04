@@ -147,13 +147,20 @@ guest program its own SYSCALL MSRs, as before.
 The ELF loader maps segments privately from the file.  With this option
 a private file `mmap()` is a copy.  The regular, readable file is first
 read into a kernel buffer through one held reference, with no VMA lock
-held.  Then, with the space locked, anonymous memory is mapped, every
-page is backed (or the call fails with `ENOMEM`), the buffer is copied
-in, and the requested protection is applied.  Later changes to the file
-are not seen.  Whole pages past its end read as zeros instead of raising
-`SIGBUS`.  `MADV_DONTNEED` zeros the copy instead of reloading the file.
-A `MAP_FIXED` that fails after replacing a mapping leaves the range
-unmapped.  Non-regular files are refused (`ENODEV`), as are shared file
+held.  Then, with the space locked (page faults take the same lock), a
+VMA with the requested protection is mapped and every page is backed, or
+the call fails with `ENOMEM` and the VMA and its frames are released.
+Each frame is filled from the buffer, the rest zeroed, through a kernel
+alias before its page is mapped, and the VMA then becomes ordinary
+anonymous memory.  Later changes to the file are not seen.  Whole pages
+past its end read as zeros instead of raising `SIGBUS`.
+`MADV_DONTNEED` zeros the copy instead of reloading the file.  A
+`MAP_FIXED` that fails after replacing a mapping leaves the range
+unmapped.  Every new translation exposes a fully initialized page with
+its final protection, but publication is per page: a vCPU may use a
+page already mapped before a later one fails and the range is rolled
+back, and may use a replaced translation until the shootdown.
+Non-regular files are refused (`ENODEV`), as are shared file
 mappings.  A caller's address must lie between the VMEM base
 (`LIBUKVMEM_DEFAULT_BASE`) and the top of the lower canonical half: the
 host's identity-mapped pages below the heap and the scratch alias have
@@ -164,10 +171,7 @@ window a hint is ignored and `MAP_FIXED` fails with `ENOMEM`.  Anonymous
 `PROT_NONE` file mappings are refused (`ENOTSUP`): the pages are
 populated, and a present page stays readable.  Inside the window a
 `MAP_FIXED` still replaces whatever VMA it covers, kernel stacks
-included, as anonymous `MAP_FIXED` does.  Until the call returns, other
-vCPUs touching the range may see zeros, a partial copy or a writable
-page; the loader maps a fresh range, but `execve()` does not stop the
-caller's other threads, so this holds only if none touches it.
+included, as anonymous `MAP_FIXED` does.
 
 ## Limits
 

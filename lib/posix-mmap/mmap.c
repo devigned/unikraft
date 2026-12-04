@@ -76,7 +76,9 @@ static inline unsigned long prot_to_attr(int prot)
 #include <uk/alloc.h>
 #include <uk/assert.h>
 #include <uk/falloc.h>
+#include <uk/paging.h>
 #include <uk/posix-fdio.h>
+#include <uk/vmem/vma_ops.h>
 #if CONFIG_LIBVFSCORE
 #include <vfscore/dentry.h>
 #include <vfscore/fs.h>
@@ -625,26 +627,92 @@ out:
 }
 
 /* Names a copy's VMA until it is complete.  No other VMA has this name,
- * so the new VMA merges with no neighbor: changing its protection or
- * unmapping it after a failure needs no split, and so cannot fail.
+ * so the new VMA merges with no neighbor: unmapping it after a failure
+ * needs no split, and so cannot fail.
  */
 static const char mmap_copy_staging[] = "mmap private copy";
 
+/* The copy being populated.  Only set while the space is locked, which the
+ * page fault handler takes as well, so no fault sees it half set.
+ */
+static struct {
+	__vaddr_t start;
+	const char *buf;
+	size_t n;
+} mmap_copy_src;
+
+/* Supplies a frame for the copy's VMA, filled from the buffer (the rest
+ * zeroed) through a kernel alias before the populate installs the PTE, so
+ * no page of the mapping is ever visible unfilled, nor with any protection
+ * but its own.
+ */
+static int mmap_copy_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
+{
+	struct uk_pagetable * const pt = vma->vas->pt;
+	unsigned long pages = fault->len / UK_PAGING_PAGE_SIZE;
+	__paddr_t paddr = UK_PAGING_PADDR_ANY;
+	size_t off, cp = 0;
+	__vaddr_t kva;
+	int rc;
+
+	UK_ASSERT(vma->name == mmap_copy_staging);
+	UK_ASSERT(mmap_copy_src.start == vma->start);
+	UK_ASSERT(fault->vbase >= vma->start &&
+		  fault->len <= vma->end - fault->vbase);
+	UK_ASSERT(fault->type & UK_VMA_FAULT_NONPRESENT);
+
+	rc = pt->fa->falloc(pt->fa, &paddr, pages, FALLOC_FLAG_ALIGNED);
+	if (unlikely(rc))
+		return rc;
+
+	kva = uk_paging_page_kmap(pt, paddr, pages, 0);
+	if (unlikely(kva == UK_PAGING_VADDR_INV)) {
+		pt->fa->ffree(pt->fa, paddr, pages);
+		return -ENOMEM;
+	}
+	off = fault->vbase - vma->start;
+	if (off < mmap_copy_src.n)
+		cp = MIN(mmap_copy_src.n - off, fault->len);
+	if (cp)
+		memcpy((void *)kva, mmap_copy_src.buf + off, cp);
+	memset((char *)kva + cp, 0, fault->len - cp);
+	uk_paging_page_kunmap(pt, kva, pages, 0);
+
+	fault->paddr = paddr;
+	return 0;
+}
+
+/* The anonymous operations, but for the fault: only the populate faults
+ * on this type, as the space stays locked until the VMA is retyped
+ * anonymous.  No get_base: the copy is placed from the VMEM base.
+ */
+static const struct uk_vma_ops mmap_copy_ops = {
+	.get_base	= __NULL,
+	.new		= __NULL,
+	.destroy	= __NULL,
+	.fault		= mmap_copy_fault,
+	.unmap		= uk_vma_op_unmap,
+	.split		= __NULL,
+	.merge		= __NULL,
+	.set_attr	= uk_vma_op_set_attr,
+	.advise		= uk_vma_op_advise,
+};
+
 /* A private file mapping, made as a copy: the file is read into a kernel
- * buffer first (reading may sleep, so no VMA lock is held), and only then,
- * with the space locked, is anonymous memory mapped, backed in full, filled
- * from the buffer and given the protection asked for.  Nothing else in the
- * space changes in between, and the kernel copy takes no page fault.  The
- * file is read once, so later changes to it are not seen (POSIX leaves that
- * unspecified for MAP_PRIVATE); whole pages past its end read as zeros
- * instead of raising SIGBUS; and the memory is anonymous, so MADV_DONTNEED
- * zeros it instead of reloading the file.  Shared mappings are refused.
+ * buffer first (reading may sleep, so no VMA lock is held).  Then, with the
+ * space locked, a VMA with the protection asked for is mapped and backed in
+ * full, each frame filled from the buffer before its page is mapped, and
+ * the VMA becomes anonymous memory.  The file is read once, so later
+ * changes to it are not seen (POSIX leaves that unspecified for
+ * MAP_PRIVATE); whole pages past its end read as zeros instead of raising
+ * SIGBUS; and the memory is anonymous, so MADV_DONTNEED zeros it instead
+ * of reloading the file.  Shared mappings are refused.
  */
 static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				int fd, off_t offset)
 {
 	struct uk_vas *vas = uk_vas_get_active();
-	unsigned long rw = prot_to_attr(PROT_READ | PROT_WRITE);
+	unsigned long attr = prot_to_attr(prot);
 	int exact = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
 	int replace = (flags & MAP_FIXED) && !(flags & MAP_FIXED_NOREPLACE);
 	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
@@ -699,40 +767,41 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 		if (unlikely(rc && rc != -ENOENT))
 			goto out;
 	}
-	rc = uk_vma_map_owned(vas, &vaddr, len, rw, 0, mmap_copy_staging,
-			      &uk_vma_anon_ops, NULL, MMAP_OWNER());
+	rc = uk_vma_map_owned(vas, &vaddr, len, attr, 0, mmap_copy_staging,
+			      &mmap_copy_ops, NULL, MMAP_OWNER());
 	/* A hint may land anywhere; MAP_FIXED(_NOREPLACE) may not */
 	if (unlikely(rc && !exact && vaddr != UK_PAGING_VADDR_ANY)) {
 		vaddr = UK_PAGING_VADDR_ANY;
-		rc = uk_vma_map_owned(vas, &vaddr, len, rw, 0,
-				      mmap_copy_staging, &uk_vma_anon_ops,
+		rc = uk_vma_map_owned(vas, &vaddr, len, attr, 0,
+				      mmap_copy_staging, &mmap_copy_ops,
 				      NULL, MMAP_OWNER());
 	}
 	if (unlikely(rc))
 		goto out;
 
-	/* Back every page now or fail: unlike MAP_POPULATE, not best effort */
+	/* Back every page now or fail (unlike MAP_POPULATE, not best effort),
+	 * each filled by mmap_copy_fault() before it is mapped
+	 */
+	mmap_copy_src.start = vaddr;
+	mmap_copy_src.buf = buf;
+	mmap_copy_src.n = n;
 	rc = uk_vma_advise(vas, vaddr, len, UK_VMA_ADV_WILLNEED,
 			   UK_VMA_FLAG_STRICT_VMA_CHECK);
+	mmap_copy_src.start = 0;
+	mmap_copy_src.buf = NULL;
+	mmap_copy_src.n = 0;
 	if (unlikely(rc))
 		goto err_unmap;
 
-	if (n)
-		memcpy((void *)vaddr, buf, n);
-
-	if (prot != (PROT_READ | PROT_WRITE)) {
-		rc = uk_vma_set_attr(vas, vaddr, len, prot_to_attr(prot),
-				     UK_VMA_FLAG_STRICT_VMA_CHECK);
-		if (unlikely(rc))
-			goto err_unmap;
-	}
-	rc = uk_vma_set_name(vas, vaddr, NULL);
+	rc = uk_vma_retype(vas, vaddr, &uk_vma_anon_ops, NULL);
 	UK_ASSERT(rc == 0);
 	*addr = (void *)vaddr;
 	goto out;
 
 err_unmap:
-	/* The whole, unmerged VMA: no split, so this cannot fail */
+	/* The whole, unmerged VMA: no split, so this cannot fail.  It frees
+	 * the frames the populate mapped.
+	 */
 	uk_vma_unmap(vas, vaddr, len, 0);
 out:
 	uk_vas_unlock(vas);
