@@ -7,6 +7,7 @@ uk_sched_thread_create_fn2
 uk_sched_thread_add
 uk_sched_thread_remove
 uk_sched_thread_terminate
+uk_sched_reaper_start
 uk_sched_thread_sleep
 uk_sched_thread_exit
 uk_sched_thread_exit2
@@ -32,10 +33,13 @@ uk_thread_create_fn1
 uk_thread_create_fn2
 uk_thread_set_exited
 uk_thread_release
+uk_thread_get
+uk_thread_put
 uk_thread_block_until
 uk_thread_block_timeout
 uk_thread_block
 uk_thread_wake
+uk_thread_wake_count
 uk_thread_wake_isr
 __uk_sched_thread_current
 sched_yield

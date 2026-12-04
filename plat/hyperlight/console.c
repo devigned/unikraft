@@ -75,15 +75,13 @@ static void hl_ap_log_flush(void)
 	unsigned long f;
 	__sz n;
 
-	if (!__atomic_load_n(&hl_ap_log_len, __ATOMIC_RELAXED))
-		return;
 	f = uk_smp_lock(&hl_ap_log_lock);
 	n = hl_ap_log_len;
 	for (__sz i = 0; i < n; i++)
 		out[i] = hl_ap_log[i];
 	hl_ap_log_len = 0;
 	uk_smp_unlock(&hl_ap_log_lock, f);
-	if (hl_hcall_ready())
+	if (n && hl_hcall_ready())
 		(void)hl_call_host_write_err(out, n);
 }
 
@@ -217,14 +215,15 @@ static void hyperlight_console_log_filter_refresh(void)
 		return;
 	req &= ~HL_LOG_FILTER_PENDING;
 	if (req <= HL_LOG_FILTER_MAX)
-		log_filter = req;
+		__atomic_store_n(&log_filter, req, __ATOMIC_RELEASE);
 	*slot = 0;
 }
 
 /* The filter level a message of ukprint level @lvl needs, and its level
  * in the host's log
  */
-static void hyperlight_console_log_level(int lvl, __u64 *needs, __u8 *level)
+static void hyperlight_console_log_level(int lvl, __u64 filter, __u64 *needs,
+					 __u8 *level)
 {
 	/* GuestLogData's levels, by filter level: 1 error ... 5 trace */
 	static const __u8 at_filter[] = {
@@ -237,7 +236,7 @@ static void hyperlight_console_log_level(int lvl, __u64 *needs, __u8 *level)
 		/* "Print always": at any level but off, as the most verbose
 		 * the host takes, which its own filter lets through
 		 */
-		*needs = 1, *level = at_filter[log_filter];
+		*needs = 1, *level = at_filter[filter];
 		break;
 	case UK_PRINT_KLVL_ERR:
 		*needs = 1, *level = HL_LOG_ERROR;
@@ -262,13 +261,15 @@ static void hyperlight_console_log_level(int lvl, __u64 *needs, __u8 *level)
 static int hyperlight_console_log(struct uk_console *dev __unused,
 				  const struct uk_console_log_msg *msg)
 {
-	__u64 needs;
+	__u64 needs, filter;
 	__u8 level;
 
 	/* The slot is there from entry, the transport or not */
-	hyperlight_console_log_filter_refresh();
-	hyperlight_console_log_level(msg->level, &needs, &level);
-	if (log_filter < needs)
+	if (!ukplat_smp_idx())
+		hyperlight_console_log_filter_refresh();
+	filter = __atomic_load_n(&log_filter, __ATOMIC_ACQUIRE);
+	hyperlight_console_log_level(msg->level, filter, &needs, &level);
+	if (filter < needs)
 		return 0;
 	return hl_hcall_log(level, msg->libname ? msg->libname : "",
 			    msg->srcname ? msg->srcname : "", msg->srcline,

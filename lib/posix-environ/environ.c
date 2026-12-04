@@ -10,6 +10,10 @@
 #include <string.h>
 #include "environ.h"
 
+#if CONFIG_LIBUKLOCK_MUTEX
+struct uk_mutex uk_env_lock = UK_MUTEX_INITIALIZER(uk_env_lock);
+#endif
+
 #define LIBPOSIX_ENVIRON_ENV_VAR(x)		e##x
 
 #define DECLARE_LIBPOSIX_ENVIRON_ENV_VAR(x)			\

@@ -132,6 +132,7 @@ int uk_swrand_init(struct uk_random_driver **drv)
 int __check_result uk_swrand_reseed(void)
 {
 	__u32 seedv[CHACHA20_SEED_WORDS];
+	unsigned long flags;
 	int ret;
 
 	if (unlikely(!ctx.driver))
@@ -149,35 +150,38 @@ int __check_result uk_swrand_reseed(void)
 		return ret;
 	}
 
+	uk_spin_lock_irqsave(&ctx.lock, flags);
 	chacha_init(&ctx.chacha, seedv, iv, 0);
+	uk_spin_unlock_irqrestore(&ctx.lock, flags);
 
 	return 0;
 }
 
 int __check_result uk_swrand_randr(__u32 *val)
 {
+	unsigned long flags;
 	int ret;
 
 	if (unlikely(!ctx.driver))
 		return -ENODEV;
 
-	uk_spin_lock(&ctx.lock);
-
 	/* Depending on the implementation of chacha_rand32()
 	 * this may skip the last block, which we favor over
 	 * increasing implementation complexity.
 	 */
-	if (chacha_counter(&ctx.chacha) == CHACHA_COUNTER_MAX) {
+	for (;;) {
+		uk_spin_lock_irqsave(&ctx.lock, flags);
+		if (chacha_counter(&ctx.chacha) != CHACHA_COUNTER_MAX)
+			break;
+		uk_spin_unlock_irqrestore(&ctx.lock, flags);
 		ret = uk_swrand_reseed();
-		if (unlikely(ret)) {
-			uk_spin_unlock(&ctx.lock);
+		if (unlikely(ret))
 			return ret;
-		}
 	}
 
 	*val = chacha_rand32(&ctx.chacha);
 
-	uk_spin_unlock(&ctx.lock);
+	uk_spin_unlock_irqrestore(&ctx.lock, flags);
 
 	return 0;
 }

@@ -87,6 +87,12 @@ struct uk_thread {
 
 	unsigned int cpu;		/**< Home CPU; fixed once added */
 	__u32 oncpu;			/**< Running, or still on its stack */
+	unsigned int refs;		/**< Storage references, including owner */
+	unsigned int poll_wakes;	/**< Waiters this thread made runnable via poll */
+#if CONFIG_UKPLAT_SMP_SYNC
+	struct uk_thread *reap_next;
+	__u64 reap_ticket;
+#endif
 };
 
 UK_TAILQ_HEAD(uk_thread_list, struct uk_thread);
@@ -194,6 +200,9 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
 #define UK_THREADF_INSQ       (0x200)
 /* Termination claimed: by the thread itself or by another */
 #define UK_THREADF_DYING      (0x400)
+/* No member of the native root's POSIX thread group can use its TCB. */
+#define UK_THREADF_GROUP_DEAD (0x800)
+#define UK_THREADF_HCALL_INTERRUPT (0x1000)
 
 /*
  * Flags change atomically: other CPUs, and the thread's own, set and
@@ -706,10 +715,14 @@ struct uk_thread *uk_thread_create_fn2(struct uk_alloc *a,
 				       uk_thread_dtor_t dtor);
 
 void uk_thread_release(struct uk_thread *t);
+/* Pin storage, not execution. Take only from an already live reference. */
+void uk_thread_get(struct uk_thread *t);
+void uk_thread_put(struct uk_thread *t);
 void uk_thread_block_until(struct uk_thread *thread, __snsec until);
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec);
 void uk_thread_block(struct uk_thread *thread);
 void uk_thread_wake(struct uk_thread *thread);
+int uk_thread_wake_count(struct uk_thread *thread);
 
 /**
  * Set the wakeup timer state for thread `t`.

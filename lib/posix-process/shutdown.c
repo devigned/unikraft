@@ -19,17 +19,64 @@
 #include "process.h"
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
-static inline void force_kill(struct posix_process *pproc)
+#include <uk/sched.h>
+
+static void force_kill_all(void)
 {
-	UK_ASSERT(pproc);
-
-	if (pproc->state != POSIX_PROCESS_RUNNING)
-		return;
-
-	/* Execute the exit part to let libraries clean up, but
-	 * don't bother with releasing; we're going down anyway.
+	/* A vfork child may sleep indefinitely on its parent's stack.
+	 * End borrowers first; never wait for one in PID order, nor
+	 * free its lender's stack before it has stopped.
 	 */
-	pprocess_exit(pproc, POSIX_PROCESS_KILLED, SIGKILL);
+	pprocess_close_admission();
+	for (;;) {
+		struct posix_process *p, *victim = NULL;
+		unsigned long flags = uk_smp_lock(&tid_lock);
+		bool live = false;
+		bool creating = false;
+
+		for (pid_t pid = 1; pid < TIDMAP_SIZE; pid++)
+			if ((p = pid_process[pid]) &&
+			    __atomic_load_n(&p->creators, __ATOMIC_ACQUIRE)) {
+				creating = true;
+				break;
+			}
+		if (creating) {
+			uk_smp_unlock(&tid_lock, flags);
+			uk_sched_yield();
+			continue;
+		}
+		for (pid_t pid = 1; pid < TIDMAP_SIZE; pid++) {
+			struct posix_thread *t;
+			bool lends = false;
+
+			p = pid_process[pid];
+			if (!p || p->state != POSIX_PROCESS_RUNNING)
+				continue;
+			live = true;
+			uk_list_for_each_entry(t, &p->threads, thread_list_entry) {
+				struct posix_thread *c = t->vfork_child;
+
+				if (!c)
+					continue;
+				lends = true;
+				break;
+			}
+			if (!lends && !p->exiting && !p->exit_pending) {
+				pprocess_get(p);
+				victim = p;
+				break;
+			}
+		}
+		uk_smp_unlock(&tid_lock, flags);
+		if (!live)
+			return;
+		if (victim) {
+			pprocess_exit(victim, POSIX_PROCESS_KILLED, SIGKILL);
+			pprocess_put(victim);
+		} else {
+			uk_sched_yield();
+		}
+	}
 }
 
 /* We can enter this path if UK_PID_INIT returns, or
@@ -43,7 +90,6 @@ static inline void force_kill(struct posix_process *pproc)
 static void pprocess_system_shutdown(struct uk_term_ctx *ctx __unused)
 {
 	struct posix_process *pproc_init;
-	struct posix_process *pproc;
 	int rc;
 
 	pproc_init = pid2pprocess(UK_PID_INIT);
@@ -70,8 +116,7 @@ static void pprocess_system_shutdown(struct uk_term_ctx *ctx __unused)
 		ctx->exit_code = pproc_init->exit_status;
 	}
 
-	uk_pprocess_foreach(pproc)
-		force_kill(pproc);
+	force_kill_all();
 }
 #else /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 /* With signals not enabled, if the application did not return
@@ -82,7 +127,6 @@ static void pprocess_system_shutdown(struct uk_term_ctx *ctx __unused)
 static void pprocess_system_shutdown(struct uk_term_ctx *ctx)
 {
 	struct posix_process *pproc_init;
-	struct posix_process *pproc;
 
 	pproc_init = pid2pprocess(UK_PID_INIT);
 
@@ -104,8 +148,7 @@ static void pprocess_system_shutdown(struct uk_term_ctx *ctx)
 			ctx->exit_code = pproc_init->exit_status;
 	}
 
-	uk_pprocess_foreach(pproc)
-		force_kill(pproc);
+	force_kill_all();
 }
 #endif /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 #else /* !CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */

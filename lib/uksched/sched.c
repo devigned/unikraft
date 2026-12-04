@@ -472,9 +472,8 @@ static void __noreturn sched_thread_exit_self(struct uk_sched *sched,
  * wait ticket is cancelled (a woken thread still on its CPU unlinks the
  * ticket itself), the termination table runs and its stack goes.
  *
- * The wait yields, so that the caller's own CPU goes on: a thread that
- * another CPU ends meanwhile leaves here for good.  Two threads that end
- * each other therefore both stop, and neither is freed.
+ * On SMP a scheduler-owned worker completes remote requests. The
+ * requester may itself be stopped before this operation completes.
  */
 static void sched_thread_end_other(struct uk_sched *sched,
 				   struct uk_thread *thread)
@@ -484,7 +483,7 @@ static void sched_thread_end_other(struct uk_sched *sched,
 	while (__atomic_load_n(&thread->oncpu, __ATOMIC_ACQUIRE)) {
 		ukplat_smp_poll();
 		/* An idle thread never yields: it is what runs instead */
-		if (uk_thread_current() !=
+		if (!uk_lcpu_irqs_disabled() && uk_thread_current() !=
 		    uk_sched_idle_thread(sched, uk_sched_cpu_idx()))
 			uk_sched_yield();
 		uk_arch_spinwait();
@@ -501,28 +500,78 @@ static void sched_thread_end_other(struct uk_sched *sched,
 	uk_thread_release(thread);
 }
 
+#if CONFIG_UKPLAT_SMP_SYNC
+static uk_smp_lock_t reap_lock = UK_SMP_LOCK_INITIALIZER();
+static struct uk_thread *reaper, *reap_head, **reap_tail = &reap_head;
+static __u64 reap_issued, reap_done;
+
+static void __noreturn sched_reaper(void)
+{
+	for (;;) {
+		unsigned long flags = uk_smp_lock(&reap_lock);
+		struct uk_thread *t = reap_head;
+		__u64 ticket;
+
+		if (!t) {
+			uk_thread_block(uk_thread_current());
+			uk_smp_unlock(&reap_lock, flags);
+			uk_sched_yield();
+			continue;
+		}
+		ticket = t->reap_ticket;
+		reap_head = t->reap_next;
+		if (!reap_head)
+			reap_tail = &reap_head;
+		uk_smp_unlock(&reap_lock, flags);
+		sched_thread_end_other(t->sched, t);
+		__atomic_store_n(&reap_done, ticket, __ATOMIC_RELEASE);
+	}
+}
+
+int uk_sched_reaper_start(struct uk_sched *s)
+{
+	reaper = uk_sched_thread_create_fn0(s, sched_reaper, 0, 0,
+					   false, false, "reaper", NULL, NULL);
+	return reaper ? 0 : -ENOMEM;
+}
+
+static void sched_reap_remote(struct uk_sched *s, struct uk_thread *t)
+{
+	unsigned long flags;
+	__u64 ticket;
+
+	sched_thread_stop(s, t);
+	flags = uk_smp_lock(&reap_lock);
+	ticket = t->reap_ticket = ++reap_issued;
+	*reap_tail = t;
+	reap_tail = &t->reap_next;
+	uk_smp_unlock(&reap_lock, flags);
+	uk_thread_wake(reaper);
+	/* No pointer into a caller or victim survives this yield. */
+	while (__atomic_load_n(&reap_done, __ATOMIC_ACQUIRE) < ticket) {
+		if (!uk_lcpu_irqs_disabled())
+			uk_sched_yield();
+		else {
+			ukplat_smp_poll();
+			uk_arch_spinwait();
+		}
+	}
+}
+#endif
+
 void uk_sched_thread_terminate(struct uk_thread *thread)
 {
 	struct uk_sched *sched;
 	__u32 old;
 
 	UK_ASSERT(thread);
-	 /* NOTE: The following assertion can also fail on a double-termination.
-	  *       This can happen when the thread was already put on the
-	  *       exited_thread list and waits for getting garbage collected.
-	  *       Double-termination can be avoided by testing for the exited
-	  *       flag.
-	  */
-	UK_ASSERT(thread->sched);
-
-	sched = thread->sched;
-
-	uk_pr_debug("%p: thread %p (%s) terminated\n",
-		    sched, thread, thread->name ? thread->name : "<unnamed>");
-
 	/* One end per thread: it may end itself while another CPU ends it */
 	old = __atomic_fetch_or(&thread->flags, UK_THREADF_DYING,
 				__ATOMIC_ACQ_REL);
+	if ((old & UK_THREADF_DYING) && thread != uk_thread_current())
+		return;
+	sched = thread->sched;
+	UK_ASSERT(sched);
 	if (thread == uk_thread_current()) {
 		if (!(old & UK_THREADF_DYING))
 			sched_thread_exit_self(sched, thread);
@@ -532,8 +581,13 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 			sched->yield(sched);
 		}
 	}
-	if (old & UK_THREADF_DYING)
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (reaper && uk_thread_current() != reaper &&
+	    (uk_sched_cpu_idx() || !uk_lcpu_irqs_disabled())) {
+		sched_reap_remote(sched, thread);
 		return;
+	}
+#endif
 	sched_thread_end_other(sched, thread);
 }
 

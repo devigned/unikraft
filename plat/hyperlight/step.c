@@ -20,6 +20,9 @@
 #include <uk/lcpu.h>
 #include <uk/print.h>
 #include <uk/sched.h>
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+#include <uk/schedcoop.h>
+#endif
 #include <uk/sched_impl.h>
 #include <uk/thread.h>
 #include <uk/plat/smp.h>
@@ -580,8 +583,16 @@ static void hl_async_cancel(__u64 id)
 /* A killed thread must never receive a reply into its released stack. */
 static void hl_async_thread_term(struct uk_thread *thread)
 {
-	struct hl_async_wait *w = hl_async_waiters, *next;
+	struct hl_async_wait *w, *next;
 
+	if (thread->cpu)
+		return; /* AP threads never submit a BSP batch. */
+	if (hl_transport_barred()) {
+		/* An unrun thread can be released on its creator. */
+		UK_ASSERT(!thread->oncpu && !thread->sched);
+		return;
+	}
+	w = hl_async_waiters;
 	while (w) {
 		next = w->next;
 		if (w->thread == thread) {
@@ -755,14 +766,19 @@ static int hl_async_await(struct hl_async_wait *wait, __u64 *len)
 	int error;
 
 	while (!wait->done) {
-		if (!wait->uninterruptible && uk_thread_is_interrupted(wait->thread)) {
+		uk_thread_block(wait->thread);
+		if (!wait->uninterruptible &&
+		    (uk_thread_is_interrupted(wait->thread) ||
+		     (__atomic_fetch_and(&wait->thread->flags,
+					 ~UK_THREADF_HCALL_INTERRUPT,
+					 __ATOMIC_ACQ_REL) & UK_THREADF_HCALL_INTERRUPT))) {
+			uk_thread_wake(wait->thread);
 			if (wait->must_submit && wait->queued_len)
 				hl_async_flush();
 			hl_async_cancel(wait->id);
 			hl_async_remove(wait);
 			return EINTR;
 		}
-		uk_thread_block(wait->thread);
 		uk_sched_yield();
 	}
 	*len = wait->len;
@@ -1136,23 +1152,9 @@ devfs_initcall(hlcall_register);
 void hl_hcall_interrupt_thread(struct uk_thread *thread)
 {
 #if CONFIG_LIBDEVFS
-	struct hl_async_wait *wait;
-
-	/* The waiter list is the BSP's */
-	if (hl_transport_barred())
-		return;
-	for (wait = hl_async_waiters; wait; wait = wait->next) {
-		if (wait->thread != thread || wait->done)
-			continue;
-		if (wait->queued_len)
-			hl_async_unqueue(wait);
-		hl_async_cancel(wait->id);
-		wait->id = 0;
-		wait->error = EINTR;
-		wait->len = 0;
-		wait->done = 1;
-		uk_thread_wake(thread);
-	}
+	/* Cancellation runs on the waiter, never on a remote AP. */
+	uk_thread_flags_set(thread, UK_THREADF_HCALL_INTERRUPT);
+	uk_thread_wake(thread);
 #else
 	(void)thread;
 #endif
@@ -1190,8 +1192,12 @@ static int hl_io_int(const char *name, const struct hl_param *params,
 	/* Host file systems, sockets and their state are the BSP's until
 	 * they are made safe for APs.
 	 */
-	if (hl_transport_barred())
+	if (hl_transport_barred()) {
+		if (socket)
+			return hl_hcall_int(name, params, nparams, out) < 0 ?
+				-EIO : 0;
 		return -EIO;
+	}
 	error = hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes), &len, socket);
 	if (error == EAGAIN)
 		return hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
@@ -1210,8 +1216,12 @@ static int hl_io_vecbytes(const char *name, const struct hl_param *params,
 	__u64 completed;
 	int error;
 
-	if (hl_transport_barred())
+	if (hl_transport_barred()) {
+		if (socket)
+			return hl_hcall_vecbytes(name, params, nparams, out,
+						 cap, len) < 0 ? -EIO : 0;
 		return -EIO;
+	}
 	error = hl_io_try_batch(name, params, nparams, out, cap, &completed, socket);
 	if (error == EAGAIN)
 		return hl_hcall_vecbytes(name, params, nparams, out, cap, len) < 0 ? -EIO : 0;
@@ -1475,34 +1485,32 @@ int hyperlight_step_halt(__nsec wakeup_time)
 	 */
 	if (hl_transport_barred())
 		return 1;
-#if CONFIG_HYPERLIGHT_SMP_SCHED
-	/* A halt hands the vCPU back and freezes the APs with it.  While
-	 * an AP has threads, CPU 0 waits in the guest instead: the step
-	 * does not end until they are gone.
-	 */
-	if (uk_sched_ap_nthreads())
-		return 0;
-	/* The last AP thread may have woken one here as it went: its
-	 * kick is set before the count falls.  Let the idle loop run that
-	 * thread first.  A timed wait's busy loop takes the kick itself;
-	 * an untimed one has none, so take it here.
-	 */
-	{
-		extern unsigned long sched_have_pending_events;
-
-		if (wakeup_time ? __atomic_load_n(&sched_have_pending_events,
-						  __ATOMIC_SEQ_CST)
-				: __atomic_exchange_n(&sched_have_pending_events,
-						      0, __ATOMIC_SEQ_CST))
-			return 0;
-	}
-#endif
 #if CONFIG_LIBDEVFS
 	/* Immediate network replies make threads runnable again. Let the
 	 * existing idle loop schedule them before declaring the VM blocked.
 	 */
 	if (!hl_async_can_yield() && hl_async_flush())
 		return 1;
+#endif
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	if (ukplat_smp_count() > 1 && (hl_pump_active || !hyperlight_booted())) {
+#if CONFIG_LIBHOSTSOCK && !CONFIG_LIBDEVFS
+		int rc = hostsock_rescan_events();
+
+		if (rc < 0)
+			UK_CRASH("hostsock: readiness scan failed (%d)\n", rc);
+		if (rc)
+			return 1;
+#endif
+	}
+	if (ukplat_smp_count() > 1 &&
+	    ((hl_pump_active && cur == hl_pump_idle) ||
+	     (!hyperlight_booted() && hl_yield_thread &&
+	      !uk_thread_is_runnable(hl_yield_thread))) &&
+	    !uk_schedcoop_hold_idle(uk_sched_current(), &wakeup_time)) {
+		ukplat_smp_poll();
+		return 1;
+	}
 #endif
 	/* A pump is driving the scheduler and its idle thread reached a
 	 * halt: the run queue has drained.  Record the deadline and hand
@@ -1559,6 +1567,9 @@ void hyperlight_step_pump(const __u8 *fc, __u64 fc_len,
 		return;
 	}
 
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	uk_schedcoop_release_idle();
+#endif
 	if (hl_pc_name_is(call, hl_async_step_fn_name)) {
 #if CONFIG_LIBDEVFS
 		if (hl_async_step(call) < 0) {

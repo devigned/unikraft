@@ -24,6 +24,7 @@ int unsetenv(const char *name)
 		errno = EINVAL;
 		return -1;
 	}
+	env_lock();
 	if (__environ) {
 		char **e = __environ, **eo = e;
 		for (; *e; e++)
@@ -35,5 +36,6 @@ int unsetenv(const char *name)
 				eo++;
 		if (eo != e) *eo = 0;
 	}
+	env_unlock();
 	return 0;
 }

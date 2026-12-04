@@ -176,14 +176,15 @@ hostfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 	 * as inode number since hostfs has no real inodes. */
 	static uint64_t next_ino = 1;
 
-	if (vfscore_vget(dvp->v_mount, next_ino++, &vp)) {
+	if (vfscore_vget(dvp->v_mount,
+			 __atomic_fetch_add(&next_ino, 1, __ATOMIC_RELAXED), &vp)) {
 		/* found in cache — reuse */
 		*vpp = vp;
 		if (vp->v_data)
 			free(np);
 		else
 			vp->v_data = np;
-		vp->v_type = np->hf_type;
+		vp->v_type = is_dir ? VDIR : VREG;
 		vp->v_mode = mode;
 		vp->v_size = size;
 		return 0;

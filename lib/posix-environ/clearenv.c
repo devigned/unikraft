@@ -17,8 +17,12 @@
 
 int clearenv()
 {
-	char **e = __environ;
+	char **e;
+
+	env_lock();
+	e = __environ;
 	__environ = 0;
 	if (e) while (*e) __env_rm_add(*e++, 0);
+	env_unlock();
 	return 0;
 }

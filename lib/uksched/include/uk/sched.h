@@ -140,6 +140,9 @@ unsigned int uk_sched_cpu_nthreads(unsigned int cpu);
 
 /* Live threads on all APs together, in one read */
 unsigned int uk_sched_ap_nthreads(void);
+#if CONFIG_UKPLAT_SMP_SYNC
+int uk_sched_reaper_start(struct uk_sched *s);
+#endif
 
 static inline struct uk_sched *uk_sched_current(void)
 {

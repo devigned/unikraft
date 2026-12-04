@@ -294,6 +294,67 @@ static __noreturn void idle_thread_fn(void *argp)
 }
 
 #if CONFIG_UKPLAT_SMP_SYNC
+static unsigned int ap_hold[UK_SCHED_NCPU];
+
+static void release_idle(int reentry)
+{
+	for (unsigned int i = 1; i < ukplat_smp_count(); i++) {
+		unsigned long flags = uk_sched_cpu_lock(i);
+		int sleeping = ap_hold[i] == 2 || (ap_hold[i] && reentry);
+
+		ap_hold[i] = 0;
+		uk_sched_cpu_unlock(i, flags);
+		if (sleeping)
+			ukplat_smp_kick(i);
+	}
+}
+
+void uk_schedcoop_release_idle(void)
+{
+	release_idle(1);
+}
+
+int uk_schedcoop_hold_idle(struct uk_sched *s, __nsec *deadline)
+{
+	struct schedcoop *c = uksched2schedcoop(s);
+	unsigned int count = ukplat_smp_count();
+	__nsec earliest = *deadline;
+
+	UK_ASSERT(uk_sched_cpu_idx() == 0 && count <= UK_SCHED_NCPU);
+	/* Pin each idle AP before inspecting the queues. An AP still
+	 * running can wake work on one we already pinned.
+	 */
+	for (unsigned int i = 1; i < count; i++) {
+		unsigned long flags = uk_sched_cpu_lock(i);
+		int parked = uk_sched_cpu_parked[i];
+
+		if (parked)
+			ap_hold[i] = 1;
+		uk_sched_cpu_unlock(i, flags);
+		if (!parked)
+			goto retry;
+	}
+	for (unsigned int i = 0; i < count; i++) {
+		struct schedcoop_cpu *q = &c->cpu[i];
+		unsigned long flags = uk_sched_cpu_lock(i);
+		int runnable = UK_TAILQ_FIRST(&q->run_queue) != NULL;
+
+		int due = i && q->idle_return_time &&
+			  q->idle_return_time <= (__snsec)ukplat_monotonic_clock();
+		if (i && q->idle_return_time &&
+		    (!earliest || q->idle_return_time < earliest))
+			earliest = q->idle_return_time;
+		uk_sched_cpu_unlock(i, flags);
+		if (runnable || due)
+			goto retry;
+	}
+	*deadline = earliest;
+	return 1;
+retry:
+	release_idle(0);
+	return 0;
+}
+
 /*
  * An application processor's idle thread.  With nothing to run, it
  * leaves the guest until its next sleeper is due or a wake kicks it
@@ -323,12 +384,20 @@ static __noreturn void ap_idle_thread_fn(void *argp)
 		}
 		__atomic_store_n(&uk_sched_cpu_parked[cpu], 1,
 				 __ATOMIC_SEQ_CST);
+		q->idle_return_time = until;
 		uk_sched_cpu_unlock(cpu, flags);
 
 		ukplat_smp_idle(until);
-
+		flags = uk_sched_cpu_lock(cpu);
+		while (ap_hold[cpu]) {
+			ap_hold[cpu] = 2;
+			uk_sched_cpu_unlock(cpu, flags);
+			ukplat_smp_idle(0);
+			flags = uk_sched_cpu_lock(cpu);
+		}
 		__atomic_store_n(&uk_sched_cpu_parked[cpu], 0,
 				 __ATOMIC_SEQ_CST);
+		uk_sched_cpu_unlock(cpu, flags);
 	}
 }
 

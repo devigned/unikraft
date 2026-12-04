@@ -160,7 +160,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 {
 	struct posix_process_clone_event_data clone_event;
 	struct posix_process *child_process __maybe_unused = NULL;
-	struct posix_process *pprocess;
+	struct posix_process *pprocess = NULL;
 	struct posix_thread *pthread;
 	struct uk_thread *child = NULL;
 	struct uk_thread *t;
@@ -253,6 +253,13 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		return -ENOTSUP;
 	}
 
+	/* Group teardown can stop every peer, including a stack lender.
+	 * Native pthread creation and POSIX vfork use separate contracts.
+	 */
+	if ((flags & (CLONE_THREAD | CLONE_VFORK)) ==
+	    (CLONE_THREAD | CLONE_VFORK))
+		return -ENOTSUP;
+
 	if (unlikely(flags & CLONE_CHILD_SETTID && !cl_args->child_tid))
 		return -EINVAL;
 
@@ -284,6 +291,10 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	}
 
 	/* The child's: freed with it (_clone_child_gc()), or below */
+	pprocess = uk_pprocess_current();
+	ret = pprocess_begin_create(pprocess);
+	if (ret)
+		return ret;
 	name = t->name ? strdup(t->name) : NULL;
 	if ((flags & CLONE_SETTLS)
 #if CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS
@@ -467,8 +478,6 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		      == CLONE_THREAD) ? uk_sched_cpu_next() : t->cpu;
 	clone_setup_child_ctx(execenv, child, (__uptr)stack, utlsp);
 
-	uk_thread_set_runnable(child);
-
 	/* Update user parameters before the child can run, on another CPU
 	 * perhaps, and exit, clearing its TID.
 	 */
@@ -478,9 +487,24 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	if (flags & CLONE_PARENT_SETTID)
 		*((pid_t *)cl_args->parent_tid) = child_tid;
 
+	if (flags & CLONE_VFORK) {
+		unsigned long irqf = uk_smp_lock(&tid_lock);
+
+		pthread = uk_pthread_current();
+		pthread->vfork_child = uk_thread_uktls_var(child, pthread_self);
+		pthread->state = POSIX_THREAD_BLOCKED_VFORK;
+		uk_thread_block(t);
+		uk_smp_unlock(&tid_lock, irqf);
+	}
+
 	/* Assign the child to the scheduler */
+	uk_thread_set_runnable(child);
 	ret = uk_sched_thread_add_cpu(s, child, child->cpu);
 	if (unlikely(ret)) {
+		if (flags & CLONE_VFORK) {
+			pthread_return_vfork_stack(uk_thread_uktls_var(child,
+								      pthread_self));
+		}
 		uk_pr_err("Unable to add tid %d to scheduler (%d)\n",
 			  child_tid, ret);
 		goto err_free_child;
@@ -489,23 +513,27 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	/* Set the return value depending on whether
 	 * a thread or a process is created.
 	 */
-	if (cl_args->flags & CLONE_THREAD)
+	if (flags & CLONE_THREAD)
 		ret = child_tid;
 	else
 		ret = child_pid;
+	pprocess_end_create(pprocess);
 
 	/* CLONE_VFORK: Block the parent until the child calls execve()
 	 * or exit(). Yield to schedule the child.
 	 */
 	if (flags & CLONE_VFORK) {
-		pthread = tid2pthread(ukthread2tid(t));
-		/* Only this child's execve() or exit gives the stack back:
-		 * not those of another thread or child this thread made
-		 */
-		pthread->vfork_child = tid2pthread(child_tid);
-		uk_thread_block(t);
-		pthread->state = POSIX_THREAD_BLOCKED_VFORK;
-		uk_sched_yield();
+		for (;;) {
+			unsigned long irqf = uk_smp_lock(&tid_lock);
+
+			if (!pthread->vfork_child) {
+				uk_smp_unlock(&tid_lock, irqf);
+				break;
+			}
+			uk_thread_block(t);
+			uk_smp_unlock(&tid_lock, irqf);
+			uk_sched_yield();
+		}
 		goto out;
 	}
 
@@ -519,12 +547,14 @@ err_free_child:
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS
 	if (child_process) {
 		pprocess_release_unrun(child_process, child);
-		return ret;
+		goto err_out;
 	}
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS */
 	/* also issues exit events */
 	uk_thread_release(child);
 err_out:
+	if (pprocess)
+		pprocess_end_create(pprocess);
 	return ret;
 }
 

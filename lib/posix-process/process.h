@@ -12,6 +12,8 @@
 #include <uk/config.h>
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+#include <uk/plat/smp.h>
+extern uk_smp_lock_t tid_lock;
 #include <linux/sched.h>
 #include <uk/arch/ctx.h>
 #include <uk/process.h>
@@ -58,6 +60,7 @@ enum posix_process_state {
 };
 
 struct posix_process {
+	unsigned int refs;
 	pid_t pid;
 	pid_t pgid; /* process group */
 	pid_t sid;  /* session */
@@ -65,6 +68,13 @@ struct posix_process {
 	struct uk_list_head children; /* child processes */
 	struct uk_list_head child_list_entry;
 	struct uk_list_head threads;
+	struct uk_thread *native_root;
+	bool exiting;
+	struct uk_thread *exec_owner;
+	unsigned int creators;
+	bool exit_pending;
+	enum posix_process_state pending_state;
+	int pending_status;
 	struct uk_alloc *_a;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
@@ -91,6 +101,7 @@ struct posix_process {
 };
 
 struct posix_thread {
+	unsigned int refs;
 	struct uk_semaphore wait_semaphore;
 	pid_t tid;
 	struct posix_process *process;
@@ -99,6 +110,7 @@ struct posix_thread {
 	struct posix_thread *vfork_child;
 	struct uk_list_head thread_list_entry;
 	struct uk_thread *thread;
+	int exit_status;
 	struct uk_alloc *_a;
 	enum posix_thread_state state;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
@@ -186,6 +198,13 @@ void pprocess_exit_pthread(struct posix_thread *pthread,
  * vfork child
  */
 void pprocess_wait_vfork(struct posix_process *pprocess);
+void pthread_return_vfork_stack(struct posix_thread *child);
+void pprocess_stop_peers(struct posix_process *pprocess);
+int pprocess_begin_create(struct posix_process *p);
+void pprocess_close_admission(void);
+void pprocess_end_create(struct posix_process *p);
+int pprocess_begin_exec(struct posix_process *p);
+void pprocess_end_exec(struct posix_process *p);
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
 /* execve() loads the new image under an owner of the calling thread's
@@ -223,7 +242,7 @@ void pprocess_exit(struct posix_process *process,
  *
  * @param pthread The thread to release.
  */
-void pprocess_release_pthread(struct posix_thread *pthread);
+bool pprocess_release_pthread(struct posix_thread *pthread);
 
 /**
  * INTERNAL. Release process
@@ -234,6 +253,11 @@ void pprocess_release_pthread(struct posix_thread *pthread);
  * @param pprocess  The process to release.
  */
 void pprocess_release(struct posix_process *pprocess);
+void pprocess_unlink_locked(struct posix_process *pprocess);
+void pprocess_get(struct posix_process *pprocess);
+void pprocess_put(struct posix_process *pprocess);
+void pthread_get(struct posix_thread *pthread);
+void pthread_put(struct posix_thread *pthread);
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS
 /* Release @pprocess, just made with its only thread @thread, which never

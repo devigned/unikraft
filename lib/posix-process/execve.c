@@ -13,6 +13,9 @@
 #include <uk/syscall.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
+#if CONFIG_HYPERLIGHT_SMP
+#include <uk/plat/smp.h>
+#endif
 
 #include "process.h"
 
@@ -24,7 +27,6 @@ void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
 static void __noreturn execve_ctx_switch(long arg0, long arg1)
 {
 	struct ukarch_execenv *execenv_new;
-	struct posix_thread *pthread_parent;
 	struct posix_thread *pthread;
 	struct uk_thread *this_thread;
 	void *stack_old;
@@ -38,60 +40,25 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 	pthread = uk_pthread_current();
 	UK_ASSERT(pthread);
 
-	pthread_parent = pthread->parent;
-
-	/* No parent: init's first execve() (whose stack is the boot's, not
-	 * to free), or a thread whose creator is gone and so lends it none
-	 */
-	if (!pthread_parent) {
-		UK_ASSERT(pthread->process);
-		if (pthread->process->pid != UK_PID_INIT && stack_old)
-			uk_free(this_thread->_mem.stack_a, stack_old);
-		goto switch_ctx;
-	}
-
-	/* If we're coming from VFORK it's time to wake up the parent.
-	 * Otherwise, free the old stack.
-	 */
-	if (pthread_parent->state == POSIX_THREAD_BLOCKED_VFORK &&
-	    pthread_parent->vfork_child == pthread) {
-		pthread_parent->vfork_child = NULL;
-		uk_pr_debug("Waking up parent (tid %d)\n", pthread_parent->tid);
-		uk_thread_wake(tid2ukthread(pthread_parent->tid));
-		pthread_parent->state = POSIX_THREAD_RUNNING;
-		uk_waitq_wake_up(&pthread_parent->process->vfork_waitq);
-	} else if (stack_old) {
+	/* A borrowed stack has no owned allocation. */
+	pthread_return_vfork_stack(pthread);
+	if (stack_old)
 		uk_free(this_thread->_mem.stack_a, stack_old);
-	}
+	pprocess_end_exec(pthread->process);
 
 	uk_pr_debug("Switching context\n");
-switch_ctx:
 	ukarch_execenv_load((long)execenv_new);
 }
 
 /* Prepare process for executing new context. For a complete list see
  * "Effect on process attributes" in execve(2).
  */
-static int pprocess_cleanup(struct posix_process *pprocess)
-{
-	struct posix_thread *pt, *ptn;
-
-	/* Kill all threads of this process except current */
-	uk_pprocess_foreach_pthread(pprocess, pt, ptn) {
-		if (pt->thread == uk_thread_current())
-			continue;
-		pprocess_exit_pthread(pt, POSIX_THREAD_EXITED, 0);
-	}
-
-	return 0;
-}
-
 UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		      char *const *, argv,
 		      char *const *, envp)
 {
 	struct posix_process_execve_event_data event_data;
-	struct uk_binfmt_loader_args loader_args;
+	struct uk_binfmt_loader_args loader_args = { 0 };
 	struct ukarch_execenv *execenv_new;
 	struct uk_alloc *stack_a;
 	struct uk_thread *this_thread;
@@ -107,6 +74,12 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 */
 	UK_ASSERT(pathname);
 
+#if CONFIG_HYPERLIGHT_SMP
+	/* Multi-vCPU partitions have no Linux syscall entry, on the BSP
+	 * or an AP. Only a native image can run there.
+	 */
+	loader_args.native_only = ukplat_smp_count() > 1;
+#endif
 	this_thread = uk_thread_current();
 	UK_ASSERT(this_thread);
 
@@ -115,7 +88,9 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 * for that here, before anything of the image is replaced: the wait
 	 * lets them run.
 	 */
-	pprocess_wait_vfork(uk_pprocess_current());
+	rc = pprocess_begin_exec(uk_pprocess_current());
+	if (rc)
+		return rc;
 
 	loader_args.argv = (const char **)argv;
 	loader_args.envp = (const char **)envp;
@@ -150,6 +125,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	stack_new = uk_malloc(stack_a, exec_stack_size);
 	if (unlikely(!stack_new)) {
 		uk_pr_err("Could not allocate stack\n");
+		pprocess_end_exec(uk_pprocess_current());
 		return -ENOMEM;
 	}
 
@@ -206,7 +182,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		uk_pr_err("execve event error (%d)\n", rc);
 		goto err_abort_image;
 	}
-	pprocess_cleanup(uk_pprocess_current());
+	pprocess_stop_peers(uk_pprocess_current());
 
 	/* Prepare switch to the new context.
 	 *
@@ -251,6 +227,7 @@ err_abort_image:
 #endif
 err_free_stack_new:
 	uk_free(stack_a, stack_new);
+	pprocess_end_exec(uk_pprocess_current());
 
 	return rc;
 }

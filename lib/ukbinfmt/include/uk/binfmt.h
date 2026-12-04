@@ -38,6 +38,7 @@ struct uk_binfmt_loader_args {
 	__sz stack_size;
 	struct uk_binfmt_loader *loader;
 	void *user; /* private loader data */
+	int native_only; /* require native function-call syscalls */
 };
 
 /* Loader load function.
@@ -73,6 +74,7 @@ struct uk_binfmt_loader {
 		uk_binfmt_load_fn unload;
 	} ops;
 	struct uk_list_head list_head;
+	int native; /* produces only native function-call images */
 };
 
 /**

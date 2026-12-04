@@ -70,10 +70,11 @@ atomic operations under the run-queue lock.
 A thread that exits is reaped on its own CPU, after it has switched
 off: by the idle thread, or by the next thread to come back from the
 scheduler there, so a CPU that never idles still reaps.
-`uk_sched_thread_terminate()` of a thread on another CPU stops it,
-waits until it is off its CPU (yielding, unless the caller is an
-idle thread), then cancels any wait it was in.  Only then are its
-stack and TLS freed.  Lock order is futex list, then run queue; a
+On SMP a BSP reaper completes remote stop requests for schedulable
+callers. It waits until the victim is off its CPU before cancelling its
+wait and releasing scheduler ownership. A reference can keep the thread
+and its TLS alive after that. Futex waiters are hashed by address. Requeue takes
+both bucket locks in array order. Lock order is bucket, then run queue; a
 run-queue lock is taken with interrupts off.
 
 `CLONE_CHILD_CLEARTID` is honoured when the child is released, not
@@ -82,23 +83,24 @@ child holds its process's image until then, in case the process
 ends or execs first.  The wait-queue wake now unlinks an entry
 before it relocks; the old order lost wakes under SMP.
 
-The step loop (`step.c`) on CPU 0 returns to the host only when no
-thread is runnable or sleeping on any AP; the last AP thread to go
-kicks CPU 0 so that it looks again.
+CPU 0 holds each parked AP at idle, then checks every run queue. If
+there is work to run, or an AP timer is due, it drops the holds and
+retries. Otherwise it reports the earliest deadline in `Yield`.
+The next Step releases the APs. A socket remaining writable is not
+a reason to keep the guest running.
 
 ## Host calls
 
 Each vCPU has its own G2H ring and pool (lane); the host serves the
 ring of the vCPU that notifies.  The BSP owns lane 0, H2G, guest
 function results, stdin and the async batch.  An AP uses only its
-own lane, for generic host calls and console output; it reattaches
-its cursors when the snapshot generation moves.  Anything else
-refuses on an AP:
+own lane for generic calls, console output and synchronous socket
+operations. It cannot consume the BSP's incoming calls or completions.
+Only the BSP reports `Exited` and halts the partition.
 
     stdin, /dev/hlcall, async batch   -EIO
     hostfs                            -EIO
-    hostsock close                    crash (sockets are CPU 0's)
-    shutdown                          fail-stop crash
+    normal AP halt                    request shutdown on the BSP
 
 ## What else
 
@@ -120,16 +122,16 @@ every vCPU of the partition.
   stacks, quiescent parked APs, canonical register state and an
   enumerated set of page-table roots; none is claimed.
   `hyperlight_paging_reinit()` is not supported.
-- A step ends only when every AP is idle.  Threads blocked on an AP
-  keep CPU 0 in the guest; coordinated quiescence is for later.
-- No ELF threads on an AP: no SYSCALL MSRs there.
+- On SMP, native `execve` loaders must declare the native entry contract.
+  Linux ELF `SYSCALL` entry is not available on the BSP or the APs.
 - Large-page splits and copy-on-write PTE updates do not sync.
 - `sched_setaffinity(2)` accepts and ignores its mask.
-- Host sockets and files are used from the BSP only.
-- Not yet SMP-safe (WP-08): the posix-process TID registry and thread
-  list; `exit_group` frees a thread's `posix_thread`, and its wait
-  queue, before terminating it; two threads terminating each other
-  both stop and hang the step; the fd table; shutdown from an AP.
+- Host files and the async socket batch are BSP-only. The native
+  socket gate uses synchronous host calls, without devfs.
+- Creating pthreads before libc initialization is not supported.
+- `clone(CLONE_THREAD | CLONE_VFORK, ...)` returns `ENOTSUP`. A thread
+  cannot borrow a stack from a peer that group teardown may stop.
+  This does not affect `pthread_create()` or POSIX `vfork()`.
 
 ## Testing
 
@@ -154,3 +156,35 @@ must behave as before.
 The tree has no `pthread_create`.  A native C pthread test needs an
 external libc, such as `lib-musl`, which is not yet part of the
 build.
+
+`tests/lifecycle` is a native musl gate application. Build it on Linux:
+
+    A=$PWD/plat/hyperlight/tests/lifecycle
+    make A="$A" L="$MUSL" UK_DEFCONFIG="$A/defconfig" defconfig
+    make A="$A" L="$MUSL" WP08_CASE=exec
+
+`MUSL` names the companion checkout, not a musl source tarball. The
+tested glue uses musl 1.2.3 and companion commit `95209996b2a4` on
+public base `5fed64ecd7f8`. Use a separate build directory per case.
+`main` returns with a live worker; `WP08_JOIN_MAIN=y` instead makes
+the worker join the initial thread. `waits` checks futex requeue, fd
+duplication and eventfd poll levels. `exec` calls `vfork` and `execve`,
+checks descriptor inheritance, observes the child with `WNOWAIT`, then
+reaps it. Its test loader enters linked native code, not a Linux ELF.
+`exitexec` checks an exit requested during exec; `loanstop` checks shutdown
+with a live vfork borrower. `notify` directs a blocked signal to a pthread
+and reads it through signalfd; enable process signals and signalfd.
+`nohalt` requires `LIBUKBOOT_MAINTHREAD_NOHALT`: a survivor must observe
+the initial thread's exit before requesting an explicit machine halt.
+`terminate` runs 32 pairs of concurrent thread termination requests,
+checking that both destructors finish each time. `aphalt` requests
+a machine halt from an AP with a runnable BSP; `WP08_AP_EXIT_GROUP=y`
+uses `_Exit(0)` instead. Both cases require at least two CPUs.
+Require boot admission, the guest pass marker and the host's `Exited(0)`.
+
+`stepwait` parks a pthread on an AP timer. `sockwait` keeps one UDP
+socket writable while an AP waits for input on another. After boot
+the host calls `step`; for `sockwait` it sends the bytes 1 through 16
+in separate datagrams, one per call after the first. The receiver
+checks each byte before closing its socket. A call must return within
+150 ms. A pass at boot alone does not test Step.

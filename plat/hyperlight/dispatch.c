@@ -641,6 +641,7 @@ hyperlight_dispatch_function(void)
 		"callq hyperlight_dispatch_inner\n\t"
 
 		/* Halt — port 108 = dispatch complete. */
+		"xorl %%eax, %%eax\n\t"
 		"movw $108, %%dx\n\t"
 		"outl %%eax, %%dx\n\t"
 		"cli\n\t"

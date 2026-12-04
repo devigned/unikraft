@@ -51,7 +51,11 @@ oom:
 
 int putenv(char *s)
 {
+	int ret;
 	size_t l = strchrnul(s, '=') - s;
 	if (!l || !s[l]) return unsetenv(s);
-	return __putenv(s, l, 0);
+	env_lock();
+	ret = __putenv(s, l, 0);
+	env_unlock();
+	return ret;
 }

@@ -45,6 +45,7 @@
 #include <hyperlight/dispatch.h>
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
+#include <hyperlight/setup.h>
 #include <hyperlight/smp.h>
 #include <hyperlight/transport.h>
 
@@ -475,6 +476,10 @@ static int hl_smp_sched_start(struct uk_init_ctx *ictx __unused)
 	if (n < 2)
 		return 0;
 	UK_ASSERT(s && ukplat_smp_idx() == 0);
+	if (uk_sched_reaper_start(s))
+		return -ENOMEM;
+	if (hyperlight_ap_shutdown_init())
+		return -ENOMEM;
 	for (id = 1; id < n; id++) {
 		blk = hl_transport_start_block(id);
 		if (!blk)

@@ -39,18 +39,28 @@ int setenv(const char *var, const char *value, int overwrite)
 {
 	char *s;
 	size_t l1, l2;
+	int ret;
 
 	if (!var || !(l1 = strchrnul(var, '=') - var) || var[l1]) {
 		errno = EINVAL;
 		return -1;
 	}
-	if (!overwrite && getenv(var)) return 0;
+	env_lock();
+	if (!overwrite && env_get_locked(var)) {
+		env_unlock();
+		return 0;
+	}
 
 	l2 = strlen(value);
 	s = malloc(l1+l2+2);
-	if (!s) return -1;
+	if (!s) {
+		env_unlock();
+		return -1;
+	}
 	memcpy(s, var, l1);
 	s[l1] = '=';
 	memcpy(s+l1+1, value, l2+1);
-	return __putenv(s, l1, s);
+	ret = __putenv(s, l1, s);
+	env_unlock();
+	return ret;
 }

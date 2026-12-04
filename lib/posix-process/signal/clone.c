@@ -90,13 +90,14 @@ int uk_posix_clone_sighand(void *arg)
 	 * signal dispositions it was made with.
 	 */
 	if (pp && !(cl_args->flags & CLONE_CLEAR_SIGHAND)) {
+		struct uk_sigaction *old = NULL;
+		unsigned long flags = uk_smp_lock(&sigaction_lock);
+
 		if (cl_args->flags & CLONE_SIGHAND) {
 			/* CLONE_SIGHAND: Inherit a reference of the parent's
 			 * signal handler table.
 			 */
-			uk_pr_debug("CLONE_SIGHAND: pid %d gets a reference of the parent's handlers\n",
-				    cpid);
-			pprocess_signal_sigaction_release(cp->signal->sigaction);
+			old = cp->signal->sigaction;
 			pprocess_signal_sigaction_acquire(pp->signal->sigaction);
 			cp->signal->sigaction = pp->signal->sigaction;
 		} else {
@@ -105,12 +106,13 @@ int uk_posix_clone_sighand(void *arg)
 			 * allocator and reference count are the new table's
 			 * own.
 			 */
-			uk_pr_debug("pid %d gets a copy of the parent's handlers\n",
-				    cpid);
 			memcpy(cp->signal->sigaction->ks,
 			       pp->signal->sigaction->ks,
 			       sizeof(cp->signal->sigaction->ks));
 		}
+		uk_smp_unlock(&sigaction_lock, flags);
+		if (old)
+			pprocess_signal_sigaction_release(old);
 	}
 
 	if (pp) {

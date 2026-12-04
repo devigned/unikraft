@@ -32,7 +32,7 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigprocmask,
 	UK_ASSERT(pthread);
 
 	if (oldset)
-		*oldset = pthread->signal->mask;
+		*oldset = __atomic_load_n(&pthread->signal->mask, __ATOMIC_ACQUIRE);
 
 	if (!set)
 		return 0;
@@ -47,14 +47,13 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigprocmask,
 	/* update */
 	switch (how) {
 	case SIG_BLOCK:
-		uk_sigorset(&pthread->signal->mask, &tmpset);
+		__atomic_fetch_or(&pthread->signal->mask, tmpset, __ATOMIC_RELEASE);
 		break;
 	case SIG_UNBLOCK:
-		uk_sigreverseset(&tmpset);
-		uk_sigandset(&pthread->signal->mask, &tmpset);
+		__atomic_fetch_and(&pthread->signal->mask, ~tmpset, __ATOMIC_RELEASE);
 		break;
 	case SIG_SETMASK:
-		uk_sigcopyset(&pthread->signal->mask, &tmpset);
+		__atomic_store_n(&pthread->signal->mask, tmpset, __ATOMIC_RELEASE);
 		break;
 	default:
 		return -EINVAL;
