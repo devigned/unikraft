@@ -7,6 +7,7 @@ uk_vas_unlock
 uk_vas_nopaging_cpu
 
 uk_vma_find
+uk_vma_set_name
 uk_vma_map
 uk_vma_map_owned
 uk_vma_unmap_owner

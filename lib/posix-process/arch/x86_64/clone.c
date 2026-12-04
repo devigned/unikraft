@@ -51,11 +51,12 @@ void clone_setup_child_ctx(struct ukarch_execenv *pexecenv,
 	/* Use parent's userland gsbase */
 	gsbase = uk_lcpu_sysctx_get(pexecenv->sysctx, GSBASE);
 #if CONFIG_UKPLAT_SMP_SYNC
-	/* An SMP partition has no SYSCALL entry: every caller is the
-	 * kernel's, and its GS base is its CPU's per-CPU base.  A child
-	 * placed on another CPU takes that CPU's.
+	/* A caller that runs on the kernel's GS base, its CPU's per-CPU
+	 * base, gives a child placed on another CPU that CPU's.  A Linux
+	 * binary's own GS base (HYPERLIGHT_SMP_CPL0_SYSCALL) is its own.
 	 */
-	if (child->cpu != uk_sched_cpu_idx())
+	if (child->cpu != uk_sched_cpu_idx() &&
+	    gsbase == ((__sz)_uk_pcpuvar_tmpl_size_ptr) * uk_sched_cpu_idx())
 		gsbase += ((__sz)_uk_pcpuvar_tmpl_size_ptr) *
 			  ((__s64)child->cpu - (__s64)uk_sched_cpu_idx());
 #endif /* CONFIG_UKPLAT_SMP_SYNC */

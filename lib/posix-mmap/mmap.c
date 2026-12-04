@@ -61,6 +61,33 @@ static inline unsigned long prot_to_attr(int prot)
 #define MMAP_OWNER() NULL
 #endif
 
+/* The Linux ELF loader maps executables and libraries privately from
+ * their files; under SMP the file VMAs it would need are refused.
+ */
+#define MMAP_PRIVATE_COPY (CONFIG_UKPLAT_SMP_SYNC &&			\
+			   CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL &&	\
+			   CONFIG_LIBPOSIX_FDTAB && CONFIG_LIBPOSIX_FDIO)
+
+#if MMAP_PRIVATE_COPY
+#include <fcntl.h>
+#include <limits.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <uk/alloc.h>
+#include <uk/assert.h>
+#include <uk/falloc.h>
+#include <uk/posix-fdio.h>
+#if CONFIG_LIBVFSCORE
+#include <vfscore/dentry.h>
+#include <vfscore/fs.h>
+#include <vfscore/syscalls.h>
+#include <vfscore/vnode.h>
+#endif /* CONFIG_LIBVFSCORE */
+
+static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
+				int fd, off_t offset);
+#endif /* MMAP_PRIVATE_COPY */
+
 static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 		   off_t offset)
 {
@@ -178,6 +205,11 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 			return -EINVAL;
 
 #if CONFIG_UKPLAT_SMP_SYNC
+#if MMAP_PRIVATE_COPY
+		if (!(vflags & UK_VMA_FILE_SHARED))
+			return do_mmap_private_copy(addr, len, prot, flags,
+						    fd, offset);
+#endif /* MMAP_PRIVATE_COPY */
 		/* Filling a file mapping reads the file, which may sleep,
 		 * under the space's spinlock.  Refuse before anything else
 		 * is done (a fixed mapping would split what it lands on).
@@ -476,3 +508,220 @@ UK_SYSCALL_R_DEFINE(int, mlock, const void*, addr, size_t, len)
 	/* Since swap memory is not supported, this doesn't make sense */
 	return 0;
 }
+
+#if MMAP_PRIVATE_COPY
+/* Reads at most @len bytes of the regular file behind @fd from @offset into
+ * a kernel buffer.  One reference to the open file is held throughout, so a
+ * concurrent close or dup2() cannot redirect the reads.  Returns the number
+ * of bytes read (short only at the end of the file) and sets *@bufp (NULL
+ * when nothing is read), or a negative errno.
+ */
+static ssize_t mmap_copy_read(int fd, off_t offset, size_t len, void **bufp)
+{
+	struct uk_alloc *a = uk_alloc_get_default();
+	union uk_shim_file sf;
+	struct stat st;
+	size_t want, done = 0;
+	char *buf = NULL;
+	ssize_t n;
+	off_t size;
+#if CONFIG_LIBVFSCORE
+	int legacy = 0;
+#endif /* CONFIG_LIBVFSCORE */
+
+	switch (uk_fdtab_shim_get(fd, &sf)) {
+	case UK_SHIM_OFILE:
+		n = uk_sys_fstat(sf.ofile, &st);
+		if (unlikely(n))
+			goto out;
+		if (!S_ISREG(st.st_mode)) {
+			n = -ENODEV;
+			goto out;
+		}
+		if ((sf.ofile->mode & O_PATH) ||
+		    (sf.ofile->mode & O_ACCMODE) == O_WRONLY) {
+			n = -EACCES;
+			goto out;
+		}
+		size = st.st_size;
+		break;
+#if CONFIG_LIBVFSCORE
+	case UK_SHIM_LEGACY:
+		legacy = 1;
+		if (!sf.vfile->f_dentry ||
+		    sf.vfile->f_dentry->d_vnode->v_type != VREG) {
+			n = -ENODEV;
+			goto out;
+		}
+		if ((sf.vfile->f_flags & O_PATH) ||
+		    !(sf.vfile->f_flags & UK_FREAD)) {
+			n = -EACCES;
+			goto out;
+		}
+		/* The file's current size: a cached v_size may be stale */
+		n = vfscore_fstat(sf.vfile, &st);
+		if (unlikely(n)) {
+			n = (n > 0) ? -n : n;
+			goto out;
+		}
+		size = st.st_size;
+		break;
+#endif /* CONFIG_LIBVFSCORE */
+	default:
+		return -EBADF;
+	}
+
+	/* What lies past the end of the file reads as zeros */
+	want = (size > offset) ? MIN(len, (size_t)(size - offset)) : 0;
+	if (want) {
+		buf = uk_malloc(a, want);
+		if (unlikely(!buf)) {
+			n = -ENOMEM;
+			goto out;
+		}
+	}
+
+	while (done < want) {
+		/* vfscore refuses a single read past INT_MAX bytes */
+		size_t chunk = MIN(want - done, (size_t)INT_MAX);
+
+#if CONFIG_LIBVFSCORE
+		if (legacy)
+			n = vfscore_pread64(sf.vfile, buf + done, chunk,
+					    offset + done);
+		else
+#endif /* CONFIG_LIBVFSCORE */
+			n = uk_sys_pread(sf.ofile, buf + done, chunk,
+					 offset + done);
+		if (unlikely(n < 0))
+			goto out;
+		if (n == 0)
+			break;
+		done += n;
+	}
+	n = done;
+
+out:
+#if CONFIG_LIBVFSCORE
+	if (legacy)
+		fdrop(sf.vfile);
+	else
+#endif /* CONFIG_LIBVFSCORE */
+		uk_ofile_release(sf.ofile);
+	if (n < 0 || done == 0) {
+		uk_free(a, buf);
+		buf = NULL;
+	}
+	*bufp = buf;
+	return n;
+}
+
+/* Names a copy's VMA until it is complete.  No other VMA has this name,
+ * so the new VMA merges with no neighbor: changing its protection or
+ * unmapping it after a failure needs no split, and so cannot fail.
+ */
+static const char mmap_copy_staging[] = "mmap private copy";
+
+/* A private file mapping, made as a copy: the file is read into a kernel
+ * buffer first (reading may sleep, so no VMA lock is held), and only then,
+ * with the space locked, is anonymous memory mapped, backed in full, filled
+ * from the buffer and given the protection asked for.  Nothing else in the
+ * space changes in between, and the kernel copy takes no page fault.  The
+ * file is read once, so later changes to it are not seen (POSIX leaves that
+ * unspecified for MAP_PRIVATE); whole pages past its end read as zeros
+ * instead of raising SIGBUS; and the memory is anonymous, so MADV_DONTNEED
+ * zeros it instead of reloading the file.  Shared mappings are refused.
+ */
+static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
+				int fd, off_t offset)
+{
+	struct uk_vas *vas = uk_vas_get_active();
+	unsigned long rw = prot_to_attr(PROT_READ | PROT_WRITE);
+	int exact = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
+	int replace = (flags & MAP_FIXED) && !(flags & MAP_FIXED_NOREPLACE);
+	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
+	void *buf;
+	ssize_t n;
+	int rc;
+
+	if (unlikely(prot & ~VALID_PROT_MASK))
+		return -EINVAL;
+
+	/* do_mmap() checked len and offset; the page rounding cannot wrap */
+	len = UK_PAGING_PAGE_ALIGN_UP(len);
+
+	if (*addr) {
+		vaddr = (__vaddr_t)*addr;
+		if (!UK_PAGING_PAGE_ALIGNED(vaddr)) {
+			if (exact)
+				return -EINVAL;
+			vaddr = UK_PAGING_VADDR_ANY;
+		} else if (vaddr > __VADDR_MAX - len ||
+			   !uk_paging_vaddr_range_isvalid(vaddr, len)) {
+			if (exact)
+				return -ENOMEM;
+			vaddr = UK_PAGING_VADDR_ANY;
+		}
+	} else {
+		exact = 0;
+	}
+
+	n = mmap_copy_read(fd, offset, len, &buf);
+	if (unlikely(n < 0))
+		return (int)n;
+
+	uk_vas_lock(vas);
+	/* More than could ever be backed: fail before replacing anything */
+	if (unlikely(len > vas->pt->fa->total_memory)) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	/* Unmap what a MAP_FIXED replaces first: the new VMA must cover all
+	 * of [vaddr, vaddr + len), holes included.
+	 */
+	if (replace) {
+		rc = uk_vma_unmap(vas, vaddr, len, 0);
+		if (unlikely(rc && rc != -ENOENT))
+			goto out;
+	}
+	rc = uk_vma_map_owned(vas, &vaddr, len, rw, 0, mmap_copy_staging,
+			      &uk_vma_anon_ops, NULL, MMAP_OWNER());
+	/* A hint may land anywhere; MAP_FIXED(_NOREPLACE) may not */
+	if (unlikely(rc && !exact && vaddr != UK_PAGING_VADDR_ANY)) {
+		vaddr = UK_PAGING_VADDR_ANY;
+		rc = uk_vma_map_owned(vas, &vaddr, len, rw, 0,
+				      mmap_copy_staging, &uk_vma_anon_ops,
+				      NULL, MMAP_OWNER());
+	}
+	if (unlikely(rc))
+		goto out;
+
+	/* Back every page now or fail: unlike MAP_POPULATE, not best effort */
+	rc = uk_vma_advise(vas, vaddr, len, UK_VMA_ADV_WILLNEED,
+			   UK_VMA_FLAG_STRICT_VMA_CHECK);
+	if (unlikely(rc))
+		goto err_unmap;
+
+	if (n)
+		memcpy((void *)vaddr, buf, n);
+
+	if (prot != (PROT_READ | PROT_WRITE)) {
+		rc = uk_vma_set_attr(vas, vaddr, len, prot_to_attr(prot),
+				     UK_VMA_FLAG_STRICT_VMA_CHECK);
+		if (unlikely(rc))
+			goto err_unmap;
+	}
+	rc = uk_vma_set_name(vas, vaddr, NULL);
+	UK_ASSERT(rc == 0);
+	*addr = (void *)vaddr;
+	goto out;
+
+err_unmap:
+	/* The whole, unmerged VMA: no split, so this cannot fail */
+	uk_vma_unmap(vas, vaddr, len, 0);
+out:
+	uk_vas_unlock(vas);
+	uk_free(uk_alloc_get_default(), buf);
+	return rc;
+}
+#endif /* MMAP_PRIVATE_COPY */

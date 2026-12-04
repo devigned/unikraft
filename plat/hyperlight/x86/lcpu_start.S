@@ -45,6 +45,19 @@ ENTRY(lcpu_start64)
 	orq	$(UK_ARCH_X86_64_CR4_OSFXSR | UK_ARCH_X86_64_CR4_OSXMMEXCPT | UK_ARCH_X86_64_CR4_FSGSBASE), %rax
 	movq	%rax, %cr4
 
+#if CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
+	/* Point GS and the base swapgs exchanges it with at the BSP's
+	 * (LCPU 0) per-CPU copy, as the APs do with theirs: the syscall
+	 * entry reads its auxiliary stack through the swapped-in one.
+	 * LCPU 0's copy is at offset 0 (index times the template size).
+	 */
+	xorl	%eax, %eax
+	wrgsbase %rax
+	swapgs
+	wrgsbase %rax
+	swapgs
+#endif /* CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL */
+
 	/* Initialize MXCSR to default (mask all SIMD exceptions) */
 	pushq	$0x1f80
 	ldmxcsr	(%rsp)

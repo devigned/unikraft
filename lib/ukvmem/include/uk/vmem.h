@@ -487,6 +487,16 @@ void uk_vas_destroy(struct uk_vas *vas);
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
 
 /**
+ * Renames the VMA that starts at @vaddr and lets it merge with its
+ * neighbors.  A VMA named with a pointer no other VMA uses stays whole
+ * until renamed, so it can be changed or unmapped without a split.
+ *
+ * @return
+ *   0 on success, -ENOENT if no VMA starts at @vaddr
+ */
+int uk_vma_set_name(struct uk_vas *vas, __vaddr_t vaddr, const char *name);
+
+/**
  * Locks @vas against changes from other CPUs, so that a VMA uk_vma_find()
  * returns stays valid until uk_vas_unlock().  The lock nests, and the
  * uk_vma_* functions may be called under it; nothing under it may sleep.

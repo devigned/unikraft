@@ -33,6 +33,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <uk/config.h>
 #include <uk/arch/ctx.h>
 #include <uk/arch/x86_64.h>
 #include <uk/asm.h>
@@ -40,6 +41,16 @@
 #include <uk/lcpu.h>
 
 ENTRY(_ukplat_syscall)
+#if CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
+/* The fixed entry a Hyperlight KVM SMP host loads into LSTAR on every
+ * vCPU (build_kvm_smp_with_cpl0_syscalls).  It is this entry: the same
+ * privilege, the same frame, the same return.  The host validates the
+ * symbol only; see plat/hyperlight/SMP.md.
+ */
+.globl _hyperlight_cpl0_syscall_v1
+.type _hyperlight_cpl0_syscall_v1, @function
+_hyperlight_cpl0_syscall_v1:
+#endif /* CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL */
 	.cfi_startproc simple
 	.cfi_def_cfa rsp, 0
 	.cfi_register rip, rcx
@@ -333,3 +344,6 @@ ENTRY(_ukplat_syscall)
 	 */
 	jmp *%rcx
 	.cfi_endproc
+#if CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
+.size _hyperlight_cpl0_syscall_v1, . - _hyperlight_cpl0_syscall_v1
+#endif /* CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL */

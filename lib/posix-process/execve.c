@@ -74,9 +74,10 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 */
 	UK_ASSERT(pathname);
 
-#if CONFIG_HYPERLIGHT_SMP
+#if CONFIG_HYPERLIGHT_SMP && !CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
 	/* Multi-vCPU partitions have no Linux syscall entry, on the BSP
-	 * or an AP. Only a native image can run there.
+	 * or an AP, unless the image exports the host's CPL0 one. Only a
+	 * native image can run there.
 	 */
 	loader_args.native_only = ukplat_smp_count() > 1;
 #endif

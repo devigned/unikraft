@@ -4,8 +4,9 @@
  *
  * The host enters with RSP = the start block's stack, RDI = vCPU index,
  * RSI = its argument, interrupts off, and CR4 without FSGSBASE.  Both
- * entries set up what a fresh vCPU lacks, point GS at the CPU's per-CPU
- * copy, and call hl_smp_ap_main(id, arg, resumed).
+ * entries set up what a fresh vCPU lacks, point GS (and, for the CPL0
+ * syscall entry, the swapgs base) at the CPU's per-CPU copy, and call
+ * hl_smp_ap_main(id, arg, resumed).
  */
 #include <uk/config.h>
 #include <uk/asm.h>
@@ -26,6 +27,12 @@ ENTRY(\name)
 	addq	$8, %rsp
 	uk_pcpuvar_x86_64_gsval	%rax, %rdi
 	wrgsbase %rax
+#if CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
+	/* The base the syscall entry swaps in: this CPU's too */
+	swapgs
+	wrgsbase %rax
+	swapgs
+#endif
 	andq	$~0xf, %rsp
 	xorl	%ebp, %ebp
 	movq	$\resumed, %rdx

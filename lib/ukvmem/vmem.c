@@ -256,7 +256,7 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 	UK_ASSERT(vend > vstart);
 	UK_ASSERT(vstart >= vma_start->start && vstart < vma_start->end);
 	UK_ASSERT(vend > vma_end->start && vend <= vma_end->end);
-	UK_ASSERT(uk_paging_vaddr_range_isvalid(vstart, vl));
+	UK_ASSERT(uk_paging_vaddr_range_isvalid(vstart, vend - vstart));
 
 	*vaddr = vstart;
 	*len   = vend - vstart;
@@ -354,6 +354,23 @@ static struct uk_vma *vmem_vma_try_merge(struct uk_vma *vma)
 {
 	vmem_vma_try_merge_with_next(vma);
 	return vmem_vma_try_merge_with_prev(vma);
+}
+
+int uk_vma_set_name(struct uk_vas *vas, __vaddr_t vaddr, const char *name)
+{
+	struct uk_vma *vma;
+	int rc = 0;
+
+	vmem_lock(vas);
+	vma = vmem_vma_find(vas, vaddr, 0);
+	if (unlikely(!vma || vma->start != vaddr))
+		rc = -ENOENT;
+	else {
+		vma->name = name;
+		vmem_vma_try_merge(vma);
+	}
+	vmem_unlock(vas);
+	return rc;
 }
 
 static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,

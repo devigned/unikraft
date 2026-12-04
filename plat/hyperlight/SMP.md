@@ -30,7 +30,8 @@ CPU holding a lock can always get an acknowledgement.
 
 `uk_vas_lock()` holds a space across a lookup and the change that
 follows (`mremap`).  Nothing may sleep under it, so file mappings are
-refused (`ENODEV`).
+refused (`ENODEV`), except private ones with
+`HYPERLIGHT_SMP_CPL0_SYSCALL` (see below).
 
 ## Translations
 
@@ -109,21 +110,78 @@ commands; registration is accepted and does nothing.
 `sched_getaffinity(2)` and `sysconf(_SC_NPROCESSORS_ONLN/CONF)` report
 every vCPU of the partition.
 
+## Linux ELF SYSCALL (CPL0)
+
+`CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL` lets a multi-vCPU partition run a
+Linux ELF through `execve()`.  The host must be started with
+`build_kvm_smp_with_cpl0_syscalls()`.  It programs STAR, LSTAR and
+SFMASK on every vCPU before the vCPU's first entry.  LSTAR is the
+global, sized function `_hyperlight_cpl0_syscall_v1`.  It is
+`_ukplat_syscall`, kept by name in the stripped image.  The guest
+writes no MSR.
+
+The binary runs in ring 0 like the kernel, as on one vCPU.  `SYSCALL`
+and its return stay in ring 0, so the kernel is not isolated from the
+binary.
+
+The entry's two `swapgs` read the per-CPU `auxsp` through the hidden
+GS base.  The BSP (`lcpu_start64`) and each AP (`AP_ENTRY`, also on
+resume) set both GS bases to their own per-CPU base.  No other code
+writes the hidden base.  Outside the entry it is always the CPU's own
+base, so a syscall on any vCPU takes its own `auxsp`.  The scheduler
+sets `auxsp` on every switch.  `uk_plat_native_set_auxsp()` records the
+CPU's base as the thread's kernel GS.  The handler loads that GS
+before running C code.  Threads never migrate between vCPUs.
+
+`clone()` rebases a child's GS to another CPU's per-CPU base only when
+the parent ran on its own CPU's per-CPU base.  A GS base a binary set
+for itself is kept.
+
+The guest cannot read LSTAR, so it cannot tell whether the host opted
+in.  Without the host's opt-in, a `SYSCALL` jumps to LSTAR 0 and
+faults.  Only `execve()` checks the configuration.  An external
+loader's direct entry (app-elfloader's `INITRDEXEC`) bypasses it and
+is not supported under SMP.  A one-vCPU (non-SMP) host still has the
+guest program its own SYSCALL MSRs, as before.
+
+The ELF loader maps segments privately from the file.  With this option
+a private file `mmap()` is a copy.  The regular, readable file is first
+read into a kernel buffer through one held reference, with no VMA lock
+held.  Then, with the space locked, anonymous memory is mapped, every
+page is backed (or the call fails with `ENOMEM`), the buffer is copied
+in, and the requested protection is applied.  Later changes to the file
+are not seen.  Whole pages past its end read as zeros instead of raising
+`SIGBUS`.  `MADV_DONTNEED` zeros the copy instead of reloading the file.
+A `MAP_FIXED` that fails after replacing a mapping leaves the range
+unmapped.  Non-regular files are refused (`ENODEV`), as are shared file
+mappings.
+
 ## Limits
 
 - Without `HYPERLIGHT_SMP_SCHED` only the BSP talks to the host.
 - An AP halts by parking.  A park may end early.
 - Lazy AVX enablement is frozen once the first AP starts.  APs take
   the XCR0 the BSP had then.
-- No SYSCALL MSRs or PAT write: the host's MSR filter denies them.
+- The guest writes neither SYSCALL MSRs nor PAT: the host's MSR filter
+  denies them.  Only `HYPERLIGHT_SMP_CPL0_SYSCALL` with the host's
+  opt-in has a SYSCALL entry (see above).
 - No abort or debug port: under SMP the host treats either as fatal.
 - `FEATURE_SMP` bit 0 (fresh boot) only.  Bit 1 (snapshot resume)
   needs generation-aware reset of every cursor, fixed AP entries and
   stacks, quiescent parked APs, canonical register state and an
   enumerated set of page-table roots; none is claimed.
   `hyperlight_paging_reinit()` is not supported.
-- On SMP, native `execve` loaders must declare the native entry contract.
-  Linux ELF `SYSCALL` entry is not available on the BSP or the APs.
+- On SMP without `HYPERLIGHT_SMP_CPL0_SYSCALL`, `execve` loaders must
+  declare the native entry contract, and there is no Linux ELF `SYSCALL`
+  entry on the BSP or the APs.  With it, the entry runs in ring 0, with
+  no isolation and no checkpoints, and host files, stdin and the async
+  batch stay on the BSP.
+- With `HYPERLIGHT_SMP_CPL0_SYSCALL`, inherited limits stay: a
+  synchronous signal (a binary's fault) runs its handler on the
+  kernel's GS base, not the binary's; a `SYSCALL` issued from inside a
+  system call reuses the thread's saved frame and is not supported;
+  `clone()` cannot tell a binary's GS base that equals its CPU's
+  per-CPU base (0 on the BSP) from the kernel's, and rebases it.
 - Large-page splits and copy-on-write PTE updates do not sync.
 - `sched_setaffinity(2)` accepts and ignores its mask.
 - Host files and the async socket batch are BSP-only. AP pthreads can

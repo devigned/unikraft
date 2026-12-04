@@ -23,6 +23,10 @@ HYPERLIGHT_DEBUG_IMAGE := $(HYPERLIGHT_IMAGE).dbg
 HYPERLIGHT_LD_SCRIPT_FLAGS := $(addprefix -Wl$(comma)-dT$(comma), $(UK_PLAT_HYPERLIGHT_DEF_LDS))
 HYPERLIGHT_LD_SCRIPT_FLAGS += $(addprefix -Wl$(comma)-T$(comma), $(HYPERLIGHT_LD_SCRIPT-y) $(EXTRA_LD_SCRIPT-y))
 
+## The host finds the SYSCALL entry of a CPL0 SMP partition by name
+HYPERLIGHT_STRIPFLAGS-$(CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL) += \
+	-K _hyperlight_cpl0_syscall_v1
+
 ##
 ## Link the debug image (unstripped ELF)
 ##
@@ -56,7 +60,7 @@ $(HYPERLIGHT_IMAGE): $(HYPERLIGHT_IMAGE).dbg
 	$(call build_cmd,SCSTRIP,,$@,\
 		$(STRIP) -s \
 			$(SECT_STRIP_FLAGS) $(SECT_STRIP_FLAGS-y) \
-			$(HYPERLIGHT_STRIPFLAGS) \
+			$(HYPERLIGHT_STRIPFLAGS) $(HYPERLIGHT_STRIPFLAGS-y) \
 			$< -o $@ 2>&1 | \
 			{ $(GREP) -Ev \
 				"Empty loadable segment detected|section.*lma.*adjusted to.*" || \
