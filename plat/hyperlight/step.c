@@ -188,6 +188,9 @@ static void hl_emit_yield(__u64 ns)
  * /dev/hlcall reader.
  */
 static const char hl_step_fn_name[] = "step";
+#ifdef HL_PRIVATE_RAMPARK
+extern int hl_private_rampark_step(void);
+#endif
 static const char hl_async_step_fn_name[] = "step_async";
 static void hl_async_init(void)
 {
@@ -1596,6 +1599,13 @@ void hyperlight_step_pump(const __u8 *fc, __u64 fc_len,
 	 */
 	flags = uk_lcpu_save_irqf();
 	uk_lcpu_enable_irq();
+
+#ifdef HL_PRIVATE_RAMPARK
+	/* Only the native rampark fixture links this notification. */
+	if (!hl_pc_name_is(call, hl_step_fn_name) || call->np ||
+	    call->ret_type != HL_RT_VECBYTES || hl_private_rampark_step())
+		UK_CRASH("rampark: unexpected Step or missing waiter\n");
+#endif
 
 #ifdef CONFIG_LIBHOSTSOCK
 	/* A re-entry is the chance to observe socket I/O that arrived while

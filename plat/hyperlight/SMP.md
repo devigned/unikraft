@@ -294,6 +294,33 @@ thread, stack, TLS, auxiliary stack and a heap allocation, then waits on
 a timer. The host drives lowercase `step` (no arguments, empty `VecBytes`)
 after `Yield`. The BSP checks the joined result, 152, before `Exited(0)`.
 
+Use a separate build directory for `WP08_CASE=rampark` with the same
+configuration. Before pairing, check that `step.o` references
+`hl_private_rampark_step` and the linked debug ELF defines it. A stale
+object without the hook can return an idle Yield without running work. Drive
+two ordinary `step()` calls on the original instance. Each wakes one
+already blocked futex waiter; neither wait has a timeout. After the
+first call, require an empty `VecBytes` result, an indefinite `Yield`,
+and no `Exited`. Before the next call the host must observe a retired
+BSP halt, a retired indefinite AP park, the adopted CR3 on both CPUs,
+and no outstanding work, wake, timer or interrupt in the checked host
+state. The guest's idle flag is not evidence of retirement.
+
+The fixed `rampark_sites` object labels six worker locations for bounded
+translation checks: the gates, heap array, stack carry, TLS subtotal,
+thread object and last byte of the auxiliary stack. Require all six
+translations before the next call; do not read through these addresses.
+The worker's stack is not the park continuation:
+`ap_cpu[1].saved_sp` belongs to the idle thread. The second call must
+wake the worker, which computes 167 from TLS, stack and heap; the BSP
+requires exactly one completion before `Exited(0)`.
+
+This sequence does not change generations. A new entry would need the
+BSP dispatch stack and logical yield thread, plus the AP resume entry
+and boot stack, per-CPU GS, idle TLS, auxiliary stack, saved SP and VAS.
+Refreshing BSP queue cursors and lazily resetting the AP lane does not
+reconstruct those objects or the blocked worker. This is not a restore.
+
 ### Gate applications
 
 The gate app (`smptest`) and its host driver run on Linux KVM with
