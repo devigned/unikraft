@@ -141,8 +141,16 @@ re-entry; and a store-buffering litmus test with and without
 `membarrier`.
 
 The scheduler gate (`schedtest`, same driver) runs on 1, 2, 3, 4 and
-8 vCPUs.  It starts pthreads that land on every CPU and checks each
-made progress there; arms timerfds on every CPU and checks each
-fires; terminates threads on other CPUs and joins them; repeats
-create and teardown; and makes host calls from every AP at once.  A
-1-vCPU kernel without `HYPERLIGHT_SMP` must behave as before.
+8 vCPUs.  It does not use pthreads.  It starts threads with the raw
+clone syscall (`CLONE_VM|CLONE_SIGHAND|CLONE_THREAD` with
+`CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID`) and waits for each on its cleared TID with
+`futex(2)`; children exit one at a time.  It checks that the threads
+land on every CPU and make progress there; arms timerfds on every
+CPU and checks each fires; terminates threads on other CPUs and
+waits for them; repeats create and teardown; and makes host calls
+from every AP at once.  A 1-vCPU kernel without `HYPERLIGHT_SMP`
+must behave as before.
+
+The tree has no `pthread_create`.  A native C pthread test needs an
+external libc, such as `lib-musl`, which is not yet part of the
+build.
