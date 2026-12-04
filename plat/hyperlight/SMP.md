@@ -210,6 +210,68 @@ included, as anonymous `MAP_FIXED` does.
 
 ## Testing
 
+### A retained idle boundary is not a checkpoint
+
+On x86-64 KVM, `smp_linux_elf_python_successive_calls` ran on two vCPUs
+with a 256 MiB scratch and the stock Python initrd. The kernel SHA-256
+was `0457a6229df8709476ebc85ef278f4bc2ac980add79aa8fd098b85f18bde8cf7`;
+the 42,508,800-byte archive was
+`4db6d791cede1ac486c3855da54f31c4bc553b51b1ccf590fe2f57068fa8a91b`.
+The guest was unchanged. Diagnostic builds of Hyperlight (`18ede477`)
+and hluk (`7290366b`) sampled the stopped VM and the completed call.
+At normal teardown the host drained the VM for exclusive access to
+the allocator and table slots. It did not capture or re-enter that VM.
+
+Five boots gave the same result at boot and after each of five calls.
+The BSP had retired its halt (the only successful host return path);
+the AP had retired an indefinite park,
+not just set the scheduler's parked flag. Both CR3s named the host
+boot root. The host wake mask, sampled KVM event flags, LAPIC ISR,
+IRR and initial timer count were zero. The probes did not inspect the
+TSC-deadline MSR or external interrupt sources. After each call the
+adapter reported no outstanding async call, call in flight, queued
+terminal result or guest deadline. The test did not request networking.
+The next retained calls
+computed 4, 13 and 29 from prior Python state, then joined threads
+and computed 14. These are observations on a joined host epoch, not
+a proof that an arbitrary Step is idle. Guest run and sleep queues were
+not independently enumerated. No guest queue flag authorizes host capture.
+
+KVM translated the kernel
+heap base into scratch and both endpoints of the archive to their high
+identity addresses. Both probes shared root slot 0, which matched the
+host copy apart from ignored accessed/dirty bits. The first difference
+on each path was its level-3 slot, which pointed to a scratch table
+outside the host's canonical range. The probes did not follow it. The
+allocator cursor was 201,891,840 bytes past the root, not a count of
+canonical root copies. The fixed-table check returned `invalid scratch
+allocator` before comparing all table pages. Two equal CR3s do not
+certify the lower tables or enumerate
+dormant roots: boot even allocates a dummy PML4 before adopting the
+host root. It does not publish that dummy as an address space.
+
+The host can preserve writable kernel ELF pages, including the AP boot
+stack and the saved idle-stack *pointer*. The frame allocator, its
+metadata, kernel heap, anonymous VMAs and their populated pages live in
+scratch. The scheduler's thread objects, stack frames, TLS and auxiliary
+stacks must survive, not just the per-CPU references used to find them.
+Private Linux ELF segment pages are runtime RAM, not writable segments
+of the kernel ELF. Borrowed file data still needs the separate read-only
+initrd mapping. Resetting scratch to bootstrap tables, mailbox and
+empty/prefilled rings does not restore any of that runtime RAM.
+
+The retained path reuses its transport cursors. A generation change
+reattaches lane 0 and H2G on the BSP and G2H on each AP's next use; it
+does not recreate thread stacks. The AP resume entry still returns via
+`ap_cpu[id].saved_sp`; SMP refuses BSP paging reinitialization. Before
+either can re-enter across a generation, the host and guest need a
+contract distinguishing durable RAM and its tables from resettable
+scratch, with an independently bound archive and accounted-for roots.
+The private two-page low-initrd replay (`3bfc6e49`) has no such runtime
+RAM contract. Neither this pause nor that replay enables feature bit 1.
+
+### Gate applications
+
 The gate app (`smptest`) and its host driver run on Linux KVM with
 2, 3, 4 and 8 vCPUs.  They check concurrent malloc/free and
 mmap/munmap/mprotect; a translation removed on one CPU faulting on
