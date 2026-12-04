@@ -23,6 +23,11 @@
 #include <uk/assert.h>
 #include <uk/list.h>
 #include <uk/config.h>
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#include <uk/vmem/vma_types.h>
+#include <hyperlight/private_pin.h>
+static struct uk_vas *pinned_vas;
+#endif
 
 #ifdef CONFIG_UKPLAT_SMP_SYNC
 /* Active virtual address space, one per CPU */
@@ -63,6 +68,10 @@ int uk_vas_set_active(struct uk_vas *vas)
 #ifdef CONFIG_LIBUKPAGING
 	int rc;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (!vas || vas != pinned_vas)
+		return -EPERM;
+#endif
 	rc = uk_paging_pt_set_active(vas->pt);
 	if (unlikely(rc))
 		return rc;
@@ -79,6 +88,16 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 	UK_ASSERT(pt);
 	UK_ASSERT(a);
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (!hl_pin_owns(pt))
+		return -EPERM;
+	uk_paging_pt_lock(pt);
+	if (pinned_vas) {
+		uk_paging_pt_unlock(pt);
+		return -EPERM;
+	}
+	pinned_vas = vas;
+#endif
 	vas->a = a;
 
 #ifdef CONFIG_LIBUKPAGING
@@ -92,6 +111,9 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 
 	UK_INIT_LIST_HEAD(&vas->vma_list);
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	uk_paging_pt_unlock(pt);
+#endif
 	return 0;
 }
 
@@ -99,6 +121,11 @@ void uk_vas_destroy(struct uk_vas *vas)
 {
 	struct uk_vma *vma, *next;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	/* Legacy void API: explicitly refuse before changing anything. */
+	uk_pr_err("Private allocator VAS cannot be destroyed\n");
+	return;
+#endif
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
 		vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
 		vmem_vma_unlink_and_free(vma);
@@ -186,6 +213,10 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 	UK_ASSERT(len);
 	vl = *len;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (vas != pinned_vas || hl_pin_refuses(vstart, vl))
+		return -EPERM;
+#endif
 	UK_ASSERT(vstart <= __VADDR_MAX - vl);
 	vend = vstart + vl;
 
@@ -369,6 +400,10 @@ int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
 	vma = vmem_vma_find(vas, vaddr, 0);
 	if (unlikely(!vma || vma->start != vaddr))
 		rc = -ENOENT;
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	else if (vas != pinned_vas || hl_pin_refuses(vaddr, uk_vma_len(vma)))
+		rc = -EPERM;
+#endif
 	else {
 		/* Neither type keeps state of its own in the VMA */
 		UK_ASSERT(!vma->ops->new && !vma->ops->destroy);
@@ -759,6 +794,13 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	UK_ASSERT(ops);
 	UK_ASSERT(len > 0);
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (order && order != UK_PAGING_PAGE_SHIFT)
+		return -ENOTSUP;
+	/* No borrowed frames in this native, initrd-free fixture. */
+	if (ops == &uk_vma_dma_ops)
+		return -ENOTSUP;
+#endif
 	if (order > 0) {
 		UK_ASSERT(order >= 12);
 
@@ -775,6 +817,11 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 		return -EINVAL;
 
 	va = *vaddr;
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (vas != pinned_vas ||
+	    (va != UK_PAGING_VADDR_ANY && hl_pin_refuses(va, len)))
+		return -EPERM;
+#endif
 	if (va == UK_PAGING_VADDR_ANY) {
 		/* Select the first virtual address range starting at the
 		 * mapping base that can accommodate the requested VMA.
@@ -786,6 +833,10 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 				    len);
 		if (unlikely(va == UK_PAGING_VADDR_INV))
 			return -ENOMEM;
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+		if (hl_pin_refuses(va, len))
+			return -EPERM;
+#endif
 	} else {
 		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl)))
 			return -EINVAL;

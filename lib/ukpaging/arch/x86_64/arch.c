@@ -11,6 +11,9 @@
 #include <uk/fallocbuddy.h>
 #include <uk/paging/arch.h>
 #include <uk/paging.h>
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#include <hyperlight/private_pin.h>
+#endif
 
 int pgarch_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len)
 {
@@ -37,6 +40,14 @@ int pgarch_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len)
 
 	dm_off = pgarch_directmap_paddr_to_vaddr(start);
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	/* Check the actual metadata and frame arguments before adding a zone. */
+	if (!hl_pin_owns(pt) || (__uptr)pt->fa != HL_PIN_START ||
+	    (__uptr)fa_meta != HL_PIN_START + ALIGN_UP(uk_fallocbuddy_size(), 8) ||
+	    start >= HL_PIN_END || start < (__uptr)fa_meta + fa_meta_size ||
+	    dm_off != start || pages != (HL_PIN_END - start) / UK_PAL_PAGE_SIZE)
+		return -EINVAL;
+#endif
 	UK_ASSERT(pt->fa->addmem);
 
 	return pt->fa->addmem(pt->fa, fa_meta, start, pages, dm_off);

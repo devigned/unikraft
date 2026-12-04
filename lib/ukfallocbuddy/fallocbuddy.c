@@ -1345,6 +1345,10 @@ static struct bfa_memblock *bfa_try_merge(struct buddy_framealloc *bfa,
 
 		if ((buddy < zone->start) || (buddy >= zone->end))
 			break;
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+		if (BFA_Lx_SIZE(lvl) > zone->end - buddy)
+			break;
+#endif
 
 		tmp_lvl = lvl;
 		if (bfa_zbit_scan(zone, buddy, &tmp_lvl, lvl, 0, -1))

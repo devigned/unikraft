@@ -23,6 +23,23 @@
 #include <uk/paging.h>
 #include <uk/plat/memory.h>
 #include <uk/print.h>
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#include <hyperlight/private_pin.h>
+
+static int pin_pages(const struct uk_pagetable *pt, __vaddr_t va,
+		     unsigned long pages, unsigned int level)
+{
+	/* This fixture admits only finite ranges of base pages. */
+	if (!hl_pin_owns(pt) || level != UK_PAL_PAGE_LEVEL ||
+	    va == UK_PAL_VADDR_INV || pages > __SZ_MAX / UK_PAL_PAGE_SIZE)
+		return -EPERM;
+	if (hl_pin_refuses(va, pages * UK_PAL_PAGE_SIZE) ||
+	    !UK_PAL_PAGE_ALIGNED(va) ||
+	    !uk_pal_vaddr_range_isvalid(va, pages * UK_PAL_PAGE_SIZE))
+		return -EPERM;
+	return 0;
+}
+#endif
 
 /* Forward declarations */
 static inline int pg_pt_alloc(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
@@ -141,6 +158,10 @@ int uk_paging_pt_set_active(struct uk_pagetable *pt)
 {
 	int rc;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (!hl_pin_owns(pt))
+		return -EPERM;
+#endif
 	rc = uk_pal_pt_write_base(pt->pt_pbase);
 	if (rc)
 		return rc;
@@ -293,6 +314,11 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 #endif /* !CONFIG_PLAT_HYPERLIGHT */
 	int rc;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (initialized || !hl_pin_owns(pt) || start != HL_PIN_START ||
+	    len != HL_PIN_END - HL_PIN_START)
+		return -EPERM;
+#endif
 	/* If this is the first time we setup a new page table, perform
 	 * architecture-dependent initialization of the paging API
 	 */
@@ -326,6 +352,10 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 	/* Initialize the frame allocator and any architecture-dependent parts
 	 * of the new page table
 	 */
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	/* Already owns the active bootstrap root; never allocate another. */
+	return pgarch_pt_init(pt, start, len);
+#endif
 	memset(pt, 0, sizeof(struct uk_pagetable));
 
 	rc = pgarch_pt_init(pt, start, len);
@@ -381,6 +411,9 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 
 int uk_paging_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len)
 {
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	return -EPERM;
+#endif
 	if (len == 0)
 		return 0;
 
@@ -395,6 +428,9 @@ int uk_paging_pt_clone(struct uk_pagetable *pt, struct uk_pagetable *pt_src,
 {
 	int rc;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	return -EPERM;
+#endif
 	UK_ASSERT(pt != pt_src);
 
 	uk_paging_pt_lock(pt_src);
@@ -407,6 +443,9 @@ int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags)
 {
 	int rc;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	return -EPERM;
+#endif
 	UK_ASSERT(pt->pt_vbase != UK_PAL_VADDR_INV);
 	UK_ASSERT(pt->pt_pbase != UK_PAL_PADDR_INV);
 
@@ -951,6 +990,13 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 	if (unlikely(pages == 0))
 		return 0;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (pin_pages(pt, vaddr, pages, level))
+		return -EPERM;
+	if (paddr != UK_PAGING_PADDR_ANY &&
+	    hl_pin_refuses(paddr, pages * UK_PAL_PAGE_SIZE))
+		return -EPERM;
+#endif
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
 	UK_ASSERT(UK_PAL_PAGE_Lx_HAS(level));
 	UK_ASSERT(pages <= (__SZ_MAX / UK_PAL_PAGE_Lx_SIZE(level)));
@@ -1347,6 +1393,10 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 	if (unlikely(pages == 0))
 		return 0;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (pin_pages(pt, vaddr, pages, level))
+		return -EPERM;
+#endif
 	if (vaddr != UK_PAL_VADDR_INV) {
 		/* Ensure that the length does not overflow */
 		UK_ASSERT(level < UK_PAL_PT_LEVELS);
@@ -1536,6 +1586,10 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 	if (unlikely(pages == 0))
 		return 0;
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	if (pin_pages(pt, vaddr, pages, level))
+		return -EPERM;
+#endif
 	if (vaddr != UK_PAL_VADDR_INV) {
 		/* Ensure that the length does not overflow */
 		UK_ASSERT(level < UK_PAL_PT_LEVELS);

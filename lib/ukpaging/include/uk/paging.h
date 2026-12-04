@@ -183,6 +183,9 @@ extern "C" {
 	UK_PAL_PAGE_HUGE_ALIGNED(val)
 
 #if !__ASSEMBLY__
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#include <errno.h>
+#endif
 #include <uk/plat/smp.h>
 
 /**
@@ -447,7 +450,12 @@ static inline int
 uk_paging_pte_write(__vaddr_t pt_vaddr, unsigned int lvl,
 		    unsigned int idx, __pte_t pte)
 {
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	/* No owning root or virtual interval is available at this API. */
+	return -EPERM;
+#else
 	return uk_pal_pte_write(pt_vaddr, lvl, idx, pte);
+#endif
 }
 
 static inline
@@ -459,7 +467,11 @@ __paddr_t uk_paging_pt_read_base(void)
 static inline
 int uk_paging_pt_write_base(__paddr_t pt_paddr)
 {
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	return -EPERM;
+#else
 	return uk_pal_pt_write_base(pt_paddr);
+#endif
 }
 
 static inline

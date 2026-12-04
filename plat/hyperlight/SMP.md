@@ -270,6 +270,30 @@ scratch, with an independently bound archive and accounted-for roots.
 The private two-page low-initrd replay (`3bfc6e49`) has no such runtime
 RAM contract. Neither this pause nor that replay enables feature bit 1.
 
+### Private single-root allocator fixture
+
+`HYPERLIGHT_PRIVATE_ALLOCATOR_TEST` is off by default. It requires the
+paired two-vCPU host, no initrd, and the boot-only `GetRuntimeRamBase`
+and `GetRuntimeRamSize` calls. Only the fixture's 192 MiB identity slot
+at 8 GiB is accepted. Normal native startup still needs `GetExnStackTop`
+before the allocator queries. The guest checks the bootstrap translations
+before writing allocator metadata. Host backing ownership is established
+by the host, not by this check.
+
+The guest keeps the active bootstrap root in scratch; it does not allocate
+a second root. Its new allocator metadata, managed frames and new lower
+tables go in the separate slot. Ordinary threads share the adopted root.
+The guest cannot clone, replace or destroy it, release the identity range,
+or grow the allocator from scratch. DMA VMAs are unsupported. The host
+drains and destroys the instance before releasing its backing. This mode
+is not a restore path.
+
+Use the native `tests/lifecycle/defconfig` with just the private option
+added and build `WP08_CASE=ramstep`. The AP samples the backing of its
+thread, stack, TLS, auxiliary stack and a heap allocation, then waits on
+a timer. The host drives lowercase `step` (no arguments, empty `VecBytes`)
+after `Yield`. The BSP checks the joined result, 152, before `Exited(0)`.
+
 ### Gate applications
 
 The gate app (`smptest`) and its host driver run on Linux KVM with

@@ -30,6 +30,12 @@
 
 #include <hyperlight/hcall.h>
 #include <hyperlight/mem.h>
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#include <hyperlight/private_pin.h>
+#if CONFIG_LIBUKBOOT_HEAP_BASE < HL_PIN_END || CONFIG_LIBUKVMEM_DEFAULT_BASE < HL_PIN_END
+#error "Private allocator fixture requires heap and VMA bases above its direct map"
+#endif
+#endif
 
 /* LIBUKBOOT_INITALLOC follows the boot allocator choice, which a platform
  * cannot select for: without an allocator there is no LIBUKBOOT_HEAP_BASE,
@@ -84,6 +90,87 @@ static inline __paddr_t read_pt_root(void)
 #endif
 }
 
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+static __paddr_t pinned_root;
+
+int hl_pin_owns(const struct uk_pagetable *pt)
+{
+	return pinned_root && pt == &hyperlight_pt &&
+	       pt->pt_pbase == pinned_root &&
+	       pt->pt_vbase == pgarch_directmap_paddr_to_vaddr(pinned_root);
+}
+
+/* Walk only the host's bootstrap tables, before any allocator write.
+ * The host independently admits the slot; PTEs alone prove no ownership.
+ */
+static int hl_pin_boot(void)
+{
+	struct ukplat_memregion_desc *mrd;
+	__u64 base, size, va, root = read_pt_root();
+	__u64 scratch = hl_scratch_base_gpa();
+	int rc;
+
+	if (pinned_root || !root || scratch < HL_PIN_END ||
+	    *(volatile __u64 *)HL_SCRATCH_META_GVA(HL_SCRATCH_NUM_VCPUS_OFF) != 2)
+		return -EINVAL;
+	rc = hl_hcall_ulong("GetRuntimeRamBase", NULL, 0, &base);
+	if (rc)
+		return rc;
+	rc = hl_hcall_ulong("GetRuntimeRamSize", NULL, 0, &size);
+	if (rc)
+		return rc;
+	if (base != HL_PIN_START || size != HL_PIN_END - HL_PIN_START)
+		return -EINVAL;
+	ukplat_memregion_foreach(&mrd, UKPLAT_MEMRT_ANY, 0, 0) {
+		if (mrd->type == UKPLAT_MEMRT_INITRD)
+			return -ENOTSUP;
+		if (mrd->pg_count > __SZ_MAX / HL_PAGE_SIZE ||
+		    hl_pin_refuses(mrd->pbase, mrd->pg_count * HL_PAGE_SIZE) ||
+		    hl_pin_refuses(mrd->vbase, mrd->pg_count * HL_PAGE_SIZE))
+			return -EINVAL;
+	}
+
+	for (va = base; va < HL_PIN_END; va += HL_PAGE_SIZE) {
+		__u64 table = root;
+		int shift;
+
+		for (shift = 39; shift >= 12; shift -= 9) {
+			const volatile __u64 *entries;
+			__u64 e;
+
+			if (table < scratch || table > HL_MAX_GPA + 1 - HL_PAGE_SIZE)
+				return -EINVAL;
+			entries = (void *)pgarch_directmap_paddr_to_vaddr(table);
+			e = entries[(va >> shift) & 511];
+			if ((e & (PTE_PRESENT | PTE_RW)) != (PTE_PRESENT | PTE_RW))
+				return -EINVAL;
+			if (shift != 12 && (e & (1ULL << 7)))
+				return -ENOTSUP;
+			table = e & PTE_ADDR_MASK;
+			if (shift == 12 && (table != va || !(e & PTE_NX) ||
+					    (e & PTE_AVL_COW)))
+				return -EINVAL;
+		}
+	}
+
+	/* No dummy root or switch: the bootstrap BSP already runs on root.
+	 * No AP or VAS exists yet. Publish before pgarch touches metadata.
+	 */
+	hyperlight_pt.pt_pbase = root;
+	hyperlight_pt.pt_vbase = pgarch_directmap_paddr_to_vaddr(root);
+	pinned_root = root;
+	rc = uk_paging_pt_init(&hyperlight_pt, base, size);
+	if (!rc && ((__uptr)hyperlight_pt.fa != base ||
+		    !hyperlight_pt.fa->total_memory ||
+		    hyperlight_pt.fa->total_memory >= size ||
+		    hyperlight_pt.fa->free_memory != hyperlight_pt.fa->total_memory))
+		return -EINVAL;
+	if (!rc)
+		rc = uk_paging_pt_set_active(&hyperlight_pt);
+	return rc;
+}
+#endif
+
 /*
  * Determine how much scratch memory to give the paging frame allocator.
  *
@@ -91,6 +178,7 @@ static inline __paddr_t read_pt_root(void)
  * 2. If the host doesn't register it, compute dynamically:
  *    use 75% of remaining scratch, leaving 25% for CoW faults.
  */
+#ifndef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
 static __sz hl_paging_fa_size(void)
 {
 	__u64 budget;
@@ -110,6 +198,7 @@ static __sz hl_paging_fa_size(void)
 	available = max_avail - bump_pos;
 	return (__sz)((available * 3 / 4) & ~((__u64)__PAGE_SIZE - 1));
 }
+#endif
 
 /*
  * Overrides the weak ukplat_mem_init() from plat/common/memory.c.
@@ -130,6 +219,13 @@ static __sz hl_paging_fa_size(void)
  */
 int ukplat_mem_init(void)
 {
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	int rc = hl_pin_boot();
+
+	if (rc)
+		uk_pr_err("Private allocator admission failed: %d\n", rc);
+	return rc;
+#else
 	struct ukplat_memregion_desc *mrd;
 	__paddr_t scratch_block;
 	__paddr_t root;
@@ -222,6 +318,7 @@ int ukplat_mem_init(void)
 	}
 
 	return 0;
+#endif
 }
 
 /*

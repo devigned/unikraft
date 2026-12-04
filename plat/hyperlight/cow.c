@@ -41,6 +41,9 @@
 
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#include <hyperlight/private_pin.h>
+#endif
 
 static int cow_initialized;
 
@@ -62,6 +65,11 @@ static int cow_initialized;
  */
 static inline __u64 cow_phys_to_virt(__u64 gpa)
 {
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	/* Lower tables allocated after boot are identity mapped. */
+	if (gpa >= HL_PIN_START && gpa < HL_PIN_END)
+		return gpa;
+#endif
 	return gpa + HL_SCRATCH_GVA_MINUS_GPA;
 }
 

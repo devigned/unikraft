@@ -111,6 +111,16 @@ config HYPERLIGHT_SMP_TEST
 	  the kernel's own multi-vCPU tests.  Not a scheduler; excludes
 	  HYPERLIGHT_SMP_SCHED.
 
+config HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+	bool "Private single-root native allocator fixture"
+	default n
+	depends on HYPERLIGHT_SMP_SCHED && LIBUKVMEM
+	depends on !HYPERLIGHT_SMP_CPL0_SYSCALL && !LIBUKPAGING_DIRECTMAP
+	depends on !LIBUKPAGING_STATS && !LIBUKPAGING_5LEVEL
+	help
+	  Requires the paired private host's fixed, instance-owned runtime
+	  slot. Native fresh boot only; no initrd, alternate root or restore.
+
 config HYPERLIGHT_STEP
 	bool
 	default y
