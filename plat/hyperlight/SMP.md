@@ -126,8 +126,8 @@ every vCPU of the partition.
   Linux ELF `SYSCALL` entry is not available on the BSP or the APs.
 - Large-page splits and copy-on-write PTE updates do not sync.
 - `sched_setaffinity(2)` accepts and ignores its mask.
-- Host files and the async socket batch are BSP-only. The native
-  socket gate uses synchronous host calls, without devfs.
+- Host files and the async socket batch are BSP-only. AP pthreads can
+  wait for socket readiness serviced by the BSP's devfs worker.
 - Creating pthreads before libc initialization is not supported.
 - `clone(CLONE_THREAD | CLONE_VFORK, ...)` returns `ENOTSUP`. A thread
   cannot borrow a stack from a peer that group teardown may stop.
@@ -188,3 +188,11 @@ the host calls `step`; for `sockwait` it sends the bytes 1 through 16
 in separate datagrams, one per call after the first. The receiver
 checks each byte before closing its socket. A call must return within
 150 ms. A pass at boot alone does not test Step.
+
+`udpjoin` exercises the devfs path with actual UDP loopback. Add
+`LIBVFSCORE`, `LIBDEVFS`, `LIBHOSTFS` and `LIBUKRANDOM` to the lifecycle
+configuration and build with `WP08_CASE=udpjoin`. Run the resulting
+kernel with the SMP-enabled hluk `smp_kernel_boots_at_each_supported_count`
+test, `HLUK_SMP_NET=1`, and `HLUK_SMP_VCPUS` set to 2, 4 and 8 in turn.
+Two consecutive receivers wait for a datagram and return to `pthread_join`;
+the fixture reports their observed CPU and requires an AP receiver.

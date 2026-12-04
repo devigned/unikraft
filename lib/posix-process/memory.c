@@ -102,31 +102,20 @@ static void exec_owner_drop(struct posix_thread *thread)
 
 #if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
     CONFIG_LIBPOSIX_MMAP
-/* The image a clone child's TID word lies in, while the child exits */
-static __uk_tls struct process_mmap_owner *release_owner;
-
 static void mmap_hold(struct uk_thread *t, struct posix_thread *thread)
 {
 	struct process_mmap_owner *owner = thread->process->mmap_owner;
+	struct clone_release *release = pprocess_clone_release(t);
 
-	if (!owner || !pprocess_clone_child(t) ||
-	    uk_thread_uktls_var(t, release_owner))
+	if (!owner || !release || release->owner)
 		return;
 	uk_refcount_acquire(&owner->references);
-	uk_thread_uktls_var(t, release_owner) = owner;
+	release->owner = owner;
 }
 
-void *pprocess_mmap_take(struct uk_thread *t)
+void pprocess_mmap_drop(struct process_mmap_owner *owner)
 {
-	struct process_mmap_owner *owner = uk_thread_uktls_var(t, release_owner);
-
-	uk_thread_uktls_var(t, release_owner) = __NULL;
-	return owner;
-}
-
-void pprocess_mmap_drop(void *hold)
-{
-	owner_put(hold);
+	owner_put(owner);
 }
 #endif
 

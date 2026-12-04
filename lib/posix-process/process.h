@@ -216,16 +216,20 @@ void uk_process_mmap_exec_commit(void);
 void uk_process_mmap_exec_abort(void);
 #endif
 
-#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
-    CONFIG_LIBPOSIX_MMAP
-/* A clone child's TID word is cleared after it is off its CPU, which may
- * be after its process has ended or exec'd: its image is held from its
- * exit until then.  Take the hold from the child (whose TLS a joiner may
- * free once the word clears) before the clear; drop it after.
+#if CONFIG_UKPLAT_SMP_SYNC
+/* Clone-private state that outlives PTEXIT, including caller-owned TLS.
+ * The collector can itself be a kernel worker without TLS.
  */
-int pprocess_clone_child(const struct uk_thread *t);
-void *pprocess_mmap_take(struct uk_thread *t);
-void pprocess_mmap_drop(void *hold);
+struct clone_release {
+	pid_t *clear_tid;
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+	struct process_mmap_owner *owner;
+#endif
+};
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+struct clone_release *pprocess_clone_release(const struct uk_thread *t);
+void pprocess_mmap_drop(struct process_mmap_owner *owner);
+#endif
 #endif
 
 /* Wake every thread of @pprocess waiting in wait(), to look again */

@@ -419,7 +419,7 @@ static __uk_tls pid_t *child_tid_clear_ref = NULL;
  * until it has switched off its CPU it still runs on the stack that a
  * joiner frees once the TID reads 0 (pfutex_child_released()).
  */
-static __uk_tls int child_tid_at_release;
+static __uk_tls pid_t **child_tid_at_release;
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
 
 /* Store reference for clearing child TID on exit */
@@ -452,19 +452,14 @@ static int pfutex_child_cleartid(void *arg)
  * through pfutex_child_released(): its reference, from clone or from
  * set_tid_address(), is cleared there.
  */
-void pfutex_child_track(struct uk_thread *t)
+void pfutex_child_track(struct uk_thread *t, pid_t **clear_tid)
 {
-	uk_thread_uktls_var(t, child_tid_at_release) = 1;
+	uk_thread_uktls_var(t, child_tid_at_release) = clear_tid;
 }
 
 /* Called by lib/posix-process as it releases clone child @t */
-void pfutex_child_released(struct uk_thread *t)
+void pfutex_child_released(pid_t *ref)
 {
-	pid_t *ref;
-
-	if (!uk_thread_uktls_var(t, child_tid_at_release))
-		return;
-	ref = uk_thread_uktls_var(t, child_tid_clear_ref);
 	if (ref) {
 		__atomic_store_n(ref, 0, __ATOMIC_RELEASE);
 		futex_wake((uint32_t *)ref, 0);
@@ -505,7 +500,8 @@ static int pthread_exit_handler(void *arg)
 	/* Clear child TID at the stored reference */
 #if CONFIG_UKPLAT_SMP_SYNC
 	if (uk_thread_uktls_var(child, child_tid_at_release))
-		; /* at release: pfutex_child_released() */
+		*uk_thread_uktls_var(child, child_tid_at_release) =
+			uk_thread_uktls_var(child, child_tid_clear_ref);
 	else
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
 	if (uk_thread_uktls_var(child, child_tid_clear_ref) != NULL) {

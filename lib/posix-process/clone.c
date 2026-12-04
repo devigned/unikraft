@@ -103,26 +103,22 @@ static __thread uint32_t cl_uktls_magic = CL_UKTLS_SANITY_MAGIC;
 /* lib/posix-futex: the child's TID word, cleared once @t is off its
  * stack; only threads released through _clone_child_gc() are tracked
  */
-void pfutex_child_track(struct uk_thread *t) __weak;
-void pfutex_child_released(struct uk_thread *t) __weak;
+void pfutex_child_track(struct uk_thread *t, pid_t **clear_tid) __weak;
+void pfutex_child_released(pid_t *ref) __weak;
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
 
 /* Runs at release: the child has left its CPU for good */
 static void _clone_child_gc(struct uk_thread *t)
 {
 #if CONFIG_UKPLAT_SMP_SYNC
-#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
-	void *hold = pprocess_mmap_take(t);
-#endif
+	struct clone_release *release = t->priv;
 
-	/* Nothing in @t's TLS is touched after this: it may be the
-	 * joiner's, and freed once the TID word clears
-	 */
 	if (pfutex_child_released)
-		pfutex_child_released(t);
+		pfutex_child_released(release->clear_tid);
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
-	pprocess_mmap_drop(hold);
+	pprocess_mmap_drop(release->owner);
 #endif
+	uk_free(uk_alloc_get_default(), release);
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
 	if (t->name) {
 		free(DECONST(char *, t->name));
@@ -132,9 +128,9 @@ static void _clone_child_gc(struct uk_thread *t)
 
 #if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
     CONFIG_LIBPOSIX_MMAP
-int pprocess_clone_child(const struct uk_thread *t)
+struct clone_release *pprocess_clone_release(const struct uk_thread *t)
 {
-	return t->dtor == _clone_child_gc;
+	return t->dtor == _clone_child_gc ? t->priv : NULL;
 }
 #endif
 
@@ -173,6 +169,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	__u64 tls;
 	__uptr utlsp;
 	char *name;
+	struct clone_release *release = NULL;
 	int ret;
 
 	t = uk_thread_current();
@@ -295,6 +292,13 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	ret = pprocess_begin_create(pprocess);
 	if (ret)
 		return ret;
+#if CONFIG_UKPLAT_SMP_SYNC
+	release = uk_calloc(uk_alloc_get_default(), 1, sizeof(*release));
+	if (!release) {
+		ret = -ENOMEM;
+		goto err_out;
+	}
+#endif
 	name = t->name ? strdup(t->name) : NULL;
 	if ((flags & CLONE_SETTLS)
 #if CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS
@@ -315,7 +319,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 						    true, /* TLS is an UKTLS */
 						    false, /* We want ECTX */
 						    name,
-						    NULL,
+						    release,
 						    _clone_child_gc);
 	} else {
 		/* If no TLS was given or the parent calls us already from
@@ -337,18 +341,21 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 						   s->a_uktls,
 						   false, /* We want ECTX */
 						   name,
-						   NULL,
+						   release,
 						   _clone_child_gc);
 	}
 	/* uk_thread_create_container*() return NULL on error: out of memory */
 	if (!child) {
+#if CONFIG_UKPLAT_SMP_SYNC
+		uk_free(uk_alloc_get_default(), release);
+#endif
 		free(name);
 		ret = -ENOMEM;
 		goto err_out;
 	}
 #if CONFIG_UKPLAT_SMP_SYNC
 	if (pfutex_child_track)
-		pfutex_child_track(child);
+		pfutex_child_track(child, &release->clear_tid);
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
 #ifdef CONFIG_LIBUKDEBUG_ENABLE_ASSERT
 	/* Sanity check that the UKTLS of the child is really a Unikraft TLS:
