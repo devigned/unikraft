@@ -42,6 +42,7 @@
 #include <hyperlight/console.h>
 #include <hyperlight/dispatch.h>
 #include <hyperlight/hcall.h>
+#include <hyperlight/mem.h>
 #include <hyperlight/setup.h>
 
 /* Console init provided by console.c */
@@ -195,6 +196,10 @@ static void _ukplat_entry(struct ukplat_bootinfo *bi)
 	 * rdmsr/wrmsr of it faults with #GP.  STAR/LSTAR/SYSCALL_MASK are
 	 * declared by the host and remain writable here.
 	 */
+#if CONFIG_HYPERLIGHT_SMP
+	/* An SMP host denies every MSR write: no SYSCALL then. */
+	if (*(volatile __u64 *)HL_SCRATCH_META_GVA(HL_SCRATCH_NUM_VCPUS_OFF) <= 1)
+#endif /* CONFIG_HYPERLIGHT_SMP */
 	{
 		extern void _ukplat_syscall(void);
 

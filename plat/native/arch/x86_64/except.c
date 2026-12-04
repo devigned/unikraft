@@ -363,7 +363,7 @@ void uk_plat_native_except_irq_handler(struct uk_plat_native_regs *regs,
 #endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
 }
 
-static struct uk_arch_x86_64_desc_table_ptr64 idtptr;
+static struct uk_arch_x86_64_desc_table_ptr64 idtptr[CONFIG_UKPLAT_CPU_MAXCOUNT];
 
 static inline void idt_fillgate(unsigned int num, void *fun, unsigned int ist,
 				__u32 idx)
@@ -384,12 +384,12 @@ static inline void idt_fillgate(unsigned int num, void *fun, unsigned int ist,
 	desc->p		= 1;
 }
 
-static void idt_init(void)
+static void idt_init(__u32 idx)
 {
 	/* Ensure that traps_table_init has been called */
-	UK_ASSERT(idtptr.limit != 0);
+	UK_ASSERT(idtptr[idx].limit != 0);
 
-	uk_arch_x86_64_lidt(&idtptr);
+	uk_arch_x86_64_lidt(&idtptr[idx]);
 }
 
 static void traps_table_init(__u32 idx)
@@ -664,8 +664,11 @@ static void traps_table_init(__u32 idx)
 	FILL_IRQ_GATE(222, 1);
 	FILL_IRQ_GATE(223, 1);
 
-	idtptr.limit = sizeof(cpu_idt) - 1;
-	idtptr.base = (__u64)&cpu_idt;
+	/* Each CPU loads its own table: the IST fields of one are switched
+	 * off while that CPU nests exceptions (uk_plat_native_except_push_nested())
+	 */
+	idtptr[idx].limit = sizeof(cpu_idt[idx]) - 1;
+	idtptr[idx].base = (__u64)&cpu_idt[idx];
 }
 
 static void uk_plat_native_traps_init(void)
@@ -675,7 +678,7 @@ static void uk_plat_native_traps_init(void)
 	traps_table_init(idx);
 	gdt_init(idx);
 	tss_init(idx);
-	idt_init();
+	idt_init(idx);
 }
 
 __isr __uptr uk_plat_native_except_get_except_stack_base(void)
@@ -683,7 +686,7 @@ __isr __uptr uk_plat_native_except_get_except_stack_base(void)
 	return (__uptr)&lcpu_except_stack;
 }
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_LIBUKPLAT_NATIVE_X2APIC
 static inline int x2apic_enable(void)
 {
 	__u32 eax, ebx, ecx, edx;
@@ -744,17 +747,17 @@ int uk_plat_native_except_send_ipi(__u64 id, __u32 irq)
 	apic_send_ipi(irq, id);
 	return 0;
 }
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_LIBUKPLAT_NATIVE_X2APIC */
 
 __isr int uk_plat_native_except_init(void)
 {
 	int rc __maybe_unused;
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_LIBUKPLAT_NATIVE_X2APIC
 	rc = apic_enable();
 	if (unlikely(rc))
 		return rc;
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_LIBUKPLAT_NATIVE_X2APIC */
 
 	uk_plat_native_traps_init();
 

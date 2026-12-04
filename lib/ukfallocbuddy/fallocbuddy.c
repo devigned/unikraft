@@ -42,6 +42,7 @@
 #include <uk/atomic.h>
 #include <uk/list.h>
 #include <uk/paging.h>
+#include <uk/plat/smp.h>
 #include <uk/print.h>
 #include <uk/isr/string.h>
 
@@ -168,6 +169,11 @@ struct buddy_framealloc {
 
 	struct uk_list_head free_list[BFA_LEVELS];
 	unsigned int free_list_map;
+
+	/* Held across each call through the interface: the allocator does
+	 * not wait on other CPUs, nor fault, while it holds it
+	 */
+	uk_smp_lock_t lock;
 };
 
 /* Forward declarations */
@@ -1206,7 +1212,9 @@ static int bfa_alloc(struct uk_falloc *fa, __paddr_t *paddr,
 		     unsigned long frames, unsigned long flags __unused)
 {
 	struct buddy_framealloc *bfa = (struct buddy_framealloc *)fa;
+	unsigned long irqf;
 	__sz len;
+	int rc;
 
 	UK_ASSERT(frames > 0);
 	UK_ASSERT(frames <= (__SZ_MAX / UK_PAGING_PAGE_SIZE));
@@ -1216,13 +1224,16 @@ static int bfa_alloc(struct uk_falloc *fa, __paddr_t *paddr,
 	/* There is only FALLOC_FLAG_ALIGNED which we implicitly fulfill */
 	UK_ASSERT((flags == 0) || (flags == FALLOC_FLAG_ALIGNED));
 
+	irqf = uk_smp_lock(&bfa->lock);
 	/* If a physical address is given, the caller wants to allocate this
 	 * exact memory range. Otherwise, just take a free one from the list.
 	 */
 	if (*paddr == UK_PAGING_PADDR_ANY)
-		return bfa_do_alloc_any(bfa, paddr, len);
+		rc = bfa_do_alloc_any(bfa, paddr, len);
 	else
-		return bfa_do_alloc(bfa, *paddr, len);
+		rc = bfa_do_alloc(bfa, *paddr, len);
+	uk_smp_unlock(&bfa->lock, irqf);
+	return rc;
 }
 
 static int bfa_do_alloc_any_in_range(struct buddy_framealloc *bfa,
@@ -1283,7 +1294,9 @@ static int bfa_alloc_from_range(struct uk_falloc *fa, __paddr_t *paddr,
 				__paddr_t min, __paddr_t max)
 {
 	struct buddy_framealloc *bfa = (struct buddy_framealloc *)fa;
+	unsigned long irqf;
 	__sz len;
+	int rc;
 
 	UK_ASSERT(frames > 0);
 	UK_ASSERT(frames <= (__SZ_MAX / UK_PAGING_PAGE_SIZE));
@@ -1295,7 +1308,10 @@ static int bfa_alloc_from_range(struct uk_falloc *fa, __paddr_t *paddr,
 
 	UK_ASSERT(min <= max);
 
-	return bfa_do_alloc_any_in_range(bfa, paddr, len, min, max);
+	irqf = uk_smp_lock(&bfa->lock);
+	rc = bfa_do_alloc_any_in_range(bfa, paddr, len, min, max);
+	uk_smp_unlock(&bfa->lock, irqf);
+	return rc;
 }
 
 static struct bfa_memblock *bfa_try_merge(struct buddy_framealloc *bfa,
@@ -1429,7 +1445,9 @@ static int bfa_free(struct uk_falloc *fa, __paddr_t paddr,
 		    unsigned long frames)
 {
 	struct buddy_framealloc *bfa = (struct buddy_framealloc *)fa;
+	unsigned long irqf;
 	__sz len;
+	int rc;
 
 	if (unlikely(frames == 0))
 		return 0;
@@ -1438,7 +1456,10 @@ static int bfa_free(struct uk_falloc *fa, __paddr_t paddr,
 
 	len = frames * UK_PAGING_PAGE_SIZE;
 
-	return bfa_do_free(bfa, paddr, len);
+	irqf = uk_smp_lock(&bfa->lock);
+	rc = bfa_do_free(bfa, paddr, len);
+	uk_smp_unlock(&bfa->lock, irqf);
+	return rc;
 }
 
 static int bfa_do_addmem(struct buddy_framealloc *bfa, void *metadata,
@@ -1471,7 +1492,9 @@ static int bfa_addmem(struct uk_falloc *fa, void *metadata, __paddr_t paddr,
 		      unsigned long frames, __vaddr_t dm_off)
 {
 	struct buddy_framealloc *bfa = (struct buddy_framealloc *)fa;
+	unsigned long irqf;
 	__sz len;
+	int rc;
 
 	if (unlikely(frames == 0))
 		return 0;
@@ -1480,7 +1503,10 @@ static int bfa_addmem(struct uk_falloc *fa, void *metadata, __paddr_t paddr,
 
 	len = frames * UK_PAGING_PAGE_SIZE;
 
-	return bfa_do_addmem(bfa, metadata, paddr, len, dm_off);
+	irqf = uk_smp_lock(&bfa->lock);
+	rc = bfa_do_addmem(bfa, metadata, paddr, len, dm_off);
+	uk_smp_unlock(&bfa->lock, irqf);
+	return rc;
 }
 
 int uk_fallocbuddy_init(struct uk_falloc *fa)
@@ -1498,6 +1524,7 @@ int uk_fallocbuddy_init(struct uk_falloc *fa)
 	bfa->free_list_map = 0;
 
 	bfa->zones = __NULL;
+	bfa->lock = (uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();
 
 	return rc;
 }

@@ -363,6 +363,8 @@ static __u8 *hl_args_buf;
 
 static int hlcall_open(struct device *dev __unused, int mode __unused)
 {
+	if (hl_transport_barred())
+		return ENODEV;
 	/* The buffers for results and host call replies are allocated when
 	 * a driver first opens the device, once host calls are up and their
 	 * payload size known.  Without them a result is refused (EMSGSIZE)
@@ -407,6 +409,9 @@ static int hlcall_read(struct device *dev __unused, struct uio *uio,
 	__u8 *buf;
 	__u64 cap, n;
 
+	if (hl_transport_barred())
+		return ENODEV;
+
 	if (unlikely(!uio->uio_iov || uio->uio_iovcnt < 1))
 		return EINVAL;
 	buf = uio->uio_iov->iov_base;
@@ -450,6 +455,9 @@ static int hlcall_write(struct device *dev __unused, struct uio *uio,
 	__u64 total = 0, pos = 0;
 	__s32 status;
 	int i;
+
+	if (hl_transport_barred())
+		return ENODEV;
 
 	if (unlikely(!uio->uio_iov || uio->uio_iovcnt < 1))
 		return EINVAL;
@@ -777,6 +785,8 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	__u64 bytes, control;
 	__u8 *record;
 
+	if (hl_transport_barred())
+		return ENODEV;
 	hl_hcall_prepare(params, nparams, out, cap);
 	if (hl_async_waiter_count >= 1024)
 		return ENOBUFS;
@@ -1057,6 +1067,8 @@ static int hl_host_call(struct hlcall_hostcall *arg)
 static int hlcall_ioctl(struct device *dev __unused, unsigned long cmd,
 			void *arg)
 {
+	if (hl_transport_barred())
+		return ENODEV;
 	if (unlikely(!arg))
 		return EINVAL;
 
@@ -1125,6 +1137,9 @@ void hl_hcall_interrupt_thread(struct uk_thread *thread)
 #if CONFIG_LIBDEVFS
 	struct hl_async_wait *wait;
 
+	/* The waiter list is the BSP's */
+	if (hl_transport_barred())
+		return;
 	for (wait = hl_async_waiters; wait; wait = wait->next) {
 		if (wait->thread != thread || wait->done)
 			continue;
@@ -1445,6 +1460,11 @@ int hyperlight_step_halt(__nsec wakeup_time)
 {
 	struct uk_thread *cur = uk_thread_current();
 
+	/* The pump and its batch are the BSP's: an AP's halt returns at
+	 * once, as an early wakeup may.
+	 */
+	if (hl_transport_barred())
+		return 1;
 #if CONFIG_LIBDEVFS
 	/* Immediate network replies make threads runnable again. Let the
 	 * existing idle loop schedule them before declaring the VM blocked.

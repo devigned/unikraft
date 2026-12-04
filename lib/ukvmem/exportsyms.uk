@@ -2,6 +2,9 @@ uk_vas_get_active
 uk_vas_set_active
 uk_vas_init
 uk_vas_destroy
+uk_vas_lock
+uk_vas_unlock
+uk_vas_nopaging_cpu
 
 uk_vma_find
 uk_vma_map

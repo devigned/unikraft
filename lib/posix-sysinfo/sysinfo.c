@@ -40,6 +40,7 @@
 #include <uk/config.h>
 #include <sys/sysinfo.h>
 #include <uk/syscall.h>
+#include <uk/plat/smp.h>
 
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/paging.h>
@@ -120,8 +121,8 @@ long pathconf(const char *path __unused, int name __unused)
 
 long sysconf(int name)
 {
-	if (name == _SC_NPROCESSORS_ONLN)
-		return 1;
+	if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF)
+		return ukplat_smp_count();
 
 	if (name == _SC_PAGESIZE)
 		return __PAGE_SIZE;

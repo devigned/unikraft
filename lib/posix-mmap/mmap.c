@@ -177,6 +177,13 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 		if (unlikely(!UK_PAGING_PAGE_ALIGNED(offset)))
 			return -EINVAL;
 
+#if CONFIG_UKPLAT_SMP_SYNC
+		/* Filling a file mapping reads the file, which may sleep,
+		 * under the space's spinlock.  Refuse before anything else
+		 * is done (a fixed mapping would split what it lands on).
+		 */
+		return -ENODEV;
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 		switch (uk_fdtab_shim_get(fd, &sf)) {
 		case UK_SHIM_LEGACY:
 #if CONFIG_LIBVFSCORE
@@ -276,10 +283,9 @@ UK_SYSCALL_R_DEFINE(int, munmap, void *, addr, size_t, len)
 	return 0;
 }
 
-static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
-		     void *new_addr)
+static int do_mremap_locked(struct uk_vas *vas, void *addr, size_t old_len,
+			    size_t new_len, int flags, void *new_addr)
 {
-	struct uk_vas *vas = uk_vas_get_active();
 	__vaddr_t start = (__vaddr_t)addr, extension;
 	__vaddr_t target = (__vaddr_t)new_addr;
 	const struct uk_vma *vma;
@@ -377,6 +383,21 @@ static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
 			      vflags, vma->name, &uk_vma_anon_ops, NULL,
 			      vma->owner);
 	return rc == -EEXIST ? -ENOMEM : rc;
+}
+
+/* The space stays locked from lookup to resize: the VMA found must be
+ * the one that grows or shrinks, whatever other CPUs do.
+ */
+static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
+		     void *new_addr)
+{
+	struct uk_vas *vas = uk_vas_get_active();
+	int rc;
+
+	uk_vas_lock(vas);
+	rc = do_mremap_locked(vas, addr, old_len, new_len, flags, new_addr);
+	uk_vas_unlock(vas);
+	return rc;
 }
 
 UK_LLSYSCALL_R_DEFINE(void *, mremap, void *, addr, size_t, old_len,

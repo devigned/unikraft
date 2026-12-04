@@ -54,6 +54,13 @@ int file_vma_op_new(struct uk_vas *vas, __vaddr_t vaddr __unused,
 	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(args->offset));
 	UK_ASSERT(vma);
 
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+	/* The VMA list and page table are under a spinlock with interrupts
+	 * off, across which reading the file, which may sleep, cannot be.
+	 */
+	return -ENODEV;
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
+
 	/* Writable shared mappings are not supported.
 	 * Read-only shared mappings are partially supported.
 	 *

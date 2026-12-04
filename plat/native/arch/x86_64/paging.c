@@ -72,8 +72,13 @@ int uk_plat_native_paging_init(void)
 		uk_pr_crit("Page table attributes are not supported.\n");
 		return -ENOTSUP;
 	}
-	/* Reset PAT to default value */
+	/*
+	 * Reset PAT to default value.  A Hyperlight SMP partition denies
+	 * every MSR write; its vCPUs start with the reset (default) PAT.
+	 */
+#ifndef CONFIG_HYPERLIGHT_SMP
 	uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_PAT, __X86_64_PAT_DEFAULT);
+#endif /* !CONFIG_HYPERLIGHT_SMP */
 
 	uk_arch_x86_64_cpuid(0x80000008, 0, &eax, &ebx, &ecx, &edx);
 

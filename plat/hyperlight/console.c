@@ -42,6 +42,57 @@
 #include <hyperlight/hcall.h>
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
+#include <uk/plat/smp.h>
+
+#if CONFIG_HYPERLIGHT_SMP
+static inline __u64 hl_transport_num_vcpus_meta(void)
+{
+	return *(volatile __u64 *)HL_SCRATCH_META_GVA(HL_SCRATCH_NUM_VCPUS_OFF);
+}
+#endif /* CONFIG_HYPERLIGHT_SMP */
+
+#if CONFIG_HYPERLIGHT_SMP_TEST
+/* Test bring-up only: AP output waits here until the BSP next writes. */
+static char hl_ap_log[16384];
+static __sz hl_ap_log_len;
+static uk_smp_lock_t hl_ap_log_lock = UK_SMP_LOCK_INITIALIZER();
+
+static void hl_ap_log_put(const char *buf, __sz len)
+{
+	unsigned long f = uk_smp_lock(&hl_ap_log_lock);
+
+	if (len > sizeof(hl_ap_log) - hl_ap_log_len)
+		len = sizeof(hl_ap_log) - hl_ap_log_len;
+	for (__sz i = 0; i < len; i++)
+		hl_ap_log[hl_ap_log_len + i] = buf[i];
+	hl_ap_log_len += len;
+	uk_smp_unlock(&hl_ap_log_lock, f);
+}
+
+static void hl_ap_log_flush(void)
+{
+	static char out[sizeof(hl_ap_log)];
+	unsigned long f;
+	__sz n;
+
+	if (!__atomic_load_n(&hl_ap_log_len, __ATOMIC_RELAXED))
+		return;
+	f = uk_smp_lock(&hl_ap_log_lock);
+	n = hl_ap_log_len;
+	for (__sz i = 0; i < n; i++)
+		out[i] = hl_ap_log[i];
+	hl_ap_log_len = 0;
+	uk_smp_unlock(&hl_ap_log_lock, f);
+	if (hl_hcall_ready())
+		(void)hl_call_host_write_err(out, n);
+}
+
+/* Called by the test on the BSP: print what the APs have written */
+void hl_smp_test_flush_log(void)
+{
+	hl_ap_log_flush();
+}
+#endif /* CONFIG_HYPERLIGHT_SMP_TEST */
 
 /*
  * HostWrite once the hcall subsystem is up; what it did not send, and all
@@ -50,6 +101,27 @@
 static __ssz hl_console_write(const char *buf, __sz len, int err, int async)
 {
 	__ssz sent = 0;
+
+#if CONFIG_HYPERLIGHT_SMP
+	/* An SMP host takes neither DebugPrint nor a call from an AP, whose
+	 * per-vCPU queue the kernel does not yet drive: such output is lost.
+	 */
+	if (ukplat_smp_idx() != 0) {
+#if CONFIG_HYPERLIGHT_SMP_TEST
+		hl_ap_log_put(buf, len);
+#endif /* CONFIG_HYPERLIGHT_SMP_TEST */
+		return len;
+	}
+	if (hl_transport_num_vcpus_meta() > 1) {
+#if CONFIG_HYPERLIGHT_SMP_TEST
+		hl_ap_log_flush();
+#endif /* CONFIG_HYPERLIGHT_SMP_TEST */
+		if (hl_hcall_ready())
+			(void)(err ? hl_call_host_write_err(buf, len) :
+				     hl_call_host_write(buf, len));
+		return len;
+	}
+#endif /* CONFIG_HYPERLIGHT_SMP */
 
 	if (hl_hcall_ready()) {
 		sent = async ? hl_call_host_write_async(buf, len, err) :

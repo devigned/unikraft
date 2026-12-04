@@ -25,6 +25,7 @@
 #include <uk/print.h>
 #include <uk/plat/common/bootinfo.h>
 
+#include <uk/plat/smp.h>
 #include <hyperlight/dispatch.h>
 #include <hyperlight/hcall.h>
 #include <hyperlight/outb.h>
@@ -213,6 +214,14 @@ static int hyperlight_shutdown(void)
  */
 static int hyperlight_crash(void)
 {
+#if CONFIG_HYPERLIGHT_SMP_TEST
+	/* An AP that crashes stops here; the test's BSP times out and
+	 * prints the AP's report.
+	 */
+	if (ukplat_smp_idx() != 0)
+		for (;;)
+			__asm__ __volatile__("cli; hlt");
+#endif /* CONFIG_HYPERLIGHT_SMP_TEST */
 	hyperlight_out32(102, 0x0000FF01);
 	__builtin_unreachable();
 }

@@ -24,6 +24,7 @@
 #include <uk/assert.h>
 #include <uk/essentials.h>
 #include <uk/print.h>
+#include <uk/plat/smp.h>
 
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
@@ -91,6 +92,8 @@ static __u64 h2g_slots;
 static __u16 h2g_bufs;		/* receive buffers posted at a time */
 
 static volatile __u64 *mbx;	/* initialisation mailbox */
+static __u64 nvcpus = 1;	/* vCPUs the arena is sized for */
+static __u8 *smp_ctl;		/* start blocks, then IPI controls */
 
 /* Mailbox values (hyperlight-common transport.rs MailboxValue). */
 #define HL_MBX_INIT_PENDING	0
@@ -264,6 +267,25 @@ static int h2g_prefill(void)
 	return 0;
 }
 
+__u64 hl_transport_num_vcpus(void)
+{
+	return nvcpus;
+}
+
+volatile __u64 *hl_transport_start_block(__u64 id)
+{
+	if (!smp_ctl || id >= nvcpus)
+		return __NULL;
+	return (volatile __u64 *)(smp_ctl + 64 * id);
+}
+
+volatile __u64 *hl_transport_ipi_control(__u64 id)
+{
+	if (!smp_ctl || id >= nvcpus)
+		return __NULL;
+	return (volatile __u64 *)(smp_ctl + 64 * (nvcpus + id));
+}
+
 /* ── Init ──────────────────────────────────────────────────────── */
 
 static __u64 meta(__u64 off)
@@ -285,6 +307,7 @@ int hl_transport_init(void)
 	__u64 h2g_size = meta(HL_SCRATCH_H2G_QUEUE_SIZE_OFF);
 	__u64 h2g_pages = meta(HL_SCRATCH_H2G_POOL_PAGES_OFF);
 	__u64 base_gpa, arena_end, h2g_ring, mbx_off, g2h_pool, end;
+	__u64 smp_start_off = 0;
 	__u8 *arena;
 
 	h2g_buf_size = meta(HL_SCRATCH_H2G_BUFFER_SIZE_OFF);
@@ -329,8 +352,26 @@ int hl_transport_init(void)
 	/* TransportArena::new */
 	h2g_ring = ALIGN_UP(vq_ring_len(g2h_size), VQ_DESC_ALIGN);
 	mbx_off = ALIGN_UP(h2g_ring + vq_ring_len(h2g_size), sizeof(__u64));
-	g2h_pool = ALIGN_UP(mbx_off + sizeof(__u64), HL_PAGE);
-	end = g2h_pool + (g2h_pages + h2g_pages) * HL_PAGE;
+	g2h_pool = mbx_off + sizeof(__u64);
+	/* TransportArena::new_smp: with N > 1 vCPUs, the other N-1 G2H
+	 * rings, then N start blocks and N IPI controls, precede the pools;
+	 * the other G2H pools follow H2G's.  One vCPU moves nothing.
+	 */
+	nvcpus = meta(HL_SCRATCH_NUM_VCPUS_OFF);
+	if (!nvcpus)
+		nvcpus = 1;
+	if (nvcpus > HL_MAX_VCPUS) {
+		uk_pr_err("transport: %lu vCPUs\n", (unsigned long)nvcpus);
+		return -1;
+	}
+	if (nvcpus > 1) {
+		g2h_pool = ALIGN_UP(g2h_pool, VQ_DESC_ALIGN) + (nvcpus - 1) *
+			   ALIGN_UP(vq_ring_len(g2h_size), VQ_DESC_ALIGN);
+		smp_start_off = ALIGN_UP(g2h_pool, 64);
+		g2h_pool = smp_start_off + 2 * 64 * nvcpus;
+	}
+	g2h_pool = ALIGN_UP(g2h_pool, HL_PAGE);
+	end = g2h_pool + (nvcpus * g2h_pages + h2g_pages) * HL_PAGE;
 	/* The arena must end where the host's placement allows
 	 * (hl_scratch_transport_end_for).  A host that reserves fewer top or
 	 * gap pages than this kernel (scratch_top.h) fails here; one that
@@ -343,6 +384,8 @@ int hl_transport_init(void)
 		return -1;
 	}
 
+	if (nvcpus > 1)
+		smp_ctl = arena + smp_start_off;
 	vq_attach(&g2h, arena, g2h_size);
 	vq_attach(&h2g, arena + h2g_ring, h2g_size);
 	mbx = (volatile __u64 *)(arena + mbx_off);
@@ -387,6 +430,11 @@ static void transport_refresh(void)
 
 int hl_transport_ready(void)
 {
+	/* One set of rings, driven by the BSP: an AP touching them would
+	 * race the BSP, and the host serves only the notifying vCPU's queue.
+	 */
+	if (hl_transport_barred())
+		return 0;
 	if (!transport_ready || transport_broken)
 		return 0;
 	transport_refresh();
@@ -661,7 +709,7 @@ __s64 hl_transport_recv(__u8 *buf, __u64 cap, __u8 *kind, __u32 *cid,
 	*kind = 0;
 	*cid = 0;
 	*control_len = 0;
-	if (unlikely(!transport_ready))
+	if (unlikely(!transport_ready || hl_transport_barred()))
 		return -1;
 
 	transport_refresh();
@@ -728,7 +776,7 @@ out:
 
 int hl_transport_init_complete(void)
 {
-	if (!transport_ready)
+	if (!transport_ready || hl_transport_barred())
 		return -1;
 	*mbx = HL_MBX_INIT_PENDING;
 	/* The host builds snapshot bootstrap images independently of live

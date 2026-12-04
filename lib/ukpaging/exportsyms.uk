@@ -10,6 +10,8 @@ uk_paging_pt_clone
 uk_paging_pt_free
 uk_paging_pt_get_active
 uk_paging_pt_init
+uk_paging_pt_lock
 uk_paging_pt_set_active
+uk_paging_pt_unlock
 uk_paging_pt_walk
 uk_paging_virt_to_phys

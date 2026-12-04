@@ -31,6 +31,8 @@ static int g_hcall_busy;
 
 static int hcall_enter(unsigned long *irqf)
 {
+	if (hl_transport_barred())
+		return -1;
 	ukplat_spin_lock_irqsave(&g_hcall_lock, *irqf);
 	if (g_hcall_busy) {
 		ukplat_spin_unlock_irqrestore(&g_hcall_lock, *irqf);
@@ -176,6 +178,8 @@ static int read_stdin(char *out_buf, __sz buf_sz, int async)
 	struct hl_param p = { .type = HL_PV_HLINT,
 			     .i32_val = MIN(buf_sz, (__sz)4096) };
 
+	if (hl_transport_barred())
+		return -EIO;
 	if (!buf_sz)
 		return 0;
 

@@ -46,6 +46,9 @@
 #define HL_SCRATCH_H2G_QUEUE_SIZE_OFF	0x58 /* H2G descriptors */
 #define HL_SCRATCH_H2G_POOL_PAGES_OFF	0x60 /* H2G pool pages */
 #define HL_SCRATCH_H2G_BUFFER_SIZE_OFF	0x68 /* H2G receive buffer size */
+/* u64: vCPUs; 0 means 1.  A one-vCPU host never writes it. */
+#define HL_SCRATCH_NUM_VCPUS_OFF	0x70
+#define HL_MAX_VCPUS		64
 
 /* Computed addresses */
 #define HL_SCRATCH_SIZE_GVA	(HL_SCRATCH_TOP_GVA + 1 - HL_SCRATCH_SIZE_OFF)

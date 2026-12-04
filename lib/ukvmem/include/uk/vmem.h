@@ -38,6 +38,7 @@
 #include <uk/arch/types.h>
 #include <uk/list.h>
 #include <uk/alloc.h>
+#include <uk/plat/smp.h>
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif /* CONFIG_LIBUKPAGING */
@@ -72,6 +73,34 @@ struct uk_vas {
 	unsigned long flags;
 };
 
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+/* With several CPUs on one space, demand paging is disabled per CPU:
+ * a probe on one must not fail another's fault.
+ */
+extern unsigned long uk_vas_nopaging_cpu[CONFIG_UKPLAT_CPU_MAXCOUNT];
+
+static inline unsigned long uk_vas_paging_savef(struct uk_vas *vas __unused)
+{
+	unsigned long *f = &uk_vas_nopaging_cpu[ukplat_smp_idx()];
+	unsigned long saved = *f;
+
+	*f = UK_VAS_FLAG_NO_PAGING;
+	return saved;
+}
+
+static inline void uk_vas_paging_restoref(struct uk_vas *vas __unused,
+					  unsigned long flag)
+{
+	uk_vas_nopaging_cpu[ukplat_smp_idx()] = flag;
+}
+
+/* Whether demand paging is disabled in @vas on this CPU */
+static inline int uk_vas_paging_disabled(struct uk_vas *vas)
+{
+	return (vas->flags & UK_VAS_FLAG_NO_PAGING) ||
+	       uk_vas_nopaging_cpu[ukplat_smp_idx()];
+}
+#else /* !CONFIG_UKPLAT_SMP_SYNC */
 /**
  * Returns the current paging flag and temporarily disables demand-paging for
  * the address space.
@@ -103,6 +132,13 @@ static inline void uk_vas_paging_restoref(struct uk_vas *vas,
 {
 	vas->flags = (vas->flags & ~UK_VAS_FLAG_NO_PAGING) | flag;
 }
+
+/* Whether demand paging is disabled in @vas */
+static inline int uk_vas_paging_disabled(struct uk_vas *vas)
+{
+	return vas->flags & UK_VAS_FLAG_NO_PAGING;
+}
+#endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
 /** Virtual memory area (VMA) */
 struct uk_vma {
@@ -449,6 +485,15 @@ void uk_vas_destroy(struct uk_vas *vas);
  *   Performing any operations on the virtual address space may free the VMA.
  */
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
+
+/**
+ * Locks @vas against changes from other CPUs, so that a VMA uk_vma_find()
+ * returns stays valid until uk_vas_unlock().  The lock nests, and the
+ * uk_vma_* functions may be called under it; nothing under it may sleep.
+ * Without CONFIG_UKPLAT_SMP_SYNC both do nothing.
+ */
+void uk_vas_lock(struct uk_vas *vas);
+void uk_vas_unlock(struct uk_vas *vas);
 
 /**
  * Returns the first VMA in the VAS sorted by ascending virtual address or

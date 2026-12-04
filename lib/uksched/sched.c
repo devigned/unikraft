@@ -38,6 +38,7 @@
 #include <sys/membarrier.h>
 #include <uk/plat/config.h>
 #include <uk/plat/time.h>
+#include <uk/plat/smp.h>
 #include <uk/alloc.h>
 #include <uk/lcpu.h>
 #include <uk/sched.h>
@@ -453,17 +454,20 @@ void uk_sched_dumpk_threads(int klvl, struct uk_sched *s)
 UK_SYSCALL_R_DEFINE(int, sched_getaffinity, int, pid, long, cpusetsize,
 						unsigned long*, mask)
 {
-	UK_WARN_STUBBED();
-	/* NOTE: Some applications use this to get the count of CPUs,
-	 *       and the result must be positive.
-	 *       So just return CPU0 to make them run.
-	 */
-	UK_ASSERT(cpusetsize > 0);
-	UK_ASSERT(mask);
-	memset(mask, 0, cpusetsize);
+	unsigned int n = ukplat_smp_count();
+	unsigned int i;
 
-	/* Set CPU0 */
-	*mask = 1UL << 0;
+	/* Applications count CPUs with this: report every CPU the platform
+	 * provides.  There is no placement; any thread may run anywhere.
+	 */
+	if (unlikely(cpusetsize <= 0 || !mask))
+		return -EINVAL;
+	if (unlikely((unsigned long)cpusetsize * 8 < n))
+		return -EINVAL;
+	memset(mask, 0, cpusetsize);
+	for (i = 0; i < n; i++)
+		mask[i / (8 * sizeof(*mask))] |=
+			1UL << (i % (8 * sizeof(*mask)));
 
 	return cpusetsize;
 }
@@ -498,8 +502,10 @@ UK_LLSYSCALL_R_DEFINE(int, membarrier, int, cmd, unsigned int, flags,
 	 *
 	 * Without SMP support membarrier is a no-op, since only a single thread
 	 * -- the one calling membarrier -- can run at one time.
-	 * With SMP support, membarrier needs to force (a subset of) cores on
-	 * the system to execute memory barriers.
+	 * With SMP support, ukplat_smp_sync() returns after every other CPU in
+	 * the guest has executed a full barrier.  All threads share one
+	 * address space, so the private and global commands are alike, and
+	 * no registration is needed.
 	 */
 	if (unlikely(flags))
 		return -EINVAL;
@@ -510,12 +516,12 @@ UK_LLSYSCALL_R_DEFINE(int, membarrier, int, cmd, unsigned int, flags,
 	case MEMBARRIER_CMD_GLOBAL_EXPEDITED:
 	case MEMBARRIER_CMD_PRIVATE_EXPEDITED:
 	case MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE:
-		/* TODO: implement real cross-core barrier when SMP supported */
+		ukplat_smp_sync();
 		return 0;
 	case MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED:
 	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED:
 	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE:
-		/* Registrations not supported; no-op */
+		/* Nothing to register: every command covers every CPU */
 		return 0;
 	default:
 		return -EINVAL;
