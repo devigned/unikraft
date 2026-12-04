@@ -154,7 +154,20 @@ are not seen.  Whole pages past its end read as zeros instead of raising
 `SIGBUS`.  `MADV_DONTNEED` zeros the copy instead of reloading the file.
 A `MAP_FIXED` that fails after replacing a mapping leaves the range
 unmapped.  Non-regular files are refused (`ENODEV`), as are shared file
-mappings.
+mappings.  A caller's address must lie between the VMEM base
+(`LIBUKVMEM_DEFAULT_BASE`) and the top of the lower canonical half: the
+host's identity-mapped pages below the heap and the scratch alias have
+no VMAs, so a copy there would overwrite them.  The build refuses a VMEM
+(or anonymous) base outside that window.  Outside that
+window a hint is ignored and `MAP_FIXED` fails with `ENOMEM`.  Anonymous
+`mmap()` with an address there is unchanged and not supported.
+`PROT_NONE` file mappings are refused (`ENOTSUP`): the pages are
+populated, and a present page stays readable.  Inside the window a
+`MAP_FIXED` still replaces whatever VMA it covers, kernel stacks
+included, as anonymous `MAP_FIXED` does.  Until the call returns, other
+vCPUs touching the range may see zeros, a partial copy or a writable
+page; the loader maps a fresh range, but `execve()` does not stop the
+caller's other threads, so this holds only if none touches it.
 
 ## Limits
 

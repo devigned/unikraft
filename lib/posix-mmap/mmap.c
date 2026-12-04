@@ -84,6 +84,14 @@ static inline unsigned long prot_to_attr(int prot)
 #include <vfscore/vnode.h>
 #endif /* CONFIG_LIBVFSCORE */
 
+/* Pages the host or boot code mapped have no VMA, so a map there succeeds,
+ * WILLNEED skips their present PTEs and the copy would land on them: the
+ * identity-mapped image, PEB and initrd (below the heap) and the scratch
+ * alias (upper canonical half). A caller's address must stay between the
+ * VMA base and the top of the lower half (x86-64, 4-level).
+ */
+#define MMAP_COPY_VADDR_TOP	0x0000800000000000UL
+
 static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				int fd, off_t offset);
 #endif /* MMAP_PRIVATE_COPY */
@@ -646,6 +654,11 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 
 	if (unlikely(prot & ~VALID_PROT_MASK))
 		return -EINVAL;
+	/* Every page is populated, and on x86-64 a present page is readable:
+	 * PROT_NONE could not be honoured
+	 */
+	if (unlikely(prot == PROT_NONE))
+		return -ENOTSUP;
 
 	/* do_mmap() checked len and offset; the page rounding cannot wrap */
 	len = UK_PAGING_PAGE_ALIGN_UP(len);
@@ -657,7 +670,9 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				return -EINVAL;
 			vaddr = UK_PAGING_VADDR_ANY;
 		} else if (vaddr > __VADDR_MAX - len ||
-			   !uk_paging_vaddr_range_isvalid(vaddr, len)) {
+			   !uk_paging_vaddr_range_isvalid(vaddr, len) ||
+			   vaddr < vas->vma_base ||
+			   vaddr + len > MMAP_COPY_VADDR_TOP) {
 			if (exact)
 				return -ENOMEM;
 			vaddr = UK_PAGING_VADDR_ANY;
