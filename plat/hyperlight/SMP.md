@@ -365,7 +365,13 @@ ordinary store to the same private read-only test byte. The first uses
 the boot gate; the second uses the installed PAL vectors. Expect one
 32-bit Abort on port 102, `0x48500003` or `0x48500004`, respectively.
 Neither case returns a successful Halt. Omit both controls for `stepwait`.
-The original VM must dispatch, start and resume the AP, then exit zero.
+Use a separate build directory and verify the linked `hyperlight_step_pump`
+calls `hl_private_rampark_step`; that private hook is shared by the two
+test builds, not by ordinary guests. The first `step()`
+wakes the main thread to wait on a second futex. Only a later `step()`
+can release that wait and start the original AP workload.
+Require a nonterminal Yield between calls, an actual
+timed AP park and park return, and one `Exited(0)` on the original VM.
 No scratch replacement is part of this test.
 
 ### Gate applications
