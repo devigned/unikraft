@@ -183,7 +183,8 @@ extern "C" {
 	UK_PAL_PAGE_HUGE_ALIGNED(val)
 
 #if !__ASSEMBLY__
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#if defined(CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST) || defined(CONFIG_HYPERLIGHT_PTBOOT)
+#define UK_PAGING_HL_SINGLE_ROOT
 #include <errno.h>
 #endif
 #include <uk/plat/smp.h>
@@ -343,6 +344,9 @@ struct uk_pagetable {
 		struct {
 			__paddr_t paddr;
 			unsigned long frames;
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+			int pool_table;
+#endif
 		} defer[UK_PAGING_PT_DEFER_MAX];
 	} sync;
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
@@ -450,7 +454,7 @@ static inline int
 uk_paging_pte_write(__vaddr_t pt_vaddr, unsigned int lvl,
 		    unsigned int idx, __pte_t pte)
 {
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	/* No owning root or virtual interval is available at this API. */
 	return -EPERM;
 #else
@@ -467,7 +471,7 @@ __paddr_t uk_paging_pt_read_base(void)
 static inline
 int uk_paging_pt_write_base(__paddr_t pt_paddr)
 {
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	return -EPERM;
 #else
 	return uk_pal_pt_write_base(pt_paddr);

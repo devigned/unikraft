@@ -341,6 +341,33 @@ and boot stack, per-CPU GS, idle TLS, auxiliary stack, saved SP and VAS.
 Refreshing BSP queue cursors and lazily resetting the AP lane does not
 reconstruct those objects or the blocked worker. This is not a restore.
 
+### Private table-pool boot
+
+`HYPERLIGHT_PTBOOT` builds a different x86-64 ELF for a pinned host
+launch. It does not enable snapshot resume. Use `tests/lifecycle/defconfig`
+with that option, `WP08_CASE=stepwait`, two vCPUs and no archive. Do not
+enable the older private allocator fixture. Run
+`python3 tests/ptboot-link.py ELF ELF.dbg` (paths relative to this
+directory) with GNU binutils to obtain the link inputs for the host plan.
+The printed hash is an observation, not a policy pin.
+
+The host maps the sealed boot description at the rounded load end; the
+page is not BSS. BSP boot, dispatch, AP
+start and AP park return all address it relative to RIP. Each incoming
+stack must be writable before entry. Ordinary dispatch and park return
+require the PAL descriptor tables of the live vCPU; they are not cold
+entries. The linked AP entry stacks are contiguous and have no individual
+guard page. A dispatch with ZF set is refused.
+
+On separate fresh launches, `GetCmdLine` may return exactly
+`ptboot.test=early-ro` or `ptboot.test=normal-ro`. Both request an
+ordinary store to the same private read-only test byte. The first uses
+the boot gate; the second uses the installed PAL vectors. Expect one
+32-bit Abort on port 102, `0x48500003` or `0x48500004`, respectively.
+Neither case returns a successful Halt. Omit both controls for `stepwait`.
+The original VM must dispatch, start and resume the AP, then exit zero.
+No scratch replacement is part of this test.
+
 ### Gate applications
 
 The gate app (`smptest`) and its host driver run on Linux KVM with

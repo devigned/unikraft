@@ -8,6 +8,9 @@
 #include <uk/asm.h>
 #include <uk/lcpu.h>
 #include <hyperlight/scratch_top.h>
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+#include <hyperlight/ptboot_asm.h>
+#endif
 
 /* Boot startup args struct offsets */
 #define LCPU_SARGS_ENTRY_OFFSET		0x00
@@ -72,6 +75,23 @@ hyperlight_entry_args:
  */
 .code64
 .section .text.boot
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+ENTRY(hl_ptboot_bsp)
+	cli
+	movq %rdi, %r15
+	movq %rsi, %r14
+	movq %rdx, %r13
+	ptboot_gate
+	ptboot_mode 1
+	rdtscp
+	testl %ecx, %ecx
+	jnz hl_ptboot_bad_mode
+	cmpq $4096, %r14
+	jne hl_ptboot_bad_mode
+	call hl_ptboot_admit
+	testl %eax, %eax
+	jnz hl_ptboot_abort
+#else
 ENTRY(_hyperlight_entry)
 
 	/* ---- Save entry args in callee-saved registers --------- */
@@ -176,6 +196,7 @@ ENTRY(_hyperlight_entry)
 	movq	$0, -0x1008(%rax)	/* next page down */
 
 .Lcow_setup_done:
+#endif
 
 	/* ---- Restore entry args -------------------------------- */
 	movq	%r15, %rdi
@@ -214,6 +235,47 @@ ENTRY(_hyperlight_entry)
 	leaq	hyperlight_entry_args(%rip), %rsi
 	jmp	lcpu_start64
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+END(hl_ptboot_bsp)
+ENTRY(hl_ptboot_early_pf)
+	movl $HL_PTBOOT_EARLY_PF, %eax
+	jmp hl_ptboot_abort
+END(hl_ptboot_early_pf)
+ENTRY(hl_ptboot_bad_mode)
+	movl $HL_PTBOOT_MODE, %eax
+	jmp hl_ptboot_abort
+END(hl_ptboot_bad_mode)
+ENTRY(hl_ptboot_refuse)
+	movl %edi, %eax
+	jmp hl_ptboot_abort
+END(hl_ptboot_refuse)
+ENTRY(hl_ptboot_abort)
+	outl %eax, $102
+1:	pause
+	jmp 1b
+END(hl_ptboot_abort)
+ENTRY(hl_ptboot_dispatch)
+	jz .Lprofile_fixup
+	cli
+	ptboot_gate 1
+	ptboot_mode
+	rdtscp
+	testl %ecx, %ecx
+	jnz hl_ptboot_bad_mode
+	cmpl $1, hl_ptboot_ready(%rip)
+	jne hl_ptboot_bad_mode
+	ptboot_restore_gate
+	/* Host binds this incoming stack. Do not reload RSP from BSS. */
+	call hyperlight_dispatch_inner
+	xorl %eax, %eax
+	outl %eax, $108
+	cli
+	hlt
+.Lprofile_fixup:
+	movl $HL_PTBOOT_FIXUP, %eax
+	jmp hl_ptboot_abort
+END(hl_ptboot_dispatch)
+#else
 END(_hyperlight_entry)
 
 /*
@@ -557,3 +619,4 @@ _cow_asm_pf_handler:
 	outl	%eax, %dx
 1:	pause
 	jmp	1b
+#endif

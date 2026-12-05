@@ -121,6 +121,17 @@ config HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
 	  Requires the paired private host's fixed, instance-owned runtime
 	  slot. Native fresh boot only; no initrd, alternate root or restore.
 
+config HYPERLIGHT_PTBOOT
+	bool "Private single-root table-pool boot (x86-64)"
+	default n
+	depends on HYPERLIGHT_SMP_SCHED && LIBUKVMEM
+	depends on !HYPERLIGHT_PRIVATE_ALLOCATOR_TEST && !HYPERLIGHT_SMP_CPL0_SYSCALL
+	depends on !LIBUKPAGING_DIRECTMAP && !LIBUKPAGING_STATS && !LIBUKPAGING_5LEVEL
+	depends on !OPTIMIZE_PIE
+	help
+	  Requires a digest-bound host launch policy and sealed descriptor.
+	  Native fresh boot only; no external archive or snapshot fixup.
+
 config HYPERLIGHT_STEP
 	bool
 	default y

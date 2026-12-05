@@ -123,6 +123,9 @@ SECTIONS
 	DATA_SECTIONS
 
 	_end = .;
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	hl_ptboot_locator = ABSOLUTE(ALIGN(_end, __PAGE_SIZE));
+#endif
 
 	.comment       0 : { *(.comment) }
 	DEBUG_SYMBOLS

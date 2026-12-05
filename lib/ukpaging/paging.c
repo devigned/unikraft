@@ -23,13 +23,16 @@
 #include <uk/paging.h>
 #include <uk/plat/memory.h>
 #include <uk/print.h>
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+#include <hyperlight/ptpool.h>
+#endif
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 #include <hyperlight/private_pin.h>
 
 static int pin_pages(const struct uk_pagetable *pt, __vaddr_t va,
 		     unsigned long pages, unsigned int level)
 {
-	/* This fixture admits only finite ranges of base pages. */
+	/* Single-root profiles admit only finite ranges of base pages. */
 	if (!hl_pin_owns(pt) || level != UK_PAL_PAGE_LEVEL ||
 	    va == UK_PAL_VADDR_INV || pages > __SZ_MAX / UK_PAL_PAGE_SIZE)
 		return -EPERM;
@@ -104,9 +107,16 @@ static void pg_sync_drain(struct uk_pagetable *pt)
 		pt->sync.stale = 0;
 		ukplat_smp_sync();
 	}
-	for (i = 0; i < pt->sync.nr_defer; i++)
+	for (i = 0; i < pt->sync.nr_defer; i++) {
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+		if (pt->sync.defer[i].pool_table) {
+			hl_ptpool_release(pt->sync.defer[i].paddr);
+			continue;
+		}
+#endif
 		pg_ffree_now(pt, pt->sync.defer[i].paddr,
 			     pt->sync.defer[i].frames);
+	}
 	pt->sync.nr_defer = 0;
 }
 
@@ -158,7 +168,7 @@ int uk_paging_pt_set_active(struct uk_pagetable *pt)
 {
 	int rc;
 
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	if (!hl_pin_owns(pt))
 		return -EPERM;
 #endif
@@ -314,7 +324,7 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 #endif /* !CONFIG_PLAT_HYPERLIGHT */
 	int rc;
 
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	if (initialized || !hl_pin_owns(pt) || start != HL_PIN_START ||
 	    len != HL_PIN_END - HL_PIN_START)
 		return -EPERM;
@@ -352,7 +362,7 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 	/* Initialize the frame allocator and any architecture-dependent parts
 	 * of the new page table
 	 */
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	/* Already owns the active bootstrap root; never allocate another. */
 	return pgarch_pt_init(pt, start, len);
 #endif
@@ -411,7 +421,7 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 
 int uk_paging_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len)
 {
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	return -EPERM;
 #endif
 	if (len == 0)
@@ -428,7 +438,7 @@ int uk_paging_pt_clone(struct uk_pagetable *pt, struct uk_pagetable *pt_src,
 {
 	int rc;
 
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	return -EPERM;
 #endif
 	UK_ASSERT(pt != pt_src);
@@ -443,7 +453,7 @@ int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags)
 {
 	int rc;
 
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	return -EPERM;
 #endif
 	UK_ASSERT(pt->pt_vbase != UK_PAL_VADDR_INV);
@@ -486,6 +496,12 @@ static inline int pg_pt_walk(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
 			goto EXIT;
 
 		*pt_vaddr = pgarch_pt_pte_to_vaddr(pt, lpte, lvl);
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+		if (*pt_vaddr == UK_PAL_VADDR_INV) {
+			rc = -EFAULT;
+			goto EXIT;
+		}
+#endif
 		lvl--;
 	}
 
@@ -506,10 +522,15 @@ int uk_paging_pt_walk(struct uk_pagetable *pt, __vaddr_t vaddr,
 {
 	unsigned int lvl = UK_PAL_PT_LEVELS - 1;
 	unsigned int to_lvl = (level) ? *level : UK_PAL_PAGE_LEVEL;
-	__vaddr_t tmp_pt_vaddr = pt->pt_vbase;
+	__vaddr_t tmp_pt_vaddr;
 	__pte_t tmp_pte;
 	int rc;
 
+	#ifdef UK_PAGING_HL_SINGLE_ROOT
+	if (!hl_pin_owns(pt))
+		return -EPERM;
+	#endif
+	tmp_pt_vaddr = pt->pt_vbase;
 	UK_ASSERT(pt->pt_vbase != UK_PAL_VADDR_INV);
 	UK_ASSERT(pt->pt_pbase != UK_PAL_PADDR_INV);
 
@@ -538,11 +559,17 @@ static inline int pg_falloc(struct uk_pagetable *pt, __paddr_t *paddr,
 			    unsigned int level)
 {
 	unsigned long pages = PG_Lx_L0_PAGES(level);
+	int rc;
 
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
 	UK_ASSERT(pt->fa->falloc);
 
-	return pt->fa->falloc(pt->fa, paddr, pages, FALLOC_FLAG_ALIGNED);
+	rc = pt->fa->falloc(pt->fa, paddr, pages, FALLOC_FLAG_ALIGNED);
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	if (!rc && (pages != 1 || !hl_pin_leaf_allowed(*paddr, UK_PAL_PAGE_SIZE)))
+		__builtin_trap();
+#endif
+	return rc;
 }
 
 #ifdef CONFIG_UKPLAT_SMP_SYNC
@@ -558,6 +585,9 @@ static inline void pg_ffree(struct uk_pagetable *pt, __paddr_t paddr,
 	}
 	if (pt->sync.nr_defer == UK_PAGING_PT_DEFER_MAX)
 		pg_sync_drain(pt);
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	pt->sync.defer[pt->sync.nr_defer].pool_table = 0;
+#endif
 	pt->sync.defer[pt->sync.nr_defer].paddr = paddr;
 	pt->sync.defer[pt->sync.nr_defer].frames = PG_Lx_L0_PAGES(level);
 	pt->sync.nr_defer++;
@@ -577,8 +607,16 @@ static inline void pg_ffree(struct uk_pagetable *pt, __paddr_t paddr,
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
 #endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	if (pages != 1 || !hl_pin_leaf_allowed(paddr, UK_PAL_PAGE_SIZE))
+		__builtin_trap();
+#endif
 	UK_ASSERT(pt->fa->ffree);
 	rc = pt->fa->ffree(pt->fa, paddr, pages);
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	if (rc)
+		__builtin_trap();
+#endif
 
 	/* We expect the free to succeed or to fail with -EFAULT if
 	 * the address is not in the range managed by the allocator (e.g.,
@@ -600,6 +638,10 @@ static inline int pg_pt_alloc(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
 	__vaddr_t new_pt_vaddr;
 	unsigned int i, rc;
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	/* Only hl_ptpool_walk may publish an edge for the adopted root. */
+	return -EPERM;
+#endif
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
 	invalid = UK_PAL_PT_Lx_PTE_INVALID(level);
 
@@ -637,6 +679,9 @@ static inline void pg_pt_free(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 {
 	__paddr_t pt_paddr;
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	__builtin_trap();
+#endif
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
 
 	pt_paddr = pgarch_pt_unmap(pt, pt_vaddr, level);
@@ -881,6 +926,23 @@ TOO_BIG:
 
 		UK_ASSERT(UK_PAL_PAGE_Lx_ALIGNED(UK_PAL_PT_Lx_PTE_PADDR(pte, lvl), lvl));
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+		/* A callback may replace the frame (VMEM uses GPA zero as an
+		 * input placeholder). Validate the resulting entry, not merely
+		 * the caller's supplied range. Never publish a legacy CoW bit.
+		 */
+		if (lvl != 0 || !hl_ptpool_leaf_permitted(pte) ||
+		    !hl_pin_leaf_allowed(UK_PAL_PT_Lx_PTE_PADDR(pte, lvl),
+					 UK_PAL_PAGE_SIZE)) {
+			/* A successful mapper that substituted a frame owns
+			 * disposal of the original, per the mapx contract.
+			 */
+			if (alloc_pmem && !UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl) &&
+			    UK_PAL_PT_Lx_PTE_PADDR(pte, lvl) == paddr)
+				pg_ffree(pt, paddr, lvl);
+			return -EPERM;
+		}
+#endif
 		rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx, pte);
 		if (unlikely(rc)) {
 			if (alloc_pmem &&
@@ -978,6 +1040,14 @@ NEXT_PTE:
 	return 0;
 }
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+enum pool_op { POOL_MAP, POOL_UNMAP, POOL_ATTR };
+
+static int pool_pages(enum pool_op op, struct uk_pagetable *pt, __vaddr_t va,
+		      __paddr_t pa, __sz len, unsigned long attr,
+		      unsigned long flags, struct uk_paging_page_mapx *mapx);
+#endif
+
 int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 			__paddr_t paddr, unsigned long pages,
 			unsigned long attr, unsigned long flags,
@@ -990,12 +1060,20 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 	if (unlikely(pages == 0))
 		return 0;
 
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	if (pin_pages(pt, vaddr, pages, level))
 		return -EPERM;
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	if (paddr != UK_PAGING_PADDR_ANY && !(mapx && !paddr) &&
+	    !hl_pin_leaf_allowed(paddr, pages * UK_PAL_PAGE_SIZE))
+		return -EPERM;
+	return pool_pages(POOL_MAP, pt, vaddr, paddr, pages * UK_PAL_PAGE_SIZE,
+			  attr, flags, mapx);
+#else
 	if (paddr != UK_PAGING_PADDR_ANY &&
 	    hl_pin_refuses(paddr, pages * UK_PAL_PAGE_SIZE))
 		return -EPERM;
+#endif
 #endif
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
 	UK_ASSERT(UK_PAL_PAGE_Lx_HAS(level));
@@ -1393,9 +1471,13 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 	if (unlikely(pages == 0))
 		return 0;
 
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	if (pin_pages(pt, vaddr, pages, level))
 		return -EPERM;
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	return pool_pages(POOL_UNMAP, pt, vaddr, 0, pages * UK_PAL_PAGE_SIZE,
+			  0, flags, NULL);
+#endif
 #endif
 	if (vaddr != UK_PAL_VADDR_INV) {
 		/* Ensure that the length does not overflow */
@@ -1575,6 +1657,80 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	return 0;
 }
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+static void pool_retire(void *arg, uint64_t frame)
+{
+	struct uk_pagetable *pt = arg;
+	unsigned int i;
+
+	if (!pg_locked(pt))
+		__builtin_trap();
+	if (pt->sync.nr_defer == UK_PAGING_PT_DEFER_MAX)
+		pg_sync_drain(pt);
+	i = pt->sync.nr_defer++;
+	pt->sync.defer[i].pool_table = 1;
+	pt->sync.defer[i].paddr = frame;
+	pt->sync.defer[i].frames = 1;
+	/* A mid-operation drain may have cleared stale. The unlinked edge
+	 * needs a completed shootdown before this batch releases the page.
+	 */
+	pg_mark_stale(pt);
+}
+
+static int pool_pages(enum pool_op op, struct uk_pagetable *pt, __vaddr_t va,
+		      __paddr_t pa, __sz len, unsigned long attr,
+		      unsigned long flags, struct uk_paging_page_mapx *mapx)
+{
+	struct hl_ptpath path;
+	int rc;
+
+	if ((attr & UK_PAL_PAGE_ATTR_PROT_EXEC) &&
+	    (attr & UK_PAL_PAGE_ATTR_PROT_WRITE))
+		return -EPERM;
+	uk_paging_pt_lock(pt);
+	rc = hl_ptpool_preflight_access(pt->pt_pbase, va, len,
+					!!(attr & UK_PAL_PAGE_ATTR_PROT_WRITE),
+					!!(attr & UK_PAL_PAGE_ATTR_PROT_EXEC),
+					op == POOL_MAP);
+	while (!rc && len) {
+		__sz step = UK_PAL_PAGE_SIZE;
+
+		rc = hl_ptpool_walk(pt->pt_pbase, va, op == POOL_MAP, &path);
+		if (!rc && path.bottom) {
+			/* Skip the remainder of an absent ancestor. */
+			step = MIN(len, pg_step(va, UK_PAL_PAGE_Lx_SIZE(path.bottom)));
+		} else if (!rc && op == POOL_MAP) {
+			hl_ptpool_hold(&path);
+			rc = pg_page_mapx(pt, path.table[0], 0, va, pa, step,
+					  attr, flags, UK_PAL_PT_Lx_PTE_INVALID(0),
+					  0, mapx);
+			hl_ptpool_drop(&path);
+		} else if (!rc && op == POOL_UNMAP) {
+			rc = pg_page_unmap(pt, path.table[0], 0, va, step, flags);
+		} else if (!rc) {
+			rc = pg_page_set_attr(pt, path.table[0], 0, va, step,
+					      attr, flags);
+		}
+
+		/* Roll back only this page's newly linked, still-empty path
+		 * (including callback SKIP). Earlier leaf commits stand.
+		 */
+		if (op == POOL_MAP && (path.fresh || path.prune_on_return))
+			hl_ptpool_prune(&path, va, !path.prune_on_return,
+					pool_retire, pt);
+		else if (!rc && op == POOL_UNMAP &&
+			 !(flags & UK_PAGING_PAGE_FLAG_KEEP_PTES))
+			hl_ptpool_prune(&path, va, 0, pool_retire, pt);
+		va += step;
+		len -= step;
+		if (op == POOL_MAP && pa != UK_PAGING_PADDR_ANY && !(mapx && !pa))
+			pa += step;
+	}
+	uk_paging_pt_unlock(pt);
+	return rc;
+}
+#endif
+
 int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 			    unsigned long pages, unsigned long new_attr,
 			    unsigned long flags)
@@ -1586,9 +1742,13 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 	if (unlikely(pages == 0))
 		return 0;
 
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef UK_PAGING_HL_SINGLE_ROOT
 	if (pin_pages(pt, vaddr, pages, level))
 		return -EPERM;
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	return pool_pages(POOL_ATTR, pt, vaddr, 0, pages * UK_PAL_PAGE_SIZE,
+			  new_attr, flags, NULL);
+#endif
 #endif
 	if (vaddr != UK_PAL_VADDR_INV) {
 		/* Ensure that the length does not overflow */
@@ -1640,6 +1800,12 @@ __vaddr_t uk_paging_page_kmap(struct uk_pagetable *pt, __paddr_t paddr,
 	unsigned int level = UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flags);
 	__sz len = __SZ_MAX;
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	if (!hl_pin_owns(pt) || level != 0 || !pages ||
+	    pages > __SZ_MAX / UK_PAL_PAGE_SIZE ||
+	    !hl_pin_leaf_allowed(paddr, pages * UK_PAL_PAGE_SIZE))
+		return UK_PAL_VADDR_INV;
+#endif
 	UK_ASSERT(pages > 0);
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
 	UK_ASSERT(UK_PAL_PAGE_Lx_HAS(level));

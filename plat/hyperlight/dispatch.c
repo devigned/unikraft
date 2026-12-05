@@ -58,7 +58,9 @@ static __u32 g_call_cid;
  * via GetExnStackTop.  The host reads the value from hyperlight-common
  * so the guest does not hardcode layout constants.
  */
+#ifndef CONFIG_HYPERLIGHT_PTBOOT
 __u64 g_exn_stack_top;
+#endif
 
 #ifdef __x86_64__
 /*
@@ -197,12 +199,14 @@ __u64 hyperlight_dispatch_max_call(void)
 
 /* ── Public init ──────────────────────────────────────────────── */
 
+#ifndef CONFIG_HYPERLIGHT_PTBOOT
 void hyperlight_dispatch_init(void)
 {
 	g_exn_stack_top = hl_call_get_exn_stack_top();
 	if (!g_exn_stack_top)
 		UK_CRASH("GetExnStackTop host function failed\n");
 }
+#endif
 
 /* ── Dispatch inner ─────────────────────────────────────────────── */
 
@@ -368,6 +372,7 @@ hyperlight_dispatch_inner(void)
 #endif
 }
 
+#ifndef CONFIG_HYPERLIGHT_PTBOOT
 /* ── Snapshot pre-fault ─────────────────────────────────────────── */
 
 /* Make every page of [start, start + len) writable. */
@@ -651,3 +656,4 @@ hyperlight_dispatch_function(void)
 	__builtin_unreachable();
 }
 #endif /* __x86_64__ */
+#endif /* !CONFIG_HYPERLIGHT_PTBOOT */

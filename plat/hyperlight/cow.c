@@ -45,6 +45,9 @@
 #include <hyperlight/private_pin.h>
 #endif
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+#include <hyperlight/ptboot.h>
+#else
 static int cow_initialized;
 
 /*
@@ -97,6 +100,7 @@ static inline void cow_write_pte(__u64 pte_phys, __u64 value)
 {
 	*(volatile __u64 *)cow_phys_to_virt(pte_phys) = value;
 }
+#endif
 
 /*
  * Scratch failures are reported from inside page faults, the copy-on-write
@@ -203,6 +207,19 @@ __u64 hl_scratch_alloc_pages(__u64 n)
 	return old;
 }
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+static int ptboot_page_fault(void *data)
+{
+	struct uk_lcpu_except_err_ctx *ctx = data;
+	unsigned long err = uk_lcpu_x86_64_except_err_ctx_get_error_code(ctx);
+
+	if ((err & 3) == 3)
+		hl_ptboot_refuse(HL_PTBOOT_WRITE_PF);
+	return UK_EVENT_NOT_HANDLED;
+}
+UK_EVENT_HANDLER_PRIO(UK_LCPU_EXCEPT_EVENT_ERR_PAGE_FAULT,
+		      ptboot_page_fault, UK_PRIO_EARLIEST);
+#else
 /*
  * Walk 4-level page tables to find the physical address of the
  * leaf PTE for a given virtual address.  Returns 0 if any level
@@ -432,3 +449,4 @@ void hyperlight_cow_init(void)
 
 	cow_initialized = 1;
 }
+#endif

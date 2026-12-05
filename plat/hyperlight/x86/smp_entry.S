@@ -12,12 +12,36 @@
 #include <uk/asm.h>
 #include <uk/arch/x86_64.h>
 #include <uk/pcpuvar.h>
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+#include <hyperlight/ptboot_asm.h>
+#endif
 
 .macro AP_ENTRY name, resumed
 .code64
 .section .text
 ENTRY(\name)
 	cli
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	movq %rdi, %r10
+	movq %rsi, %r11
+	ptboot_gate \resumed
+	ptboot_mode
+	movzwl 16(%rdi), %eax
+	cmpq %rax, %r10
+	jae hl_ptboot_bad_mode
+	testq %r10, %r10
+	jz hl_ptboot_bad_mode
+	cmpl $1, hl_ptboot_ready(%rip)
+	jne hl_ptboot_bad_mode
+	rdtscp
+	cmpl %ecx, %r10d
+	jne hl_ptboot_bad_mode
+.if \resumed
+	ptboot_restore_gate
+.endif
+	movq %r10, %rdi
+	movq %r11, %rsi
+#endif
 	movq	%cr4, %rax
 	orq	$(UK_ARCH_X86_64_CR4_OSFXSR | UK_ARCH_X86_64_CR4_OSXMMEXCPT | UK_ARCH_X86_64_CR4_FSGSBASE), %rax
 	movq	%rax, %cr4
@@ -41,8 +65,13 @@ ENTRY(\name)
 END(\name)
 .endm
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+AP_ENTRY hl_ptboot_ap_start, 0
+AP_ENTRY hl_ptboot_ap_return, 1
+#else
 AP_ENTRY hl_smp_ap_entry, 0
 AP_ENTRY hl_smp_ap_resume, 1
+#endif
 
 #if CONFIG_HYPERLIGHT_SMP_SCHED
 /*

@@ -289,6 +289,10 @@ void __noreturn hl_smp_park(__u64 deadline_ns)
 int hl_smp_aps_started;
 
 #if CONFIG_HYPERLIGHT_SMP_TEST || CONFIG_HYPERLIGHT_SMP_SCHED
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+#define hl_smp_ap_entry hl_ptboot_ap_start
+#define hl_smp_ap_resume hl_ptboot_ap_return
+#endif
 extern char hl_smp_ap_entry[], hl_smp_ap_resume[];
 
 void __noreturn hl_smp_ap_main(__u64 id, __u64 arg __unused, __u64 resumed);
@@ -396,7 +400,13 @@ struct ap_cpu {
 } __align(64);
 
 static struct ap_cpu ap_cpu[MAXCPU];
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+static __u8 ap_boot_stack[MAXCPU][AP_BOOT_STACK_SIZE] __align(4096);
+__asm__(".global hl_ptboot_ap_stack_stride\n"
+	".set hl_ptboot_ap_stack_stride," STRINGIFY(AP_BOOT_STACK_SIZE));
+#else
 static __u8 ap_boot_stack[MAXCPU][AP_BOOT_STACK_SIZE] __align(64);
+#endif
 
 /* smp_entry.S */
 void hl_smp_park_switch(__u64 *saved_sp, void *stack, __u64 deadline_ns);

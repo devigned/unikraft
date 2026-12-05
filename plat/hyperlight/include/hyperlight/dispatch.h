@@ -48,6 +48,9 @@ extern __u64 g_xcr0;
  * Set as RIP by the host via dispatch_call_from_host.  Never returns
  * — halts the vCPU after pushing the result.
  */
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+#define hyperlight_dispatch_function hl_ptboot_dispatch
+#endif
 void hyperlight_dispatch_function(void) __attribute__((noreturn));
 
 /**

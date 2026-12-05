@@ -11,10 +11,22 @@
 #include <uk/fallocbuddy.h>
 #include <uk/paging/arch.h>
 #include <uk/paging.h>
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#if defined(CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST) || defined(CONFIG_HYPERLIGHT_PTBOOT)
 #include <hyperlight/private_pin.h>
 #endif
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+int pgarch_pt_add_mem(struct uk_pagetable *pt __unused, __paddr_t start __unused,
+		      __sz len __unused)
+{
+	return -EPERM;
+}
+
+int pgarch_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
+{
+	return hl_pin_buddy_init(pt, start, len);
+}
+#else
 int pgarch_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len)
 {
 	unsigned long pages = len >> UK_PAL_PAGE_SHIFT;
@@ -71,3 +83,4 @@ int pgarch_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 
 	return pgarch_pt_add_mem(pt, start + fa_size, len - fa_size);
 }
+#endif

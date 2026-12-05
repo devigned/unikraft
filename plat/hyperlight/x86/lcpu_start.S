@@ -45,7 +45,11 @@ ENTRY(lcpu_start64)
 	orq	$(UK_ARCH_X86_64_CR4_OSFXSR | UK_ARCH_X86_64_CR4_OSXMMEXCPT | UK_ARCH_X86_64_CR4_FSGSBASE), %rax
 	movq	%rax, %cr4
 
-#if CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
+#if CONFIG_HYPERLIGHT_PTBOOT
+	/* CPU 0's per-CPU offset, before the first GS-relative access. */
+	xorl	%eax, %eax
+	wrgsbase %rax
+#elif CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
 	/* Point GS and the base swapgs exchanges it with at the BSP's
 	 * (LCPU 0) per-CPU copy, as the APs do with theirs: the syscall
 	 * entry reads its auxiliary stack through the swapped-in one.

@@ -10,11 +10,13 @@
  * _ukplat_mem_mappings_init() is a no-op: the host sets up all
  * page-table mappings before guest entry.
  *
- * ukplat_mem_init() allocates a block of scratch memory for the frame
- * allocator and adopts the host's existing page tables.  Scratch memory
+ * In legacy mode ukplat_mem_init() allocates scratch for the frame
+ * allocator and adopts the host's existing page tables. Scratch memory
  * is EPT-writable, so page table frames allocated from it can be
  * modified by both the CPU page-table walker and guest code — unlike the
  * snapshot memory, which sits in the read-only snapshot EPT slot.
+ * PTBOOT adopts the validated root in place and keeps its pool ledger,
+ * buddy metadata and ordinary frames in the separate durable data arena.
  */
 
 #include <uk/config.h>
@@ -30,8 +32,13 @@
 
 #include <hyperlight/hcall.h>
 #include <hyperlight/mem.h>
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#if defined(CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST) || defined(CONFIG_HYPERLIGHT_PTBOOT)
 #include <hyperlight/private_pin.h>
+#endif
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+#include <hyperlight/ptpool.h>
+#endif
+#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
 #if CONFIG_LIBUKBOOT_HEAP_BASE < HL_PIN_END || CONFIG_LIBUKVMEM_DEFAULT_BASE < HL_PIN_END
 #error "Private allocator fixture requires heap and VMA bases above its direct map"
 #endif
@@ -90,7 +97,7 @@ static inline __paddr_t read_pt_root(void)
 #endif
 }
 
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#if defined(CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST) || defined(CONFIG_HYPERLIGHT_PTBOOT)
 static __paddr_t pinned_root;
 
 int hl_pin_owns(const struct uk_pagetable *pt)
@@ -100,6 +107,152 @@ int hl_pin_owns(const struct uk_pagetable *pt)
 	       pt->pt_vbase == pgarch_directmap_paddr_to_vaddr(pinned_root);
 }
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+static __paddr_t buddy_start, first_frame;
+uint32_t hl_ptboot_ready;
+
+/* Grow zone metadata up and carve a contiguous suffix of naturally aligned
+ * power-of-two zones down. Each zone has natural alignment, including
+ * when the data arena does not. Dry-run before the first allocator write.
+ */
+static __paddr_t pin_layout(__paddr_t base, __paddr_t end, struct uk_falloc *fa)
+{
+	__sz hdr = ALIGN_UP(uk_fallocbuddy_size(), 8);
+	__paddr_t meta, top = end;
+
+	if (!base || base >= end || end > (1ULL << 47) ||
+	    !UK_PAL_PAGE_ALIGNED(base | end) || hdr >= end - base)
+		return 0;
+	meta = base + hdr;
+	while (top - meta >= UK_PAL_PAGE_SIZE) {
+		__sz zone = top & -top;
+		__sz md;
+
+		/* The buddy uses unsigned int bitmap indices. */
+		while (zone > (1ULL << (31 + UK_PAL_PAGE_SHIFT)) ||
+		       zone > top - meta)
+			zone >>= 1;
+		for (; zone >= UK_PAL_PAGE_SIZE; zone >>= 1) {
+			md = ALIGN_UP(uk_fallocbuddy_metadata_size(
+					zone >> UK_PAL_PAGE_SHIFT), 8);
+			if (md <= top - meta - zone)
+				break;
+		}
+		if (zone < UK_PAL_PAGE_SIZE)
+			break;
+		top -= zone;
+		if (fa && fa->addmem(fa, (void *)meta, top,
+				     zone >> UK_PAL_PAGE_SHIFT, top))
+			return 0;
+		meta += md;
+	}
+	return top == end ? 0 : top;
+}
+
+static int pin_no_addmem(struct uk_falloc *fa __unused, void *meta __unused,
+			 __paddr_t pa __unused, unsigned long pages __unused,
+			 __vaddr_t dm __unused)
+{
+	return -EPERM;
+}
+
+int hl_pin_buddy_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
+{
+	int rc;
+
+	if (!hl_pin_owns(pt) || pt->fa || !first_frame || start != buddy_start ||
+	    len != HL_PIN_END - start)
+		return -EPERM;
+	pt->fa = (struct uk_falloc *)start;
+	rc = uk_fallocbuddy_init(pt->fa);
+	if (rc)
+		return rc;
+	if (pin_layout(start, HL_PIN_END, pt->fa) != first_frame)
+		return -EINVAL;
+	pt->fa->addmem = pin_no_addmem;
+	return 0;
+}
+
+__paddr_t hl_pin_buddy_start(void)
+{
+	return buddy_start;
+}
+
+int hl_pin_leaf_allowed(__paddr_t pa, __sz len)
+{
+	return first_frame && len && !((pa | len) & (HL_PAGE_SIZE - 1)) &&
+	       pa >= first_frame && pa < HL_PIN_END && len <= HL_PIN_END - pa;
+}
+
+__vaddr_t hl_pin_next_va(__vaddr_t va, __sz len)
+{
+	const struct hl_ptboot *d = &hl_ptboot_locator;
+
+	/* No dynamic mappings of the platform prefix or in the upper half
+	 * (including scratch, its stacks, guards and transport).
+	 */
+	va = MAX(va, (__vaddr_t)d + HL_PAGE_SIZE);
+	for (;;) {
+		if (!pinned_root || va >= (1ULL << 47) ||
+		    len > (1ULL << 47) - va)
+			return UK_PAGING_VADDR_INV;
+		if (va < HL_PIN_END && va + len > d->data)
+			va = HL_PIN_END;
+		else if (va < d->pool + d->pool_bytes && va + len > d->bootstrap)
+			va = d->pool + d->pool_bytes;
+		else
+			return va;
+	}
+}
+
+int hl_pin_refuses(__vaddr_t va, __sz len)
+{
+	return len && (va == UK_PAGING_VADDR_INV ||
+		       hl_pin_next_va(va, len) != va);
+}
+
+static int hl_pin_boot(void)
+{
+	const struct hl_ptboot *d = &hl_ptboot_locator;
+	struct ukplat_memregion_desc *mrd;
+	size_t bytes;
+	int rc;
+
+	if (d->root != read_pt_root())
+		hl_ptboot_refuse(HL_PTBOOT_MODE);
+	if (pinned_root)
+		return -EPERM;
+	ukplat_memregion_foreach(&mrd, UKPLAT_MEMRT_INITRD, 0, 0)
+		return -ENOTSUP;
+	rc = hl_ptpool_ledger_size(d, &bytes);
+	if (rc)
+		return rc;
+	if (!bytes || bytes > d->data_bytes)
+		return -ENOMEM;
+	buddy_start = ALIGN_UP(d->data + bytes, HL_PAGE_SIZE);
+	first_frame = pin_layout(buddy_start, HL_PIN_END, __NULL);
+	if (!first_frame)
+		return -ENOMEM;
+	rc = hl_ptpool_init(d, (void *)d->data, bytes);
+	if (rc)
+		return rc;
+	hyperlight_pt.pt_pbase = d->root;
+	hyperlight_pt.pt_vbase = d->root;
+	pinned_root = d->root;
+	rc = uk_paging_pt_init(&hyperlight_pt, buddy_start,
+			       HL_PIN_END - buddy_start);
+	if (rc)
+		return rc;
+	if ((__uptr)hyperlight_pt.fa != buddy_start ||
+	    hyperlight_pt.fa->total_memory != HL_PIN_END - first_frame ||
+	    hyperlight_pt.fa->free_memory != hyperlight_pt.fa->total_memory)
+		return -EINVAL;
+	rc = uk_paging_pt_set_active(&hyperlight_pt);
+	if (!rc)
+		__atomic_store_n(&hl_ptboot_ready, 1, __ATOMIC_RELEASE);
+	return rc;
+}
+#else
 /* Walk only the host's bootstrap tables, before any allocator write.
  * The host independently admits the slot; PTEs alone prove no ownership.
  */
@@ -170,6 +323,7 @@ static int hl_pin_boot(void)
 	return rc;
 }
 #endif
+#endif
 
 /*
  * Determine how much scratch memory to give the paging frame allocator.
@@ -178,7 +332,7 @@ static int hl_pin_boot(void)
  * 2. If the host doesn't register it, compute dynamically:
  *    use 75% of remaining scratch, leaving 25% for CoW faults.
  */
-#ifndef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#if !defined(CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST) && !defined(CONFIG_HYPERLIGHT_PTBOOT)
 static __sz hl_paging_fa_size(void)
 {
 	__u64 budget;
@@ -219,7 +373,11 @@ static __sz hl_paging_fa_size(void)
  */
 int ukplat_mem_init(void)
 {
-#ifdef CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	if (hl_pin_boot())
+		hl_ptboot_refuse(HL_PTBOOT_DESCRIPTOR);
+	return 0;
+#elif defined(CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST)
 	int rc = hl_pin_boot();
 
 	if (rc)
@@ -337,6 +495,12 @@ int ukplat_mem_init(void)
  * in the page fault handler, hence ukfallocbuddy's addmem has to be
  * ISR-safe.
  */
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+void hyperlight_paging_reinit(void)
+{
+	hl_ptboot_refuse(HL_PTBOOT_FIXUP);
+}
+#else
 #define HL_FA_CHUNK (512UL << 10)
 
 /* Pieces smaller than this are not worth a zone of their own. */
@@ -584,3 +748,4 @@ void hyperlight_paging_reinit(void)
 		   (unsigned long)(fa_size >> 10),
 		   (unsigned long)scratch_block);
 }
+#endif

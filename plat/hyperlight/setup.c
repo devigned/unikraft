@@ -43,6 +43,9 @@
 #include <hyperlight/dispatch.h>
 #include <hyperlight/hcall.h>
 #include <hyperlight/mem.h>
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+#include <hyperlight/ptboot.h>
+#endif
 #include <hyperlight/setup.h>
 
 /* Console init provided by console.c */
@@ -120,11 +123,30 @@ static void __noreturn ukplat_entry2(void *arg __unused)
 	UK_BUG(); /* noreturn */
 }
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+/* Two bounded controls on the same private native ELF. This byte belongs
+ * to .rodata, not the layout descriptor, tables or allocator. A missing
+ * write fault must not fall through to a successful boot.
+ */
+static void ptboot_test_ro(const char *control)
+{
+	static const char probe;
+
+	if (!strcmp(hyperlight_cmdline, control)) {
+		__asm__ volatile("movb $0,(%0)" : : "r"(&probe) : "memory");
+		hl_ptboot_refuse(HL_PTBOOT_DESCRIPTOR);
+	}
+}
+#endif
+
 static void _ukplat_entry(struct ukplat_bootinfo *bi)
 {
 	void *bstack;
 	int rc;
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	ptboot_test_ro("ptboot.test=early-ro");
+#endif
 	/*
 	 * Pre-fault the native PAL's exception stacks before its
 	 * exception handling takes over.  The stacks live in BSS (CoW);
@@ -153,11 +175,13 @@ static void _ukplat_entry(struct ukplat_bootinfo *bi)
 	 * its own writes to .bss may fault, and only the early handler, still
 	 * in place here, can serve them.
 	 */
+#ifndef CONFIG_HYPERLIGHT_PTBOOT
 	{
 		extern void hyperlight_cow_init(void);
 
 		hyperlight_cow_init();
 	}
+#endif
 
 	/* Initialize LCPU of bootstrap processor.
 	 * On x86 this installs the native PAL's full IDT, replacing the
@@ -166,6 +190,9 @@ static void _ukplat_entry(struct ukplat_bootinfo *bi)
 	rc = uk_lcpu_init(uk_pcpuvar_current_ptr_get(uk_lcpus));
 	if (unlikely(rc))
 		UK_CRASH("Bootstrap processor init failed: %d\n", rc);
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+	ptboot_test_ro("ptboot.test=normal-ro");
+#endif
 
 #if defined(__aarch64__)
 	/* On arm64 the platform owns VBAR_EL1: move from the early CoW
@@ -282,7 +309,9 @@ void hyperlight_entry(struct uk_lcpu *lcpu __unused,
 	/* Initialise the dispatch subsystem, which serves the guest
 	 * function calls the host makes after evolve().
 	 */
+#ifndef CONFIG_HYPERLIGHT_PTBOOT
 	hyperlight_dispatch_init();
+#endif
 
 	/* Try to get the command line from the host via hcall.
 	 * If the host doesn't register GetCmdLine, the default
@@ -305,6 +334,10 @@ void hyperlight_entry(struct uk_lcpu *lcpu __unused,
 		__u64 initrd_base = hl_call_get_initrd_base();
 		__u64 initrd_size = hl_call_get_initrd_size();
 
+#ifdef CONFIG_HYPERLIGHT_PTBOOT
+		if (initrd_base || initrd_size)
+			hl_ptboot_refuse(HL_PTBOOT_DESCRIPTOR);
+#endif
 		/*
 			 * TODO: consider crashing when exactly one of
 			 * base/size is zero — that likely indicates a
