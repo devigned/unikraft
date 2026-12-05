@@ -5,6 +5,9 @@
 #include <uk/arch/x86_64.h>
 #include <uk/arch/util.h>
 #include <hyperlight/mem.h>
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+#include <uk/plat/hl_native_rsv.h>
+#endif
 #endif
 
 #define PAGE 4096ULL
@@ -25,7 +28,7 @@ static int overlaps(uint64_t a, uint64_t ae, uint64_t b, uint64_t be)
 /* Walk only through host-built pages. Return the end of this leaf to
  * avoid walking every 4 KiB of a prescribed static large mapping.
  */
-enum mapping_kind { ALIAS, DESCRIPTOR, GUARD };
+enum mapping_kind { ALIAS, DESCRIPTOR, GUARD, IMAGE_RO };
 
 static int mapping(const struct hl_ptboot *d, uint64_t va, uint64_t end,
 		   uint64_t expected, enum mapping_kind kind, uint64_t phys_end,
@@ -66,7 +69,7 @@ static int mapping(const struct hl_ptboot *d, uint64_t va, uint64_t end,
 	if (shift != 12)
 		pa &= ~PAGE;
 	if (((va | pa) & (size - 1)) || size > end - va ||
-	    (kind != DESCRIPTOR && pa != expected))
+	    (kind == ALIAS && pa != expected))
 		return 0;
 	if (kind == DESCRIPTOR &&
 	    (overlaps(pa, pa + PAGE, d->bootstrap, d->pool + d->pool_bytes) ||
@@ -153,6 +156,21 @@ int hl_ptboot_admit(const struct hl_ptboot *d)
 			     CONFIG_UKPLAT_CPU_MAXCOUNT);
 	if (rc)
 		return rc;
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	/* The host checks exact backing, bytes and absence of aliases. */
+	{
+		uint64_t addr = (uintptr_t)&hl_rsv_envelope;
+		uint64_t lo = addr & ~(PAGE - 1);
+		uint64_t end = (addr + sizeof(hl_rsv_envelope) + PAGE - 1) &
+			       ~(PAGE - 1);
+
+		if (lo < (uintptr_t)_base_addr || end > d->self)
+			return HL_PTBOOT_DESCRIPTOR;
+		for (va = lo; va < end; va = next)
+			if (!mapping(d, va, end, 0, IMAGE_RO, phys_end, &next))
+				return HL_PTBOOT_DESCRIPTOR;
+	}
+#endif
 	if (d->scratch_va >= guard)
 		return HL_PTBOOT_DESCRIPTOR;
 	for (va = d->scratch_va; va <= HL_MAX_GVA; va = next) {

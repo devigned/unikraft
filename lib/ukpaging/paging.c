@@ -98,6 +98,9 @@ struct uk_pagetable *uk_paging_pt_get_active(void)
 static void pg_ffree_now(struct uk_pagetable *pt, __paddr_t paddr,
 			 unsigned long frames);
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+#include <uk/plat/hl_native_rsv.h>
+#endif
 /* Flush other TLBs if needed, then release the held-back frames */
 static void pg_sync_drain(struct uk_pagetable *pt)
 {
@@ -148,6 +151,10 @@ void uk_paging_pt_unlock(struct uk_pagetable *pt)
 
 	/* Other CPUs spinning on this lock poll, so they acknowledge */
 	pg_sync_drain(pt);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	if (hl_pin_owns(pt))
+		hl_rsv_drained();
+#endif
 	irqf = pt->sync.irqf;
 	__atomic_store_n(&pt->sync.owner, 0, __ATOMIC_RELAXED);
 	uk_smp_unlock(&pt->sync.lock, irqf);
@@ -1063,6 +1070,9 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 #ifdef UK_PAGING_HL_SINGLE_ROOT
 	if (pin_pages(pt, vaddr, pages, level))
 		return -EPERM;
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return -EPERM;
+#endif
 #ifdef CONFIG_HYPERLIGHT_PTBOOT
 	if (paddr != UK_PAGING_PADDR_ANY && !(mapx && !paddr) &&
 	    !hl_pin_leaf_allowed(paddr, pages * UK_PAL_PAGE_SIZE))
@@ -1474,6 +1484,9 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 #ifdef UK_PAGING_HL_SINGLE_ROOT
 	if (pin_pages(pt, vaddr, pages, level))
 		return -EPERM;
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return -EPERM;
+#endif
 #ifdef CONFIG_HYPERLIGHT_PTBOOT
 	return pool_pages(POOL_UNMAP, pt, vaddr, 0, pages * UK_PAL_PAGE_SIZE,
 			  0, flags, NULL);
@@ -1729,6 +1742,29 @@ static int pool_pages(enum pool_op op, struct uk_pagetable *pt, __vaddr_t va,
 	uk_paging_pt_unlock(pt);
 	return rc;
 }
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+/* Carry the key by value. A fault anywhere on this call path enters
+ * with its own key; raw callers cannot consume the interrupted grant. */
+int hl_rsv_pages(struct hl_key key, enum hl_op op, struct uk_pagetable *pt,
+		 unsigned long va, unsigned long pages, unsigned long flags,
+		 struct uk_paging_page_mapx *cb)
+{
+	int rc;
+
+	if (pin_pages(pt, va, pages, 0) || !pg_locked(pt) ||
+	    (flags & ~UK_PAGING_PAGE_FLAG_FORCE_SIZE))
+		return -EPERM;
+	rc = hl_rsv_range(key, op, va, pages);
+	if (rc)
+		return rc;
+	hl_rsv_depth++;
+	rc = pool_pages(op == HL_MAP ? POOL_MAP : POOL_UNMAP, pt, va,
+			cb ? 0 : UK_PAGING_PADDR_ANY, pages * UK_PAL_PAGE_SIZE,
+			op == HL_MAP ? UK_PAGING_PAGE_ATTR_PROT_RW : 0, flags, cb);
+	hl_rsv_depth--;
+	return rc;
+}
+#endif
 #endif
 
 int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
@@ -1745,6 +1781,9 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 #ifdef UK_PAGING_HL_SINGLE_ROOT
 	if (pin_pages(pt, vaddr, pages, level))
 		return -EPERM;
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return -EPERM;
+#endif
 #ifdef CONFIG_HYPERLIGHT_PTBOOT
 	return pool_pages(POOL_ATTR, pt, vaddr, 0, pages * UK_PAL_PAGE_SIZE,
 			  new_attr, flags, NULL);

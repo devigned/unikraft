@@ -141,7 +141,8 @@ static int exercise(struct uk_vas *vas)
 	REQUIRE(d->pool_bytes <= CAP * PAGE && !wait_for(&ready));
 	REQUIRE(!uk_vma_map_anon(vas, &area, 3 * PD_SPAN,
 				 UK_PAGING_PAGE_ATTR_PROT_RW,
-				 UK_VMA_MAP_SIZE_4KB, "poolcycle"));
+				 UK_VMA_MAP_SIZE_4KB | HL_NATIVE_CLASS(SPARSE),
+				 "poolcycle"));
 	REQUIRE(area >= CONFIG_LIBUKVMEM_DEFAULT_BASE &&
 		area - CONFIG_LIBUKVMEM_DEFAULT_BASE <= PD_SPAN);
 	a = (area + PD_SPAN - 1) & ~(PD_SPAN - 1);

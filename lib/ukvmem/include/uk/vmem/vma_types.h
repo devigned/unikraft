@@ -142,6 +142,14 @@ static inline int uk_vma_map_stack(struct uk_vas *vas, __vaddr_t *vaddr,
 
 	premapped_len = MIN(premapped_len, len);
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	rc = uk_vma_map(vas, vaddr, len + UK_VMA_STACK_GUARDS_SIZE,
+			UK_PAGING_PAGE_ATTR_PROT_RW, flags, name,
+			&uk_vma_stack_ops, &premapped_len);
+	if (!rc)
+		*vaddr += UK_VMA_STACK_BOTTOM_GUARD_SIZE;
+	return rc;
+#endif
 	rc = uk_vma_map(vas, vaddr, len + UK_VMA_STACK_GUARDS_SIZE,
 			UK_PAGING_PAGE_ATTR_PROT_RW, flags, name,
 			&uk_vma_stack_ops, __NULL);

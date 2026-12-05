@@ -120,6 +120,12 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 
 	if (unlikely(len == 0))
 		return -EINVAL;
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	if (*addr || prot != PROT_NONE || flags != (MAP_PRIVATE | MAP_ANONYMOUS) ||
+	    offset || fd != -1)
+		return -ENOTSUP;
+	vflags |= HL_NATIVE_CLASS(ANON);
+#endif
 
 	/* len will overflow when aligning it to page size */
 	if (unlikely(len > __SZ_MAX - UK_PAGING_PAGE_SIZE))
@@ -314,7 +320,21 @@ UK_SYSCALL_R_DEFINE(int, munmap, void *, addr, size_t, len)
 	if (unlikely(len == 0))
 		return -EINVAL;
 
-	rc = uk_vma_unmap(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), 0);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	const struct uk_vma *v;
+
+	if (len > __SZ_MAX - (UK_PAGING_PAGE_SIZE - 1))
+		return -EINVAL;
+	uk_vas_lock(vas);
+	v = uk_vma_find(vas, vaddr);
+	if (!v || !v->owner || v->owner != MMAP_OWNER())
+		rc = -EPERM;
+	else
+#endif
+		rc = uk_vma_unmap(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), 0);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	uk_vas_unlock(vas);
+#endif
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return 0;
@@ -436,6 +456,9 @@ static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
 	struct uk_vas *vas = uk_vas_get_active();
 	int rc;
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return -ENOTSUP;
+#endif
 	uk_vas_lock(vas);
 	rc = do_mremap_locked(vas, addr, old_len, new_len, flags, new_addr);
 	uk_vas_unlock(vas);
@@ -462,8 +485,22 @@ UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 	if (unlikely(prot & ~VALID_PROT_MASK))
 		return -EINVAL;
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	const struct uk_vma *v;
+
+	if (len > __SZ_MAX - (UK_PAGING_PAGE_SIZE - 1))
+		return -EINVAL;
+	uk_vas_lock(vas);
+	v = uk_vma_find(vas, vaddr);
+	if (!v || !v->owner || v->owner != MMAP_OWNER())
+		rc = -EPERM;
+	else
+#endif
 	rc = uk_vma_set_attr(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), vattr,
 			     UK_VMA_FLAG_STRICT_VMA_CHECK);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	uk_vas_unlock(vas);
+#endif
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return -ENOMEM;
@@ -481,6 +518,9 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 	__vaddr_t vaddr = (__vaddr_t)addr;
 	int rc;
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return -ENOTSUP;
+#endif
 	switch (advice) {
 	case MADV_DONTNEED:
 		vadvice |= UK_VMA_ADV_DONTNEED;

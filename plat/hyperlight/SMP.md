@@ -394,6 +394,21 @@ checks both reports and flushes stdout before it opens the final gate. Only a
 subsequent ordinary Step may release the last waiter and exit. Counts and
 output identify the test phase; they do not authorize a frozen graph.
 
+`CONFIG_HYPERLIGHT_NATIVE_RSV` selects a separate, default-off build of
+this workload. The read-only `HLRSVENV` object fixes the five placement
+arenas and the data-relative record and buddy offsets. The heap claims its
+first 16 pages before the VAS exists. Stacks, the sparse test and musl's
+anonymous mapping use first fit within their own arenas. A stack guard
+cannot be populated. An auxiliary stack is not published until its whole
+body is backed. Removing a group holds its address and slot generation
+until the outer paging unlock completes the shootdown.
+
+`tests/ptboot-link.py` checks the envelope bytes against the exact link
+and prints the eight scalar locations. The host must pin these inputs
+before launch and verify the complete graph at a separately admitted
+stopped boundary. This profile does not support general process mappings
+or restore. It does not change the boot descriptor.
+
 ### Gate applications
 
 The gate app (`smptest`) and its host driver run on Linux KVM with

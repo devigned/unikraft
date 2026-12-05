@@ -67,6 +67,9 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	void *stack_new;
 	int rc = 0;
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return -ENOTSUP;
+#endif
 	/* Linux deviates from POSIX by treating NULL pointers to
 	 * argv / envp equivalently to passing a list with a single
 	 * NULL element. Preserve this behavior for compatibiltiy

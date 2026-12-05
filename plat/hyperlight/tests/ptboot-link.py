@@ -105,6 +105,33 @@ def main(image, debug):
     for cpu in range(1, size // stride):
         lo = stack - base + cpu * stride
         print(f"ap{cpu} stack_rva={lo:#x} incoming_rsp_rva={lo+stride:#x}")
+    if "hl_rsv_envelope" in s:
+        addr, length = s["hl_rsv_envelope"]
+        expected = struct.pack("<8s6I4Q", b"HLRSVENV", 1, 184, 48, 128, 5, 0,
+                               0x3000, 0x5000, 0x8000, 64 << 20)
+        for i, (vpn, n) in enumerate([(16 << 18, 1 << 16), (64 << 18, 4 << 18),
+                                      (68 << 18, 1 << 18), (69 << 18, 1 << 18),
+                                      (70 << 18, 1 << 18)], 1):
+            expected += struct.pack("<IIQQ", i, 0, vpn, n)
+        for loads in (segs, dsegs):
+            ro, = [b[addr-v:addr-v+length] for v, _, flags, b in loads
+                   if flags == 4 and v <= addr and addr+length <= v+len(b)]
+            require(ro == expected, "reservation envelope differs")
+        v, mem, _, b = next(sg for sg in segs if sg[2] == 4 and
+                            sg[0] <= addr and addr + length <= sg[0]+len(sg[3]))
+        print(f"envelope_load_rva={v-base:#x} file_bytes={len(b)} "
+              f"mem_bytes={mem} flags=R sha256={hashlib.sha256(b).hexdigest()}")
+        print(f"envelope_rva={addr-base:#x} bytes={length} hex={expected.hex()}")
+        scalars = [("arena", 40, 8),
+                   *(("hyperlight_pt", off, 4) for off in (24, 28, 32, 48, 52)),
+                   ("hl_rsv_depth", 0, 4), ("hl_rsv_ineligible", 0, 4)]
+        for i, (symbol, offset, width) in enumerate(scalars, 1):
+            v, n = s[symbol]
+            require(offset + width <= n and
+                    any(f == 6 and a <= v and v+n <= a+size
+                        for a, size, f, _ in segs), "scalar outside RW object")
+            print(f"scalar={i} width={width} rva={v+offset-base:#x} "
+                  f"field={symbol}+{offset}")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,9 @@ struct uk_allocstack {
 #if CONFIG_LIBUKVMEM
 	__sz premapped_len;
 	struct uk_vas *vas;
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	unsigned long flags;
+#endif
 #endif /* CONFIG_LIBUKVMEM */
 };
 
@@ -53,7 +56,11 @@ static void *stack_malloc(struct uk_alloc *a, __sz size)
 	rc = uk_vma_map_stack(sa->vas,
 			      &vaddr,
 			      alloc_size,
-			      UK_VMA_MAP_UNINITIALIZED,
+			      UK_VMA_MAP_UNINITIALIZED
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+			      | sa->flags
+#endif
+			      ,
 			      NULL,
 			      sa->premapped_len);
 	if (unlikely(rc)) {
@@ -176,7 +183,11 @@ static void *stack_memalign(struct uk_alloc *a, __sz align, __sz size)
 	rc = uk_vma_map_stack(sa->vas,
 			      &vaddr,
 			      alloc_size,
-			      UK_VMA_MAP_UNINITIALIZED,
+			      UK_VMA_MAP_UNINITIALIZED
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+			      | sa->flags
+#endif
+			      ,
 			      NULL,
 			      sa->premapped_len);
 	if (unlikely(rc)) {
@@ -256,6 +267,9 @@ struct uk_alloc *uk_allocstack_init(struct uk_alloc *a
 #if CONFIG_LIBUKVMEM
 				     , struct uk_vas *vas,
 				     __sz premapped_len
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+				     , unsigned int kind
+#endif
 #endif /* CONFIG_LIBUKVMEM */
 				     )
 {
@@ -274,6 +288,9 @@ struct uk_alloc *uk_allocstack_init(struct uk_alloc *a
 	}
 #if CONFIG_LIBUKVMEM
 	sa->vas = vas;
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	sa->flags = HL_CLASS_FLAG(kind);
+#endif
 	sa->premapped_len = premapped_len;
 #endif /* CONFIG_LIBUKVMEM */
 	sa->parent_a = a;

@@ -140,8 +140,17 @@ static inline int uk_vas_paging_disabled(struct uk_vas *vas)
 }
 #endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+#include <uk/plat/hl_native_rsv.h>
+#define HL_NATIVE_CLASS(c) HL_CLASS_FLAG(HL_##c)
+#else
+#define HL_NATIVE_CLASS(c) 0UL
+#endif
 /** Virtual memory area (VMA) */
 struct uk_vma {
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	struct hl_key reservation;
+#endif
 	__vaddr_t start;
 	__vaddr_t end;
 

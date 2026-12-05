@@ -211,6 +211,9 @@ int hl_pin_refuses(__vaddr_t va, __sz len)
 		       hl_pin_next_va(va, len) != va);
 }
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+#include <uk/plat/hl_native_rsv.h>
+#endif
 static int hl_pin_boot(void)
 {
 	const struct hl_ptboot *d = &hl_ptboot_locator;
@@ -230,9 +233,33 @@ static int hl_pin_boot(void)
 	if (!bytes || bytes > d->data_bytes)
 		return -ENOMEM;
 	buddy_start = ALIGN_UP(d->data + bytes, HL_PAGE_SIZE);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	if (d->bootstrap_bytes != 128 * HL_PAGE_SIZE ||
+	    d->pool_bytes != 64 * HL_PAGE_SIZE ||
+	    d->data_bytes != hl_rsv_envelope.end ||
+	    buddy_start - d->data != hl_rsv_envelope.records)
+		return -EINVAL;
+	for (unsigned int i = 0; i < 5; i++) {
+		const struct hl_arena *a = &hl_rsv_envelope.arena[i];
+		const uint64_t lo = a->vpn * HL_PAGE_SIZE;
+		const uint64_t hi = lo + a->pages * HL_PAGE_SIZE;
+
+		if (lo < d->self + HL_PAGE_SIZE ||
+		    (lo < HL_PIN_END && hi > d->data) ||
+		    (lo < d->pool + d->pool_bytes && hi > d->bootstrap))
+			return -EINVAL;
+	}
+	buddy_start = d->data + hl_rsv_envelope.buddy;
+#endif
 	first_frame = pin_layout(buddy_start, HL_PIN_END, __NULL);
 	if (!first_frame)
 		return -ENOMEM;
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	rc = hl_rsv_init(d->data, d->data_bytes, ALIGN_UP(bytes, HL_PAGE_SIZE),
+			 buddy_start, first_frame);
+	if (rc)
+		return rc;
+#endif
 	rc = hl_ptpool_init(d, (void *)d->data, bytes);
 	if (rc)
 		return rc;

@@ -42,6 +42,10 @@ static struct {
 	size_t count, cursor;
 	struct hl_ptpath *held;
 } arena;
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+_Static_assert(__builtin_offsetof(__typeof__(arena), held) == 40 &&
+	       sizeof(arena.held) == 8, "native held-path pin");
+#endif
 
 static uint64_t *entries(uint64_t table)
 {
@@ -294,6 +298,10 @@ void hl_ptpool_drop(struct hl_ptpath *path)
 
 int hl_ptpool_leaf_permitted(uint64_t pte)
 {
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	if ((pte & (WRITE | NX | CACHE)) != (WRITE | NX))
+		return 0;
+#endif
 	/* No user, global, legacy CoW or other software/reserved bits.
 	 * Existing immutable ancestors may narrow effective permissions.
 	 */

@@ -55,6 +55,9 @@ struct uk_alloc *uk_allocstack_init(struct uk_alloc *a
 #if CONFIG_LIBUKVMEM
 				     , struct uk_vas __maybe_unused *vas,
 				     __sz premapped_len
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+				     , unsigned int kind
+#endif
 #endif /* CONFIG_LIBUKVMEM */
 				     );
 #ifdef __cplusplus

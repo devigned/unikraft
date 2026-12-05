@@ -132,6 +132,14 @@ config HYPERLIGHT_PTBOOT
 	  Requires a digest-bound host launch policy and sealed descriptor.
 	  Native fresh boot only; no external archive or snapshot fixup.
 
+config HYPERLIGHT_NATIVE_RSV
+	bool "Private native reservation graph fixture"
+	default n
+	depends on HYPERLIGHT_PTBOOT && LIBUKALLOCSTACK_PAGE_GUARDS && LIBUKBOOT_INITBBUDDY
+	help
+	  Requires the exact independently pinned native reservation envelope.
+	  No file mappings, alternate roots, or snapshot resume.
+
 config HYPERLIGHT_STEP
 	bool
 	default y

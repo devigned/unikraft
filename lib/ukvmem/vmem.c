@@ -26,6 +26,12 @@
 #if defined(CONFIG_HYPERLIGHT_PRIVATE_ALLOCATOR_TEST) || defined(CONFIG_HYPERLIGHT_PTBOOT)
 #define HL_PINNED_VAS
 #include <uk/vmem/vma_types.h>
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+#include <uk/vmem/vma_ops.h>
+_Static_assert(UK_VMA_STACK_BOTTOM_GUARD_SIZE == UK_PAGING_PAGE_SIZE &&
+	       UK_VMA_STACK_TOP_GUARD_SIZE == 4 * UK_PAGING_PAGE_SIZE,
+	       "native stack guard geometry");
+#endif
 #include <hyperlight/private_pin.h>
 static struct uk_vas *pinned_vas;
 #endif
@@ -361,6 +367,9 @@ static inline int vmem_vma_can_merge(struct uk_vma *vma, struct uk_vma *next)
 	UK_ASSERT(next);
 	UK_ASSERT(vma->vas == next->vas);
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return 0;
+#endif
 	return ((vma->end == next->start) &&
 		(vma->ops == next->ops) &&
 		(vma->attr == next->attr) &&
@@ -430,6 +439,9 @@ int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
 	UK_ASSERT(ops);
 	UK_ASSERT(!ops->new && !ops->destroy);
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return -ENOTSUP;
+#endif
 	vmem_lock(vas);
 	vma = vmem_vma_find(vas, vaddr, 0);
 	if (unlikely(!vma || vma->start != vaddr))
@@ -584,6 +596,10 @@ int uk_vma_op_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 	UK_ASSERT(vaddr + len <= vma->end);
 	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(len));
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return hl_rsv_unmap(vma->reservation, vma->vas->pt, vaddr,
+			    len / UK_PAGING_PAGE_SIZE);
+#endif
 	return uk_paging_page_unmap(vma->vas->pt, vaddr,
 				    len / UK_PAGING_PAGE_SIZE, 0);
 }
@@ -615,6 +631,9 @@ static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 
 static void vmem_vma_unmap_and_free(struct uk_vma *vma)
 {
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	hl_rsv_retire(vma->reservation);
+#endif
 	vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
 	vmem_vma_destroy(vma);
 }
@@ -648,6 +667,35 @@ static int vmem_do_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	if (unlikely(len == 0))
 		return 0;
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	{
+		struct uk_vma *v;
+		struct hl_record *r;
+		struct hl_key k;
+		__vaddr_t next = vaddr;
+
+		v = vmem_vma_find(vas, vaddr, 0);
+		if (!v || v->start != vaddr || len > __VADDR_MAX - vaddr)
+			return -EPERM;
+		k = v->reservation;
+		for (;;) {
+			r = hl_rsv_get(v->reservation);
+			if (!r || r->state != HL_LIVE || r->kind == HL_HEAP ||
+			    r->leader != k.slot || r->leader_gen != k.gen ||
+			    v->start != next || v->end > vaddr + len)
+				return -EPERM;
+			next = v->end;
+			if (v->vma_list.next == &vas->vma_list)
+				break;
+			v = uk_list_next_entry(v, vma_list);
+			r = hl_rsv_get(v->reservation);
+			if (!r || r->leader != k.slot || r->leader_gen != k.gen)
+				break;
+		}
+		if (next != vaddr + len)
+			return -EPERM;
+	}
+#endif
 	rc = vmem_vma_split_vmas(vas, vaddr, len, __NULL,
 				 &vma_start, &vma_end, strict);
 	if (unlikely(rc)) {
@@ -672,7 +720,13 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	int rc;
 
 	vmem_lock(vas);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	hl_rsv_depth++;
+#endif
 	rc = vmem_do_unmap(vas, vaddr, len, flags);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	hl_rsv_depth--;
+#endif
 	vmem_unlock(vas);
 	return rc;
 }
@@ -815,6 +869,95 @@ static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 	return 0;
 }
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+/* No list insertion before all required stack pages are backed. The
+ * inaccessible low segment of a musl group never has a present leaf. */
+static int native_map(struct uk_vas *vas, __vaddr_t *addr, __sz len,
+		      unsigned long attr, unsigned long flags, const char *name,
+		      const struct uk_vma_ops *ops, void *args, const void *owner)
+{
+	const unsigned int kind = (flags & HL_CLASS_MASK) >> 48;
+	const int stack = kind == HL_STACK || kind == HL_AUX;
+	struct hl_record *r;
+	struct hl_key key;
+	struct uk_vma *v;
+	__sz pages = len / UK_PAGING_PAGE_SIZE, pre = 0;
+	__vaddr_t va;
+	int rc;
+
+	if (!pages || !UK_PAGING_PAGE_ALIGNED(len) || vas != pinned_vas ||
+	    (UK_VMA_MAP_SIZE_TO_ORDER(flags) &&
+	     UK_VMA_MAP_SIZE_TO_ORDER(flags) != UK_PAGING_PAGE_SHIFT) ||
+	    (flags & ~(HL_CLASS_MASK | UK_VMA_MAP_SIZE_4KB |
+		       UK_VMA_MAP_UNINITIALIZED)) ||
+	    (ops != (stack ? &uk_vma_stack_ops : &uk_vma_anon_ops)) ||
+	    attr != (kind == HL_ANON ? UK_PAGING_PAGE_ATTR_PROT_NONE :
+				       UK_PAGING_PAGE_ATTR_PROT_RW) ||
+	    (kind == HL_ANON) != !!owner ||
+	    (kind != HL_HEAP && *addr != UK_PAGING_VADDR_ANY))
+		return -ENOTSUP;
+	if (stack) {
+		if (!args || pages != 21)
+			return -EINVAL;
+		pre = *(__sz *)args;
+		if (pre != (kind == HL_AUX ? 16UL :
+			    1UL << CONFIG_LIBUKBOOT_ALLOCSTACK_PREMAP_ORDER) *
+			   UK_PAGING_PAGE_SIZE)
+			return -EINVAL;
+	}
+	if (kind == HL_HEAP) {
+		key = hl_heap_key;
+		r = hl_rsv_get(key);
+		if (!r || r->state != HL_PREP || r->pages != 16 ||
+		    *addr != r->vpn * UK_PAGING_PAGE_SIZE || pages < 16 ||
+		    pages > hl_rsv_envelope.arena[0].pages)
+			return -EINVAL;
+	} else {
+		rc = hl_rsv_claim(kind, pages, &key);
+		if (rc)
+			return rc;
+		r = hl_rsv_get(key);
+	}
+	va = r->vpn * UK_PAGING_PAGE_SIZE;
+	rc = -EPERM;
+	if (pin_vma_refuses(vas, va, len, attr) || vmem_vma_find(vas, va, len))
+		goto fail;
+	v = uk_malloc(vas->a, sizeof(*v));
+	if (!v) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	*v = (struct uk_vma){
+		.start = va, .end = va + len, .vas = vas, .ops = ops,
+		.attr = attr, .flags = flags & UK_VMA_MAP_UNINITIALIZED ?
+			UK_VMA_FLAG_UNINITIALIZED : 0,
+		.page_lvl = 0, .name = name, .owner = owner, .reservation = key
+	};
+	UK_INIT_LIST_HEAD(&v->vma_list);
+	if (pre) {
+		rc = uk_vma_op_advise(v, v->end - 4 * UK_PAGING_PAGE_SIZE - pre,
+				      pre, UK_VMA_ADV_WILLNEED);
+		if (rc) {
+			hl_rsv_retire(key);
+			vmem_vma_unmap(v, va, len);
+			vmem_vma_destroy(v);
+			return rc;
+		}
+	}
+	r->pages = pages;
+	vmem_vma_insert(vas, v);
+	r->state = HL_LIVE;
+	*addr = va;
+	return 0;
+fail:
+	if (kind == HL_HEAP)
+		hl_rsv_ineligible = 1;
+	else
+		hl_rsv_retire(key);
+	return rc;
+}
+#endif
+
 static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 			     unsigned long attr, unsigned long flags,
 			     const char *name, const struct uk_vma_ops *ops,
@@ -834,6 +977,9 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	UK_ASSERT(ops);
 	UK_ASSERT(len > 0);
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return native_map(vas, vaddr, len, attr, flags, name, ops, args, owner);
+#endif
 #ifdef HL_PINNED_VAS
 	if (order && order != UK_PAGING_PAGE_SHIFT)
 		return -ENOTSUP;
@@ -1046,8 +1192,14 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	int rc;
 
 	vmem_lock(vas);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	hl_rsv_depth++;
+#endif
 	rc = vmem_do_map_owned(vas, vaddr, len, attr, flags, name, ops, args,
 			       owner);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	hl_rsv_depth--;
+#endif
 	vmem_unlock(vas);
 	return rc;
 }
@@ -1160,6 +1312,37 @@ static int vmem_do_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	if (unlikely(len == 0))
 		return 0;
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	{
+		struct hl_key high;
+		struct hl_record *low;
+
+		vma_start = vmem_vma_find(vas, vaddr, 0);
+		if (!vma_start || !UK_PAGING_PAGE_ALIGNED(vaddr) ||
+		    len != vma_start->end - vaddr ||
+		    attr != UK_PAGING_PAGE_ATTR_PROT_RW ||
+		    pin_vma_refuses(vas, vaddr, len, attr))
+			return -ENOTSUP;
+		low = hl_rsv_get(vma_start->reservation);
+		if (!low || low->vpn != vma_start->start / UK_PAGING_PAGE_SIZE ||
+		    low->pages != uk_vma_len(vma_start) / UK_PAGING_PAGE_SIZE)
+			return -EPERM;
+		rc = hl_rsv_suffix(vma_start->reservation, vaddr / UK_PAGING_PAGE_SIZE,
+				   &high);
+		if (rc)
+			return rc;
+		rc = vmem_vma_split(vma_start, vaddr, &vma_end);
+		if (rc) {
+			hl_rsv_retire(high);
+			return rc;
+		}
+		low->pages = uk_vma_len(vma_start) / UK_PAGING_PAGE_SIZE;
+		vma_end->reservation = high;
+		vma_end->attr = attr;
+		hl_rsv_get(high)->state = HL_LIVE;
+		return 0;
+	}
+#endif
 	rc = vmem_vma_split_vmas(vas, vaddr, len, &attr,
 				 &vma_start, &vma_end, strict);
 	if (unlikely(rc)) {
@@ -1180,7 +1363,13 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	int rc;
 
 	vmem_lock(vas);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	hl_rsv_depth++;
+#endif
 	rc = vmem_do_set_attr(vas, vaddr, len, attr, flags);
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	hl_rsv_depth--;
+#endif
 	vmem_unlock(vas);
 	return rc;
 }
@@ -1224,7 +1413,11 @@ int uk_vma_op_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 			lvl  = UK_PAGING_PAGE_LEVEL;
 		}
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+		rc = hl_rsv_faultmap(vma->reservation, vma->vas->pt, vaddr,
+#else
 		rc = uk_paging_page_mapx(vma->vas->pt, vaddr, 0,
+#endif
 					 len >> UK_PAGING_PAGE_Lx_SHIFT(lvl),
 					 vma->attr, flgs,
 					 &(struct uk_paging_page_mapx){
@@ -1278,6 +1471,13 @@ static int vmem_do_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	if (unlikely(len == 0))
 		return 0;
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	vma = vmem_vma_find(vas, vaddr, 0);
+	if (!vma || len > vma->end - vaddr ||
+	    !UK_PAGING_PAGE_ALIGNED(vaddr | len) ||
+	    (advice != UK_VMA_ADV_WILLNEED && advice != UK_VMA_ADV_DONTNEED))
+		return -EPERM;
+#endif
 	rc = vmem_vma_find_range(vas, &vaddr, &len,
 				 &vma_start, &vma_end, strict);
 	if (unlikely(rc)) {
@@ -1490,7 +1690,11 @@ static int vmem_do_pagefault(struct uk_vas *vas, __vaddr_t vaddr,
 	UK_ASSERT(vbase + UK_PAGING_PAGE_Lx_SIZE(lvl) >= ctx.vma->start &&
 		  vbase + UK_PAGING_PAGE_Lx_SIZE(lvl) <= ctx.vma->end);
 
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	return hl_rsv_faultmap(ctx.vma->reservation, pt, vbase, 1, ctx.vma->attr,
+#else
 	return uk_paging_page_mapx(pt, vbase, 0, 1, ctx.vma->attr,
+#endif
 				UK_PAGING_PAGE_FLAG_SIZE(lvl) | flags, &mapx);
 }
 

@@ -527,9 +527,13 @@ static struct uk_alloc *heap_init()
 	 * mappings and then create the VMA on top. Afterwards, we add the
 	 * remainder of the VMA to the allocator.
 	 */
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+	rc = hl_rsv_bootmap(pt, heap_base);
+#else
 	rc = uk_paging_page_map(pt, heap_base, UK_PAGING_PADDR_ANY,
 				HEAP_INITIAL_PAGES, UK_PAGING_PAGE_ATTR_PROT_RW,
 				0);
+#endif
 	if (unlikely(rc))
 		return NULL;
 
@@ -568,7 +572,8 @@ static struct uk_alloc *heap_init()
 	rc = uk_vma_map_anon(&kernel_vas, &vaddr,
 			     (alloc_pages + HEAP_INITIAL_PAGES) << UK_PAGING_PAGE_SHIFT,
 			     UK_PAGING_PAGE_ATTR_PROT_RW,
-			     UK_VMA_MAP_UNINITIALIZED | HEAP_MAP_SIZE,
+			     UK_VMA_MAP_UNINITIALIZED | HEAP_MAP_SIZE |
+			     HL_NATIVE_CLASS(HEAP),
 			     "heap");
 	if (unlikely(rc))
 		return NULL;
@@ -717,6 +722,9 @@ void uk_boot_entry(void)
 	sa = uk_allocstack_init(a
 #if CONFIG_LIBUKVMEM
 				, &kernel_vas, ALLOCSTACK_INITIAL_SIZE
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+				, HL_STACK
+#endif
 #endif /* CONFIG_LIBUKVMEM */
 			       );
 	if (unlikely(!sa))
@@ -728,6 +736,9 @@ void uk_boot_entry(void)
 				     * fully mapped.
 				     */
 				    , &kernel_vas, AUXSTACK_SIZE
+#ifdef CONFIG_HYPERLIGHT_NATIVE_RSV
+				    , HL_AUX
+#endif
 #endif /* CONFIG_LIBUKVMEM */
 				   );
 	if (unlikely(!auxsa))
