@@ -389,7 +389,8 @@ the same generation while the frame is still queued. Neither CPU delays
 or substitutes for the flush. After unlock the new prefix must get that
 same pool ordinal. The test unmaps its VMA and checks the original pool
 count and both bootstrap links. After AP1's timer and join, look for
-`poolcycle: drained` **and the following nonterminal Yield**. Only a
+`poolcycle: drained` **and the following nonterminal Yield**. The fixture
+checks both reports and flushes stdout before it opens the final gate. Only a
 subsequent ordinary Step may release the last waiter and exit. Counts and
 output identify the test phase; they do not authorize a frozen graph.
 

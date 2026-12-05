@@ -209,7 +209,8 @@ static int exercise(struct uk_vas *vas)
 		p.table[2] == original.table[2]);
 	REQUIRE(!path(vas, b, &p) && p.bottom == 2 &&
 		p.table[2] == other.table[2]);
-	printf("poolcycle: mapped=%u rollback=1 ack=1 reused=1 pruned=1\n", n);
+	REQUIRE(printf("poolcycle: mapped=%u rollback=1 ack=1 reused=1 pruned=1\n",
+		       n) >= 0);
 	return 0;
 }
 

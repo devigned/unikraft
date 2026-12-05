@@ -90,8 +90,10 @@ int main(void)
 #endif
 		return 1;
 #ifdef HL_PRIVATE_POOLCYCLE
+	if (puts("poolcycle: drained") == EOF || fflush(stdout) == EOF ||
+	    ferror(stdout))
+		return 1;
 	final_gate = 1;
-	puts("poolcycle: drained");
 	if (!wait_step(2))
 		return 1;
 #endif
