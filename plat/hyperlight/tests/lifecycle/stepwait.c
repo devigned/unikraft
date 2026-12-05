@@ -10,9 +10,18 @@
 #include <time.h>
 #include <unistd.h>
 #include <uk/plat/smp.h>
+#ifdef HL_PRIVATE_POOLCYCLE
+int hl_poolcycle_peer(void);
+int hl_poolcycle_run(void);
+#endif
 
 #ifdef HL_PTBOOT_STEPWAIT
+#ifdef HL_PRIVATE_POOLCYCLE
+static uint32_t gates[3];
+static int final_gate;
+#else
 static uint32_t gates[2];
+#endif
 
 /* Use the existing private pump hook. Only a no-argument step returning
  * VecBytes can enter here. Each gate must already have a real waiter.
@@ -24,7 +33,11 @@ int hl_private_rampark_step(void)
 
 	if (ukplat_smp_idx())
 		return -1;
+#ifdef HL_PRIVATE_POOLCYCLE
+	if (next == 3 || (next == 2 && !final_gate))
+#else
 	if (next == 2)
+#endif
 		return 0; /* Only the ordinary timer/join can still be pending. */
 	gate = &gates[next++];
 	__atomic_store_n(gate, 1, __ATOMIC_RELEASE);
@@ -47,7 +60,11 @@ static void *sleeper(void *unused)
 {
 	struct timespec timer = { .tv_nsec = 300000000 };
 
-	if (!ukplat_smp_idx() || nanosleep(&timer, NULL))
+	if (!ukplat_smp_idx()
+#ifdef HL_PRIVATE_POOLCYCLE
+	    || hl_poolcycle_peer()
+#endif
+	    || nanosleep(&timer, NULL))
 		return (void *)1;
 	return unused;
 }
@@ -62,9 +79,22 @@ int main(void)
 		return 1;
 #endif
 	if (pthread_create(&child, NULL, noop, NULL) || pthread_join(child, NULL) ||
-	    pthread_create(&child, NULL, sleeper, NULL) ||
-	    pthread_join(child, &result) || result)
+	    pthread_create(&child, NULL, sleeper, NULL))
 		return 1;
+#ifdef HL_PRIVATE_POOLCYCLE
+	int rc = hl_poolcycle_run();
+
+	if (pthread_join(child, &result) || result || rc)
+#else
+	if (pthread_join(child, &result) || result)
+#endif
+		return 1;
+#ifdef HL_PRIVATE_POOLCYCLE
+	final_gate = 1;
+	puts("poolcycle: drained");
+	if (!wait_step(2))
+		return 1;
+#endif
 	puts("smptest: PASS");
 	return 0;
 }

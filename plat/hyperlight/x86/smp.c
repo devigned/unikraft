@@ -172,6 +172,10 @@ static void smp_send_ipi(unsigned int c, unsigned int vector)
 	hyperlight_out32(PORT_SEND_IPI, (vector << 16) | c);
 }
 
+#ifdef HL_PRIVATE_POOLCYCLE
+void hl_poolcycle_ack_sample(int completed, __u64 generation);
+#endif
+
 void ukplat_smp_sync(void)
 {
 	unsigned int me = ukplat_smp_idx();
@@ -196,6 +200,10 @@ void ukplat_smp_sync(void)
 			continue;
 		if (__atomic_load_n(&smp_cpu[c].ack, __ATOMIC_ACQUIRE) >= gen)
 			continue;
+#ifdef HL_PRIVATE_POOLCYCLE
+		if (me == 0 && c == 1)
+			hl_poolcycle_ack_sample(0, gen);
+#endif
 		/* One IPI in flight per CPU: its handler clears the flag
 		 * before it reads the generation, so it sees this one.  A
 		 * nested sync from an interrupt here would see the flag
@@ -233,6 +241,12 @@ void ukplat_smp_sync(void)
 			}
 #endif /* CONFIG_HYPERLIGHT_SMP_TEST */
 		}
+#ifdef HL_PRIVATE_POOLCYCLE
+		if (me == 0 && c == 1 &&
+		    (__atomic_load_n(&smp_online, __ATOMIC_SEQ_CST) & 2) &&
+		    __atomic_load_n(&smp_cpu[c].ack, __ATOMIC_ACQUIRE) >= gen)
+			hl_poolcycle_ack_sample(1, gen);
+#endif
 	}
 }
 

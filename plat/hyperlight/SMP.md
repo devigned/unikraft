@@ -374,6 +374,25 @@ Require a nonterminal Yield between calls, an actual
 timed AP park and park return, and one `Exited(0)` on the original VM.
 No scratch replacement is part of this test.
 
+`WP08_CASE=poolcycle` builds a separate native control for the same
+two-CPU profile. Use a host-bound pool of at most 64 pages, with at least
+five pages still free after startup. The workload selects a sparse
+anonymous VMA by first fit; it does not request a particular GPA or
+bootstrap prefix. It checks partial allocation rollback, existing leaves,
+and successful data allocation with no table frames free.
+
+The BSP removes a leaf table under the ordinary recursive VAS lock.
+While AP1 makes progress on unrelated data, a different prefix cannot
+use the retired frame. The outer unlock issues the normal shootdown.
+Passive samples require AP1 online and first behind, then caught up to
+the same generation while the frame is still queued. Neither CPU delays
+or substitutes for the flush. After unlock the new prefix must get that
+same pool ordinal. The test unmaps its VMA and checks the original pool
+count and both bootstrap links. After AP1's timer and join, look for
+`poolcycle: drained` **and the following nonterminal Yield**. Only a
+subsequent ordinary Step may release the last waiter and exit. Counts and
+output identify the test phase; they do not authorize a frozen graph.
+
 ### Gate applications
 
 The gate app (`smptest`) and its host driver run on Linux KVM with

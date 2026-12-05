@@ -150,6 +150,19 @@ static struct pool_table *record(uint64_t frame)
 	return &arena.pool[(frame - arena.d->pool) / PAGE];
 }
 
+#ifdef HL_PRIVATE_POOLCYCLE
+/* Test caller holds the adopted root lock. No frame addresses leave here. */
+unsigned int hl_poolcycle_free(void)
+{
+	size_t i;
+	unsigned int n = 0;
+
+	for (i = 0; i < arena.count; i++)
+		n += arena.pool[i].state == FREE;
+	return n;
+}
+#endif
+
 static int link_table(uint64_t parent, unsigned int slot, unsigned int level,
 		      uint64_t *frame)
 {
