@@ -1,0 +1,16 @@
+shellpipe -- stage lifetime across three concurrent hush pipelines
+
+Build stage.c three times for x86-64 Linux (-O2 -static-pie -fPIE),
+setting STAGE to 1, 2 and 3. Install the binaries in a BusyBox hush
+newc initrd under /litmus as wp09-emit, wp09-map and wp09-check, along
+with run.sh and lane.sh. Leave /tmp writable and empty.
+
+Boot a CPL0 SMP guest on the bash driver and run ". /litmus/run.sh"
+under a host timeout. Require a zero exit and one copy of each lane
+result (lane1=21, lane2=22, lane3=23) plus the summary line.
+
+With BusyBox CONFIG_NOMMU=y and CONFIG_SH_IS_HUSH=y, hush's run_pipe
+takes the vfork branch for each pipeline child and execs the external
+stage binary. Each of the nine stages creates an exclusive marker in
+/tmp and waits until all nine markers exist before reading or writing
+its pipe, proving concurrent vfork/exec stage lifetimes.
