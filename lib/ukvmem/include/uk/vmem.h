@@ -38,6 +38,7 @@
 #include <uk/arch/types.h>
 #include <uk/list.h>
 #include <uk/alloc.h>
+#include <uk/plat/smp.h>
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif /* CONFIG_LIBUKPAGING */
@@ -72,6 +73,34 @@ struct uk_vas {
 	unsigned long flags;
 };
 
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+/* With several CPUs on one space, demand paging is disabled per CPU:
+ * a probe on one must not fail another's fault.
+ */
+extern unsigned long uk_vas_nopaging_cpu[CONFIG_UKPLAT_CPU_MAXCOUNT];
+
+static inline unsigned long uk_vas_paging_savef(struct uk_vas *vas __unused)
+{
+	unsigned long *f = &uk_vas_nopaging_cpu[ukplat_smp_idx()];
+	unsigned long saved = *f;
+
+	*f = UK_VAS_FLAG_NO_PAGING;
+	return saved;
+}
+
+static inline void uk_vas_paging_restoref(struct uk_vas *vas __unused,
+					  unsigned long flag)
+{
+	uk_vas_nopaging_cpu[ukplat_smp_idx()] = flag;
+}
+
+/* Whether demand paging is disabled in @vas on this CPU */
+static inline int uk_vas_paging_disabled(struct uk_vas *vas)
+{
+	return (vas->flags & UK_VAS_FLAG_NO_PAGING) ||
+	       uk_vas_nopaging_cpu[ukplat_smp_idx()];
+}
+#else /* !CONFIG_UKPLAT_SMP_SYNC */
 /**
  * Returns the current paging flag and temporarily disables demand-paging for
  * the address space.
@@ -103,6 +132,13 @@ static inline void uk_vas_paging_restoref(struct uk_vas *vas,
 {
 	vas->flags = (vas->flags & ~UK_VAS_FLAG_NO_PAGING) | flag;
 }
+
+/* Whether demand paging is disabled in @vas */
+static inline int uk_vas_paging_disabled(struct uk_vas *vas)
+{
+	return vas->flags & UK_VAS_FLAG_NO_PAGING;
+}
+#endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
 /** Virtual memory area (VMA) */
 struct uk_vma {
@@ -451,6 +487,29 @@ void uk_vas_destroy(struct uk_vas *vas);
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
 
 /**
+ * Gives the VMA that starts at @vaddr new operations and a new name, and
+ * lets it merge with its neighbors.  A VMA named with a pointer no other
+ * VMA uses stays whole until retyped, so it can be populated, changed or
+ * unmapped without a split.  Neither the old nor the new operations may
+ * keep state in the VMA (no new or destroy operation); the pages already
+ * mapped stay as they are.
+ *
+ * @return
+ *   0 on success, -ENOENT if no VMA starts at @vaddr
+ */
+int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
+		  const struct uk_vma_ops *ops, const char *name);
+
+/**
+ * Locks @vas against changes from other CPUs, so that a VMA uk_vma_find()
+ * returns stays valid until uk_vas_unlock().  The lock nests, and the
+ * uk_vma_* functions may be called under it; nothing under it may sleep.
+ * Without CONFIG_UKPLAT_SMP_SYNC both do nothing.
+ */
+void uk_vas_lock(struct uk_vas *vas);
+void uk_vas_unlock(struct uk_vas *vas);
+
+/**
  * Returns the first VMA in the VAS sorted by ascending virtual address or
  * __NULL if there are no VMAs in the virtual address space.
  */
@@ -598,6 +657,27 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
  *   The owner passed to uk_vma_map_owned(). Must not be NULL.
  */
 void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner);
+
+/**
+ * Checks that every VMA overlapping [@vaddr, @vaddr + @len) belongs to @owner.
+ *
+ * @param vas
+ *   The virtual address space to inspect.
+ * @param vaddr
+ *   Start of the virtual address range.
+ * @param len
+ *   Length of the range in bytes.
+ * @param owner
+ *   Expected VMA owner; NULL skips the check.
+ *
+ * @return
+ *   0 if @owner is NULL, @len is 0, or every overlapping VMA has
+ *   vma->owner == @owner (unmapped holes are permitted);
+ *   -EINVAL if @vaddr + @len overflows;
+ *   -EPERM if any overlapping VMA has a different (or NULL) owner.
+ */
+int uk_vma_check_owner(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
+		       const void *owner);
 
 /**
  * Removes any mapping in the specified virtual address range.
