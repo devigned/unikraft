@@ -95,8 +95,7 @@ static void __noreturn hyperlight_halt_to_host(void)
 	__builtin_unreachable();
 }
 
-/* Set just before the boot halt; later entries are calls or snapshot
- * checkpoints.
+/* Set just before the boot halt; later entries are calls.
  */
 static int hl_booted;
 
@@ -124,9 +123,9 @@ void __noreturn hyperlight_halt_boot_done(void)
 	 */
 	uk_lcpu_disable_irq();
 	/* The host refuses the boot on a mailbox left pending; this says
-	 * why, through DebugPrint: a failed checkpoint leaves G2H unusable.
+	 * why, through DebugPrint: a failed report leaves G2H unusable.
 	 */
-	if (hl_transport_checkpoint() < 0)
+	if (hl_transport_init_complete() < 0)
 		uk_pr_err("transport: cannot ready the rings for the boot snapshot\n");
 	hl_booted = 1;
 	hyperlight_halt_to_host();
@@ -193,7 +192,7 @@ static int hyperlight_shutdown(void)
 	 * cleanly.  A shutdown runs from guest code, inside a call's entry or
 	 * during boot, where host calls are taken, so the report goes the
 	 * console's usual way.  One reached by a crash under the reboot crash
-	 * action, in an entry that may be a checkpoint, finds the transport
+	 * action, in an entry that may not allow a host call, finds the transport
 	 * already abandoned or the canary already checked.
 	 */
 	if (unlikely(!hyperlight_boot_stack_intact()))

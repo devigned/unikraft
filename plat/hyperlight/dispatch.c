@@ -15,9 +15,8 @@
  *
  * The dispatch handler takes the FunctionCall off H2G, hands it to the
  * cooperative step pump (step.c), queues its byte-vector report on G2H, and
- * halts via port 108.  The host also enters here to have the transport
- * put in its canonical state before a snapshot; that message gets no
- * result.
+ * halts via port 108.  A snapshot enters no guest code: the host builds
+ * the rings, and the guest resyncs on the next entry (transport.c).
  *
  * The pump is the sole consumer of guest function calls: it
  * runs the scheduler until it would go idle and hands the vCPU back with
@@ -245,8 +244,7 @@ static void hyperlight_dispatch_push_refused_result(void)
  * The message is copied out of the H2G buffers, which go straight back
  * to the host.  Allocated at boot, at the largest call H2G can carry
  * (see hyperlight_dispatch_max_call), rather than on the first entry:
- * that may be a snapshot checkpoint, during which the host refuses the
- * console output a failure would make.  The dispatch entry runs on the
+ * so a failure's console output does not depend on the entry.  The dispatch entry runs on the
  * exception stack, which is too small to hold a call.  NULL if there was
  * no memory: every call is then refused.
  */
@@ -286,12 +284,10 @@ hyperlight_dispatch_inner(void)
 	 * once recv has said what it is: the boot halt checked the boot, this
 	 * catches later use of the stack, and the check before a call's result
 	 * below catches the call's own (setup.c lists every check).
-	 * Only an ordinary call may make host calls.  A snapshot checkpoint
-	 * runs restricted: the host refuses a host call, the console's
-	 * HostWriteErr and HostWrite included, and ends the run before the
-	 * report reaches it; a message that could not be read may be one.
-	 * For those, give up on the transport first, so the report goes out
-	 * through DebugPrint.  On an ordinary call's entry, it goes the
+	 * Only an ordinary call may make host calls: an entry whose
+	 * message could not be read may not allow one.  For those, give up on
+	 * the transport first, so the report goes out through DebugPrint.
+	 * On an ordinary call's entry, it goes the
 	 * console's usual way, to the output the host collects.
 	 */
 	if (unlikely(!hyperlight_boot_stack_intact())) {
@@ -300,17 +296,6 @@ hyperlight_dispatch_inner(void)
 		hyperlight_boot_stack_crash();
 	}
 
-	if (kind == HL_MSG_SNAPSHOT_CHECKPOINT) {
-		/* It carries nothing to copy, so it runs whatever recv said.
-		 * The host refuses a host call during a checkpoint; a failure
-		 * marks the transport lost, so its report goes out through
-		 * DebugPrint, which the host takes, and the mailbox left
-		 * pending fails the snapshot.
-		 */
-		if (hl_transport_checkpoint() < 0)
-			uk_pr_err("dispatch: snapshot checkpoint failed\n");
-		return;
-	}
 	if (unlikely(fc_len < 0)) {
 		/* Reported once its header was read.  Kind 0 means none was
 		 * (a completion shorter than a header, or no H2G message for
