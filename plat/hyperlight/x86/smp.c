@@ -56,6 +56,7 @@
 #define PORT_START_VCPU		110
 #define PORT_SEND_IPI		111
 #define PORT_PARK_VCPU		112
+#define IPI_MULTICAST		0xffffU
 
 #define SYNC_VECTOR		0xf2
 #define SYNC_IRQ		(SYNC_VECTOR - 32)
@@ -179,12 +180,35 @@ static void smp_send_ipi(unsigned int c, unsigned int vector)
 	hyperlight_out32(PORT_SEND_IPI, (vector << 16) | c);
 }
 
+static void smp_send_ipi_mask(unsigned int me, __u64 mask, unsigned int last,
+			      unsigned int vector)
+{
+	volatile __u64 *ctl;
+	unsigned int c;
+
+	if (!(mask & (mask - 1))) {
+		smp_send_ipi(last, vector);
+		return;
+	}
+	ctl = hl_transport_ipi_control(me);
+	if (likely(ctl)) {
+		ctl[0] = mask;
+		__asm__ __volatile__("" ::: "memory");
+		hyperlight_out32(PORT_SEND_IPI,
+				 (vector << 16) | IPI_MULTICAST);
+		return;
+	}
+	for (c = 0; c < MAXCPU; c++)
+		if (mask & (1ULL << c))
+			smp_send_ipi(c, vector);
+}
+
 void ukplat_smp_sync(void)
 {
 	unsigned int me = ukplat_smp_idx();
-	__u64 gen, online;
+	__u64 gen, online, mask;
 	unsigned long flags;
-	unsigned int c;
+	unsigned int c, last;
 
 	/* seq_cst: the page-table stores before it are visible to whoever
 	 * reads this generation.
@@ -198,22 +222,28 @@ void ukplat_smp_sync(void)
 	if (!online)
 		return;
 
+	/* One IPI in flight per CPU: its handler clears the flag before it
+	 * reads the generation, so it sees this one.  Keep IRQs off from
+	 * claiming pending through the port write so a nested sync from an
+	 * interrupt neither waits on an unsent IPI nor clobbers ctl[0].
+	 */
+	flags = uk_pal_save_irqf();
+	mask = 0;
+	last = 0;
 	for (c = 0; c < MAXCPU; c++) {
 		if (!(online & (1ULL << c)))
 			continue;
 		if (__atomic_load_n(&smp_cpu[c].ack, __ATOMIC_ACQUIRE) >= gen)
 			continue;
-		/* One IPI in flight per CPU: its handler clears the flag
-		 * before it reads the generation, so it sees this one.  A
-		 * nested sync from an interrupt here would see the flag
-		 * set and wait on an IPI not yet sent; keep IRQs off.
-		 */
-		flags = uk_pal_save_irqf();
 		if (!__atomic_exchange_n(&smp_cpu[c].pending, 1,
-					 __ATOMIC_SEQ_CST))
-			smp_send_ipi(c, SYNC_VECTOR);
-		uk_pal_restore_irqf(flags);
+					 __ATOMIC_SEQ_CST)) {
+			mask |= 1ULL << c;
+			last = c;
+		}
 	}
+	if (mask)
+		smp_send_ipi_mask(me, mask, last, SYNC_VECTOR);
+	uk_pal_restore_irqf(flags);
 
 	for (c = 0; c < MAXCPU; c++) {
 #if CONFIG_HYPERLIGHT_SMP_TEST
