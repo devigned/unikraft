@@ -40,6 +40,24 @@
 #error "plat/hyperlight needs a boot allocator (LIBUKBOOT_INITALLOC)"
 #endif
 
+/* The host's identity-mapped pages (image, PEB, initrd: GVA == GPA, at most
+ * HL_MAX_GPA) have no VMAs.  The private-copy mmap() takes addresses from
+ * the VMEM base up, so with it no base may reach down into them, nor up
+ * into the scratch alias in the upper canonical half: the window is
+ * (HL_MAX_GPA, 1 << 47).
+ */
+#if CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL && CONFIG_LIBUKVMEM
+#if CONFIG_LIBUKVMEM_DEFAULT_BASE <= HL_MAX_GPA || \
+	CONFIG_LIBUKVMEM_DEFAULT_BASE >= 0x0000800000000000
+#error "LIBUKVMEM_DEFAULT_BASE outside Hyperlight's window"
+#endif
+#if defined(CONFIG_LIBUKVMEM_ANON_BASE) && \
+	(CONFIG_LIBUKVMEM_ANON_BASE <= HL_MAX_GPA || \
+	 CONFIG_LIBUKVMEM_ANON_BASE >= 0x0000800000000000)
+#error "LIBUKVMEM_ANON_BASE outside Hyperlight's window"
+#endif
+#endif /* CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL && CONFIG_LIBUKVMEM */
+
 /*
  * Called by plat/common/memory.c during ukplat_memallocator_set().
  * Hyperlight sets up page tables on the host side before guest entry,
