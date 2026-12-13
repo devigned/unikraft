@@ -7,7 +7,9 @@
  * entries check 1 <= RDI < MAXCPU.  A resume entry clears any stale
  * sync-IPI flag, re-enrolls in smp_online, reads smp_gen after that
  * locked RMW, and flushes local translations (including PGE globals)
- * before calling C.  Both entries then set up CPU state, point GS at the CPU's per-CPU copy, and call hl_smp_ap_main(id, arg, resumed).
+ * before calling C.  Both entries then set up CPU state, point GS
+ * (and, for the CPL0 syscall entry, the swapgs base) at the CPU's
+ * per-CPU copy, and call hl_smp_ap_main(id, arg, resumed).
  */
 #include <uk/config.h>
 #include <uk/asm.h>
@@ -64,6 +66,12 @@ ENTRY(\name)
 	addq	$8, %rsp
 	uk_pcpuvar_x86_64_gsval	%rax, %rdi
 	wrgsbase %rax
+#if CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
+	/* The base the syscall entry swaps in: this CPU's too */
+	swapgs
+	wrgsbase %rax
+	swapgs
+#endif
 	andq	$~0xf, %rsp
 	xorl	%ebp, %ebp
 	movq	$\resumed, %rdx
