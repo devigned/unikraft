@@ -34,8 +34,8 @@ int uk_sys_rt_sigsuspend(const void *sigmask, size_t sigsetsize)
 	uk_sigdelset(&suspend_mask, SIGSTOP);
 
 	/* Temporarily replace mask */
-	saved_mask = pthread->signal->mask;
-	pthread->signal->mask = suspend_mask;
+	saved_mask = __atomic_exchange_n(&pthread->signal->mask, suspend_mask,
+					 __ATOMIC_ACQ_REL);
 
 	/* Wait for signal */
 	pthread_signal_pause(pthread);

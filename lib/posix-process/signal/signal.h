@@ -43,32 +43,37 @@
 
 /* Check whether signal number is pending in sigqueue */
 #define IS_PENDING(_sigqueue, _signum)					\
-	uk_sigismember(&(_sigqueue).pending, (_signum))
+	(__atomic_load_n(&(_sigqueue).pending, __ATOMIC_ACQUIRE) &	\
+	 (1UL << ((_signum) - 1)))
 
 /* Set signal number in sigqueue */
 #define SET_PENDING(_sigqueue, _signum)					\
-	uk_sigaddset(&(_sigqueue).pending, (_signum))
+	__atomic_fetch_or(&(_sigqueue).pending, 1UL << ((_signum) - 1),	\
+			  __ATOMIC_RELEASE)
 
 /* Clear a signal from a sigqueue */
 #define RESET_PENDING(_sigqueue, _signum)				\
-	uk_sigdelset(&(_sigqueue).pending, (_signum))
+	__atomic_fetch_and(&(_sigqueue).pending, ~(1UL << ((_signum) - 1)), \
+			   __ATOMIC_RELEASE)
 
 /* Check if posix thread masks signal number */
 #define IS_MASKED(_t, _signum)						\
-	uk_sigismember(&(_t)->signal->mask, (_signum))
+	(__atomic_load_n(&(_t)->signal->mask, __ATOMIC_ACQUIRE) &	\
+	 (1UL << ((_signum) - 1)))
 
 /* Sets a posix thread's mask of the given signal number */
 #define SET_MASKED(_t, _signum)						\
-	uk_sigaddset(&(_t)->signal->mask, (_signum))
+	__atomic_fetch_or(&(_t)->signal->mask, 1UL << ((_signum) - 1),	\
+			  __ATOMIC_RELEASE)
 
 /* Check if signal is ignored by a process. A signal is ignored if it
  * is explicitly set to IGNORE by sigaction, or if it is set to its
  * default action and that action is IGNORE.
  */
 #define IS_IGNORED(_pproc, _signum)					\
-	((KERN_SIGACTION(_pproc, _signum)->ks_handler == SIG_IGN) ||	\
-	 (KERN_SIGACTION(_pproc, _signum)->ks_handler == SIG_DFL &&	\
-	  UK_BIT(_signum) & SIGACT_IGN_MASK))
+	({ void *_h = pprocess_sigaction_get((_pproc), (_signum), false).ks_handler; \
+	   _h == SIG_IGN || (_h == SIG_DFL && (_signum) < SIGRTMIN &&	\
+			     (UK_BIT(_signum) & SIGACT_IGN_MASK)); })
 
 /* Allocate and return `struct uk_signal` or NULL */
 #define uk_signal_alloc(_alloc)						\
@@ -168,6 +173,7 @@ struct uk_signal_queue {
  * threads of a given process.
  */
 struct uk_signal_pdesc {
+	uk_smp_lock_t queue_lock;
 	__sz queued_count;
 	__sz queued_max;
 	stack_t altstack;
@@ -260,8 +266,10 @@ struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
 /* Allocates and, upon success, acquires a new instance of uk_sigaction.
  * Does not clear or otherwise initialize signal dispositions.
  */
-int pprocess_signal_sigaction_new(struct uk_alloc *alloc,
-				  struct uk_signal_pdesc *pd);
+extern uk_smp_lock_t sigaction_lock;
+
+struct kern_sigaction pprocess_sigaction_get(struct posix_process *p, int sn,
+					     bool delivering);
 
 static inline void pprocess_signal_sigaction_acquire(struct uk_sigaction *sa)
 {
@@ -296,7 +304,7 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo);
 void pprocess_signal_interrupt(struct posix_process *pproc);
 
 /* Signal a thread (abstraction for kill / sigqueueinfo) */
-int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo);
+int pprocess_signal_thread_do(int tgid, int tid, int signum, siginfo_t *siginfo);
 
 /* pause() and sigsuspend(): sleep until a signal @pthread takes is
  * queued, unless one already is
@@ -307,7 +315,8 @@ void pthread_signal_pause(struct posix_thread *pthread);
  * signal: as kill() would (dropped if ignored and blocked by no thread,
  * init spared, a signal that ends @parent ends it)
  */
-int pprocess_signal_notify_parent(struct posix_process *parent, int signum);
+int pprocess_signal_notify_parent(struct posix_process *parent, int signum,
+				 pid_t child_pid);
 
 /* Signal a process */
 int pprocess_signal_send(struct posix_process *proc, int signum,

@@ -14,6 +14,26 @@
  */
 extern char **__environ;
 
+#if CONFIG_LIBUKLOCK_MUTEX
+#include <uk/mutex.h>
+extern struct uk_mutex uk_env_lock;
+static inline void env_lock(void)
+{
+	if (uk_thread_current())
+		uk_mutex_lock(&uk_env_lock);
+}
+static inline void env_unlock(void)
+{
+	if (uk_thread_current())
+		uk_mutex_unlock(&uk_env_lock);
+}
+#else
+static inline void env_lock(void) { }
+static inline void env_unlock(void) { }
+#endif
+
+char *env_get_locked(const char *name);
+
 /**
  * Adds the new environment variable name-value pair in the `__environ` array
  * if it doesn't already exist, or replaces the old value with the new value

@@ -50,6 +50,7 @@ static void uk_sigact_term(int __unused sig)
 	struct posix_thread *thread, *threadn;
 	struct posix_process *pprocess;
 	__bool unwinding;
+	int expected = 0;
 
 	pprocess = uk_pprocess_current();
 	UK_ASSERT(pprocess);
@@ -65,8 +66,8 @@ static void uk_sigact_term(int __unused sig)
 	 * find it here on their way out (see uk_signal_deliver()) rather
 	 * than going back to the program.
 	 */
-	if (!pprocess->term_signal) {
-		pprocess->term_signal = sig;
+	if (__atomic_compare_exchange_n(&pprocess->term_signal, &expected, sig,
+					0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 		/* Not decided when sent (an out-of-memory fault, a signal
 		 * left pending): the others are to leave their calls too
 		 */
@@ -81,6 +82,8 @@ static void uk_sigact_term(int __unused sig)
 	 * they are, as before.
 	 */
 	do {
+		unsigned long flags = uk_smp_lock(&tid_lock);
+
 		unwinding = false;
 		uk_pprocess_foreach_pthread(pprocess, thread, threadn) {
 			struct uk_thread *t = thread->thread;
@@ -90,6 +93,7 @@ static void uk_sigact_term(int __unused sig)
 			    uk_thread_is_runnable(t))
 				unwinding = true;
 		}
+		uk_smp_unlock(&tid_lock, flags);
 		if (unwinding)
 			uk_sched_yield();
 	} while (unwinding && pprocess->state == POSIX_PROCESS_RUNNING);
@@ -100,7 +104,8 @@ static void uk_sigact_term(int __unused sig)
 
 	uk_pr_info("pid: %d terminated by signal\n", pprocess->pid);
 
-	pprocess_exit(pprocess, POSIX_PROCESS_KILLED, pprocess->term_signal);
+	pprocess_exit(pprocess, POSIX_PROCESS_KILLED,
+		      __atomic_load_n(&pprocess->term_signal, __ATOMIC_ACQUIRE));
 	uk_sched_thread_exit(); /* noreturn */
 }
 
@@ -225,18 +230,24 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 {
 	struct posix_process *pproc;
 	uk_sigset_t saved_mask;
+	struct kern_sigaction action;
 	int signum;
 
 	UK_ASSERT(sig && sig->siginfo.si_signo);
 	UK_ASSERT(pthread);
 
-	pproc = tid2pprocess(pthread->tid);
+	pproc = pthread->process;
 	UK_ASSERT(pproc);
 
 	signum = sig->siginfo.si_signo;
+	action = pprocess_sigaction_get(pproc, signum, true);
+	if (action.ks_handler == SIG_IGN ||
+	    (action.ks_handler == SIG_DFL && signum < SIGRTMIN &&
+	     (UK_BIT(signum) & SIGACT_IGN_MASK)))
+		return;
 
 	/* Execute the default action if a signal handler is not defined */
-	if (KERN_SIGACTION(pproc, signum)->ks_handler == SIG_DFL) {
+	if (action.ks_handler == SIG_DFL) {
 		/* Standard signals: Invoke signal-specific default action */
 		if (signum < SIGRTMIN) {
 			if (UK_BIT(signum) & SIGACT_CORE_MASK)
@@ -259,23 +270,19 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 	}
 
 	/* Save original mask and apply mask from sigaction */
-	saved_mask = pthread->signal->mask;
-	uk_sigorset(&pthread->signal->mask,
-		    &KERN_SIGACTION(pproc, signum)->ks_mask);
+	saved_mask = __atomic_fetch_or(&pthread->signal->mask,
+			action.ks_mask, __ATOMIC_ACQ_REL);
 
 	/* Also add this signal to masked signals */
-	if (!(KERN_SIGACTION(pproc, signum)->ks_flags & SA_NODEFER))
+	if (!(action.ks_flags & SA_NODEFER))
 		SET_MASKED(pthread, signum);
 
 	/* Execute handler */
-	handle_self(sig, KERN_SIGACTION(pproc, signum), execenv);
+	handle_self(sig, &action, execenv);
 
 	/* Restore original mask */
-	pthread->signal->mask = saved_mask;
+	__atomic_store_n(&pthread->signal->mask, saved_mask, __ATOMIC_RELEASE);
 
-	/* If SA_RESETHAND flag is set, restore the default handler */
-	if (KERN_SIGACTION(pproc, signum)->ks_flags & SA_RESETHAND)
-		pprocess_signal_sigaction_clear(KERN_SIGACTION(pproc, signum));
 }
 
 /* Deliver pending signals of a given process. We deliver each
@@ -285,11 +292,9 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 static int deliver_pending_proc(struct posix_process *proc,
 				struct ukarch_execenv *execenv)
 {
-	struct posix_thread *thread, *threadn;
 	struct posix_thread *this_thread;
 	struct uk_signal *sig;
 	int handled_cnt = 0;
-	bool handled;
 	int signum;
 
 	UK_ASSERT(proc);
@@ -299,49 +304,15 @@ static int deliver_pending_proc(struct posix_process *proc,
 	UK_ASSERT(this_thread);
 
 	pprocess_signal_foreach(signum) {
-		handled = false;
-
-		/* Skip if the process ignores this signal altogether */
-		if (IS_IGNORED(proc, signum))
-			continue;
-
-		/* POSIX specifies that if a signal targets the
-		 * current process / thread, then at least one
-		 * signal for this process /thread must be
-		 * delivered before the syscall returns, as long as:
-		 *
-		 * 1. No other thread has that signal unblocked
-		 * 2. No other thread is in sigwait() for that signal (TODO)
+		/* Only the current thread owns execenv. Leave a masked
+		 * process signal pending for another eligible thread.
 		 */
-		uk_pprocess_foreach_pthread(proc, thread, threadn) {
-			if (thread->tid == this_thread->tid)
-				continue;
-
-			if (IS_MASKED(thread, signum))
-				continue;
-
-			while ((sig = pprocess_signal_dequeue(proc, __NULL,
-							      signum))) {
-				do_deliver(thread, sig, execenv);
-				uk_signal_free(proc->_a, sig);
-				handled = true;
-				handled_cnt++;
-			}
-			break;
-		}
-
-		/* Try to deliver to this thread */
-		if (!handled) {
-			if (IS_MASKED(this_thread, signum))
-				continue;
-
-			while ((sig = pprocess_signal_dequeue(proc, __NULL,
-							      signum))) {
-				do_deliver(this_thread, sig, execenv);
-				uk_signal_free(proc->_a, sig);
-				handled = true;
-				handled_cnt++;
-			}
+		if (IS_IGNORED(proc, signum) || IS_MASKED(this_thread, signum))
+			continue;
+		while ((sig = pprocess_signal_dequeue(proc, NULL, signum))) {
+			do_deliver(this_thread, sig, execenv);
+			uk_signal_free(proc->_a, sig);
+			handled_cnt++;
 		}
 	}
 
@@ -400,6 +371,7 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	struct posix_process *pproc;
 	uk_sigset_t sigsuspend_saved;
 	__bool sigsuspend_restore;
+	int term_signal;
 
 	UK_ASSERT(exit_ctx);
 
@@ -415,7 +387,8 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 		 */
 		pthread = uk_pthread_current();
 		if (pthread_signal_sigsuspend_take(pthread, &sigsuspend_saved))
-			pthread->signal->mask = sigsuspend_saved;
+			__atomic_store_n(&pthread->signal->mask, sigsuspend_saved,
+					 __ATOMIC_RELEASE);
 		return;
 	}
 
@@ -442,8 +415,9 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	}
 
 	/* Its process is ending: so does this thread, not back to the program */
-	if (pproc->term_signal) {
-		uk_sigact_term(pproc->term_signal);
+	term_signal = __atomic_load_n(&pproc->term_signal, __ATOMIC_ACQUIRE);
+	if (term_signal) {
+		uk_sigact_term(term_signal);
 		UK_BUG();
 	}
 
@@ -462,7 +436,8 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	    pthread->state == POSIX_THREAD_BLOCKED_SIGNAL)
 		deliver_pending_thread(pthread, execenv);
 	if (sigsuspend_restore)
-		pthread->signal->mask = sigsuspend_saved;
+		__atomic_store_n(&pthread->signal->mask, sigsuspend_saved,
+				 __ATOMIC_RELEASE);
 }
 
 uk_syscall_exittab_prio(uk_signal_deliver, UK_PRIO_BEFORE(UK_PRIO_LATEST));
@@ -651,7 +626,7 @@ void sys_error_handler(struct ukarch_execenv *ee __unused, long arg)
 	if (!pprocess_signal_is_deliverable(pthread, error->signum))
 		goto err_panic;
 
-	if (KERN_SIGACTION(pproc, error->signum)->ks_handler == SIG_DFL)
+	if (pprocess_sigaction_get(pproc, error->signum, false).ks_handler == SIG_DFL)
 		goto err_panic;
 
 	/* Prepare siginfo */
@@ -671,7 +646,7 @@ err_panic:
 		int masked = IS_MASKED(pthread, error->signum);
 		int ignored = IS_IGNORED(pproc, error->signum);
 		unsigned long handler = (unsigned long)
-			KERN_SIGACTION(pproc, error->signum)->ks_handler;
+			pprocess_sigaction_get(pproc, error->signum, false).ks_handler;
 		UK_CRASH("Cannot deliver signal %d for pf at 0x%lx: tid %d, pc 0x%lx, sp 0x%lx, masked %d, ignored %d, handler 0x%lx\n",
 			 error->signum, error->vaddr, pthread->tid,
 			 error->pc, error->sp, masked, ignored, handler);

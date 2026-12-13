@@ -100,11 +100,36 @@ static void exec_owner_drop(struct posix_thread *thread)
 	owner_put(owner);
 }
 
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
+    CONFIG_LIBPOSIX_MMAP
+static void mmap_hold(struct uk_thread *t, struct posix_thread *thread)
+{
+	struct process_mmap_owner *owner = thread->process->mmap_owner;
+	struct clone_release *release = pprocess_clone_release(t);
+
+	if (!owner || !release || release->owner)
+		return;
+	uk_refcount_acquire(&owner->references);
+	release->owner = owner;
+}
+
+void pprocess_mmap_drop(struct process_mmap_owner *owner)
+{
+	owner_put(owner);
+}
+#endif
+
 static int memory_thread_exit(void *arg)
 {
 	struct posix_process_ptexit_event_data *event = arg;
+	struct posix_thread *thread;
 
-	exec_owner_drop(uk_thread_uktls_var(event->thread, pthread_self));
+	thread = uk_thread_uktls_var(event->thread, pthread_self);
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
+    CONFIG_LIBPOSIX_MMAP
+	mmap_hold(event->thread, thread);
+#endif
+	exec_owner_drop(thread);
 	return UK_EVENT_HANDLED_CONT;
 }
 

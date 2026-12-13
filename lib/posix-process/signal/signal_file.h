@@ -16,6 +16,8 @@
 struct uk_signal_file {
 	/* Allocator used to create this signal file */
 	struct uk_alloc *a;
+	struct posix_process *owner;
+	__u64 serial;
 	/* Signal file refcount */
 	uk_file_refcnt frefcnt;
 	/* Signal file state */
@@ -30,8 +32,8 @@ struct uk_signal_file {
 
 /* Context for managing multiple signal files */
 struct uk_signal_files_ctx {
-	/* Combined signal mask of all tracked files */
-	uk_sigset_t allmask;
+	uk_smp_lock_t lock;
+	__u64 serial;
 	/* List head for tracking signal files */
 	struct uk_list_head sigfiles;
 };
@@ -46,11 +48,12 @@ static inline
 void uk_signal_files_ctx_init(struct uk_signal_files_ctx *ctx)
 {
 	UK_INIT_LIST_HEAD(&ctx->sigfiles);
-	uk_sigemptyset(&ctx->allmask);
+	ctx->lock = (uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();
+	ctx->serial = 0;
 }
 
 /*
- * Add signal file to context and update combined mask
+ * Add signal file to context.
  *
  * param ctx
  *   Context to modify
@@ -61,14 +64,15 @@ static inline
 void uk_signal_files_ctx_add(struct uk_signal_files_ctx *ctx,
 			     struct uk_signal_file *sigf)
 {
-	uk_sigorset(&ctx->allmask, &sigf->mask);
+	unsigned long flags = uk_smp_lock(&ctx->lock);
+
+	sigf->serial = ++ctx->serial;
 	uk_list_add_tail(&sigf->sigf_head, &ctx->sigfiles);
+	uk_smp_unlock(&ctx->lock, flags);
 }
 
 /*
- * Remove signal file from context. Mask is not recalculated but instead the
- * recalculation is deferred to the next time the signal files list is
- * iterated upon.
+ * Remove signal file from context.
  *
  * param ctx
  *   Context to modify
@@ -76,16 +80,13 @@ void uk_signal_files_ctx_add(struct uk_signal_files_ctx *ctx,
  *   Signal file to remove
  */
 static inline
-void uk_signal_files_ctx_del(struct uk_signal_files_ctx *ctx __unused,
+void uk_signal_files_ctx_del(struct uk_signal_files_ctx *ctx,
 			     struct uk_signal_file *sigf)
 {
-	/*
-	 * NOTE: We do not recalculate the mask here. Instead, as an
-	 * optimization, we defer this operation until we need to iterate
-	 * through the registered signal files which, at this moment,
-	 * is when we want to notify them against a given signal number.
-	 */
+	unsigned long flags = uk_smp_lock(&ctx->lock);
+
 	uk_list_del_init(&sigf->sigf_head);
+	uk_smp_unlock(&ctx->lock, flags);
 }
 
 /*
@@ -102,13 +103,24 @@ void uk_signal_files_ctx_del(struct uk_signal_files_ctx *ctx __unused,
 static inline
 bool uk_signal_files_ctx_is_set(struct uk_signal_files_ctx *ctx, int signum)
 {
-	return (bool)uk_sigismember(&ctx->allmask, signum);
+	unsigned long flags = uk_smp_lock(&ctx->lock);
+	struct uk_signal_file *it;
+	bool found = false;
+
+	uk_list_for_each_entry(it, &ctx->sigfiles, sigf_head) {
+		if (__atomic_load_n(&it->mask, __ATOMIC_ACQUIRE) &
+		    (1UL << (signum - 1))) {
+			found = true;
+			break;
+		}
+	}
+	uk_smp_unlock(&ctx->lock, flags);
+	return found;
 }
 
 /*
- * Notify all signal files that monitor a given signal number. At the same time,
- * as an optimization, also recalculate the mask since we are iterating over
- * all signal files anyway.
+ * Notify matching files present when the scan starts. Pin each file before
+ * dropping the registry lock; close and poll callbacks may run during a wake.
  *
  * param ctx
  *   Context whose signal files to notify
@@ -119,21 +131,31 @@ static inline
 void uk_signal_files_ctx_notify(struct uk_signal_files_ctx *ctx,
 				int signum)
 {
+	unsigned long flags = uk_smp_lock(&ctx->lock);
+	__u64 end = ctx->serial, last = 0;
 	struct uk_signal_file *it;
-	uk_sigset_t allmask;
 
-	uk_sigemptyset(&allmask);
+	while (last < end) {
+		const struct uk_file *f = NULL;
 
-	uk_list_for_each_entry(it, &ctx->sigfiles, sigf_head) {
-		uk_sigorset(&allmask, &it->mask);
-
-		if (!uk_sigismember(&it->mask, signum))
-			continue;
-
-		uk_file_event_set(&it->f, UKFD_POLLIN);
+		uk_list_for_each_entry(it, &ctx->sigfiles, sigf_head) {
+			if (it->serial <= last || it->serial > end)
+				continue;
+			if (!(__atomic_load_n(&it->mask, __ATOMIC_ACQUIRE) &
+			      (1UL << (signum - 1))) || !uk_file_try_acquire(&it->f))
+				continue;
+			last = it->serial;
+			f = &it->f;
+			break;
+		}
+		if (!f)
+			break;
+		uk_smp_unlock(&ctx->lock, flags);
+		uk_file_event_set(f, UKFD_POLLIN);
+		uk_file_release(f);
+		flags = uk_smp_lock(&ctx->lock);
 	}
-
-	uk_sigcopyset(&ctx->allmask, &allmask);
+	uk_smp_unlock(&ctx->lock, flags);
 }
 
 /*

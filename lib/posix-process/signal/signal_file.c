@@ -44,6 +44,7 @@ static uk_pollevent signal_file_poll(const struct uk_file *f, uk_pollevent mask)
 	const struct uk_signal_file *sigf;
 	struct posix_thread *pthread;
 	struct posix_process *pproc;
+	uk_sigset_t monitored;
 	__sz sn;
 
 	if (unlikely(!(mask & UKFD_POLLIN)))
@@ -52,9 +53,10 @@ static uk_pollevent signal_file_poll(const struct uk_file *f, uk_pollevent mask)
 	sigf = uk_file_to_signal_file(f);
 	pthread = uk_pthread_current();
 	pproc = uk_pprocess_current();
+	monitored = __atomic_load_n(&sigf->mask, __ATOMIC_ACQUIRE);
 
 	pprocess_signal_foreach(sn)
-		if (uk_sigismember(&sigf->mask, sn) &&
+		if (uk_sigismember(&monitored, sn) &&
 		    (IS_PENDING(pthread->signal->sigqueue, sn) ||
 		     IS_PENDING(pproc->signal->sigqueue, sn)))
 			return UKFD_POLLIN;
@@ -123,6 +125,7 @@ static ssize_t signal_file_read(const struct uk_file *f,
 	struct uk_signal_file *sigf;
 	struct signalfd_siginfo ssi;
 	struct uk_signal *sig;
+	uk_sigset_t monitored;
 	__sz sn;
 
 	if (unlikely(off))
@@ -139,6 +142,7 @@ static ssize_t signal_file_read(const struct uk_file *f,
 		return -EINVAL;
 
 	sigf = uk_file_to_signal_file(f);
+	monitored = __atomic_load_n(&sigf->mask, __ATOMIC_ACQUIRE);
 
 	pthread = uk_pthread_current();
 	pproc = uk_pprocess_current();
@@ -147,7 +151,7 @@ static ssize_t signal_file_read(const struct uk_file *f,
 	iovi = 0;
 	cur = 0;
 	pprocess_signal_foreach(sn) {
-		if (!uk_sigismember(&sigf->mask, sn))
+		if (!uk_sigismember(&monitored, sn))
 			continue;
 
 		/*
@@ -195,15 +199,13 @@ static const struct uk_file_ops signal_file_ops = {
 
 static void signal_file_release(const struct uk_file *f, int what)
 {
-	struct posix_process *pproc;
-	struct uk_signal_file *sigf;
+	struct uk_signal_file *sigf = uk_file_to_signal_file(f);
 
-	pproc = uk_pprocess_current();
-
+	if (what & UK_FILE_RELEASE_RES) {
+		pprocess_signal_file_del(sigf->owner, sigf);
+		pprocess_put(sigf->owner);
+	}
 	if (what & UK_FILE_RELEASE_OBJ) {
-		/* Free */
-		sigf = uk_file_to_signal_file(f);
-		pprocess_signal_file_del(pproc, sigf);
 		uk_free(sigf->a, sigf);
 	}
 }
@@ -242,6 +244,8 @@ const struct uk_file *signal_file_create(struct uk_alloc *a,
 	uk_sigdelset(&sigf->mask, SIGSTOP);
 
 	pproc = uk_pprocess_current();
+	pprocess_get(pproc);
+	sigf->owner = pproc;
 	pprocess_signal_file_add(pproc, sigf);
 
 	return &sigf->f;
@@ -273,16 +277,17 @@ static int signalfd_create(const uk_sigset_t *mask, int flags)
 static int signalfd_set_mask(int fd, const uk_sigset_t *new_mask)
 {
 	struct uk_signal_file *sigf;
-	struct posix_process *pproc;
 	struct uk_ofile *of;
-
-	pproc = uk_pprocess_current();
-	UK_ASSERT(pproc);
+	uk_sigset_t mask = *new_mask;
 
 	of = uk_fdtab_get(fd);
 	if (unlikely(!of))
 		return -EBADF;
 
+	if (!FILE_IS_SIGNAL(of->file)) {
+		uk_ofile_release(of);
+		return -EINVAL;
+	}
 	sigf = uk_file_to_signal_file(of->file);
 
 	/*
@@ -290,12 +295,9 @@ static int signalfd_set_mask(int fd, const uk_sigset_t *new_mask)
 	 * signal file descriptor; these signals are silently ignored if
 	 * specified in mask.
 	 */
-	uk_sigcopyset(&sigf->mask, new_mask);
-	uk_sigdelset(&sigf->mask, SIGKILL);
-	uk_sigdelset(&sigf->mask, SIGSTOP);
-
-	/* Make sure we don't miss any newly added signals */
-	uk_sigorset(&pproc->signal->sigfiles_ctx.allmask, &sigf->mask);
+	uk_sigdelset(&mask, SIGKILL);
+	uk_sigdelset(&mask, SIGSTOP);
+	__atomic_store_n(&sigf->mask, mask, __ATOMIC_RELEASE);
 
 	uk_ofile_release(of);
 
