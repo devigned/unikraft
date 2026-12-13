@@ -86,7 +86,7 @@ config HYPERLIGHT_SMP_SCHED
 	  queue, and place new threads of a process on the vCPUs in turn.
 	  A thread stays on its vCPU; there is no stealing.  An idle AP
 	  leaves the guest until a wake or its next timer.  An AP makes
-	  generic host calls and synchronous socket calls on its
+	  generic host calls and synchronous file and socket calls on its
 	  own G2H ring; the BSP owns H2G, stdin, /dev/hlcall and the
 	  async batch.
 

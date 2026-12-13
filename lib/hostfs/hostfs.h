@@ -8,6 +8,8 @@
 #include <uk/list.h>
 #include <vfscore/mount.h>
 #include <vfscore/vnode.h>
+#include <hyperlight/hcall.h>
+#include <hyperlight/transport.h>
 
 /*
  * Transfer sizing, set up by the first mount (hostfs_io_init):
@@ -16,6 +18,9 @@
  *               host's preference (GetHostFsChunkSize), never more than
  *               one host call carries (hl_hcall_max_payload);
  *   result_max  what any result can be.
+ *
+ * Both are set once and never change; chunk is stored before result_max is
+ * released, so a mount that finds result_max set also finds chunk.
  *
  * Every result carries an i32 status ahead of its payload. Operations own
  * their heap buffers so another thread cannot overwrite them during a wait.
@@ -32,6 +37,14 @@ extern struct hostfs_io hostfs_io;
 /* Size the transfers; 0 or an errno. */
 int hostfs_io_init(void);
 
+/* Whether this CPU can make hostfs calls: the BSP, or an AP with its own
+ * lane (HYPERLIGHT_SMP_SCHED), which calls synchronously.
+ */
+static inline int hostfs_io_lane(void)
+{
+	return !hl_transport_barred() || hl_hcall_ready();
+}
+
 __u8 *hostfs_io_acquire(void);
 void hostfs_io_release(__u8 **buf);
 
@@ -40,7 +53,7 @@ void hostfs_io_release(__u8 **buf);
  */
 #define HOSTFS_IO_BUFFER(name) \
 	__u8 *name __attribute__((cleanup(hostfs_io_release))) = hostfs_io_acquire(); \
-	if (!name) return ENOMEM
+	if (!name) return hostfs_io_lane() ? ENOMEM : EIO
 
 /*
  * The hostfs mounts, in mount order, as hostfs_vfsops registers them.
@@ -67,6 +80,8 @@ void hostfs_mnt_del(struct mount *mp);
  */
 struct hostfs_node {
 	char	hf_path[1024];	/* host-relative path */
+	unsigned long hf_gen;	/* changes of path, size or mode, vnode lock */
+	unsigned long hf_ren;	/* renames, vnode lock */
 	int	hf_type;	/* VREG or VDIR */
 	int	hf_mount_idx;	/* mount index for host calls */
 	struct hostfs_mnt *hf_mnt;	/* the mount, for hostfs_stale() */
