@@ -72,8 +72,9 @@ config HYPERLIGHT_SMP
 	  supports 1-to-1 stopped-machine moves when the host preserves
 	  vCPU state, live RAM and active page-table roots.  Locks the
 	  frame allocator, the heap and the page tables, and synchronises
-	  translations across vCPUs on every unmap or downgrade.  File
-	  mappings are refused.  With HYPERLIGHT_SMP_SCHED each
+	  translations across vCPUs on every unmap or downgrade.  Shared
+	  file mappings are refused; HYPERLIGHT_SMP_CPL0_SYSCALL supports
+	  private file mappings by copy.  With HYPERLIGHT_SMP_SCHED each
 	  vCPU runs its own scheduler queue.  See plat/hyperlight/SMP.md.
 
 config HYPERLIGHT_SMP_SCHED
@@ -88,6 +89,23 @@ config HYPERLIGHT_SMP_SCHED
 	  generic host calls and synchronous socket calls on its
 	  own G2H ring; the BSP owns H2G, stdin, /dev/hlcall and the
 	  async batch.
+
+config HYPERLIGHT_SMP_CPL0_SYSCALL
+	bool "Linux ELF SYSCALL on every vCPU (same privilege)"
+	default n
+	depends on HYPERLIGHT_SMP && LIBSYSCALL_SHIM_HANDLER
+	help
+	  Export the syscall entry as the sized, global function
+	  _hyperlight_cpl0_syscall_v1 that a Hyperlight host started with
+	  build_kvm_smp_with_cpl0_syscalls() programs as each vCPU's
+	  SYSCALL target, give every vCPU its own swapgs base for it, and
+	  let execve() pick the Linux ELF loader in a multi-vCPU
+	  partition.  The guest runs Linux binaries in ring 0 as it does
+	  on one vCPU: no user/kernel isolation.  The host must opt in;
+	  the guest cannot tell, and without it SYSCALL faults.  Refuses
+	  v7+json snapshot/clone restore; supports 1-to-1 stopped-machine
+	  moves that preserve per-vCPU SYSCALL/GS state, live RAM and
+	  active page-table roots.  See plat/hyperlight/SMP.md.
 
 config HYPERLIGHT_SMP_TEST
 	bool "Test-only AP bring-up"

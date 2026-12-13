@@ -13,6 +13,9 @@
 #include <uk/syscall.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
+#if CONFIG_HYPERLIGHT_SMP
+#include <uk/plat/smp.h>
+#endif
 
 #include "process.h"
 
@@ -91,7 +94,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		      char *const *, envp)
 {
 	struct posix_process_execve_event_data event_data;
-	struct uk_binfmt_loader_args loader_args;
+	struct uk_binfmt_loader_args loader_args = { 0 };
 	struct ukarch_execenv *execenv_new;
 	struct uk_alloc *stack_a;
 	struct uk_thread *this_thread;
@@ -106,6 +109,14 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 * and treat NULL pointers as valid.
 	 */
 	UK_ASSERT(pathname);
+
+#if CONFIG_HYPERLIGHT_SMP && !CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
+	/* Multi-vCPU partitions have no Linux syscall entry, on the BSP
+	 * or an AP, unless the image exports the host's CPL0 one. Only a
+	 * native image can run there.
+	 */
+	loader_args.native_only = ukplat_smp_count() > 1;
+#endif
 
 	this_thread = uk_thread_current();
 	UK_ASSERT(this_thread);
