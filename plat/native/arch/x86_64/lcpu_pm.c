@@ -22,7 +22,7 @@
 
 #include <x86/delay.h>
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_LIBUKPLAT_NATIVE_X2APIC
 static inline void x2apic_send_sipi(__vaddr_t addr, int dest)
 {
 	__u32 eax;
@@ -214,7 +214,7 @@ static int plat_native_lcpu_post_start(const __u64 lcpuidx[], unsigned int *num)
 	return 0;
 }
 #endif /* CONFIG_HAVE_CPU_MULTI_PHASE_STARTUP */
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_LIBUKPLAT_NATIVE_X2APIC */
 
 static void plat_native_lcpu_halt(void)
 {
@@ -243,12 +243,12 @@ static void plat_native_lcpu_halt_irq(void)
 }
 
 static const struct uk_lcpu_pm_ops plat_native_pm_ops = {
-#if CONFIG_HAVE_SMP
+#if CONFIG_LIBUKPLAT_NATIVE_X2APIC
 	.start = plat_native_lcpu_start,
 #if CONFIG_HAVE_CPU_MULTI_PHASE_STARTUP
 	.post_start = plat_native_lcpu_post_start,
 #endif /* CONFIG_HAVE_CPU_MULTI_PHASE_STARTUP */
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_LIBUKPLAT_NATIVE_X2APIC */
 	.halt = plat_native_lcpu_halt,
 	.halt_irq = plat_native_lcpu_halt_irq,
 };

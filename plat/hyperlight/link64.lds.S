@@ -108,6 +108,11 @@ SECTIONS
 
 	/* Thread-local storage */
 	TLS_SECTIONS
+	/* x86-64 local-exec offsets count back from the end of PT_TLS
+	 * rounded to p_align, not from the last byte in .tbss.
+	 */
+	_tls_end = ALIGN(MAX(_etdata, ADDR(.tbss) + SIZEOF(.tbss)),
+			 MAX(8, MAX(ALIGNOF(.tdata), ALIGNOF(.tbss))));
 
 	/*
 	 * Writable data (.data + .bss).  These pages are marked CoW
