@@ -90,11 +90,11 @@ static __u64 h2g_buf_size;
 static __u64 h2g_slots;
 static __u16 h2g_bufs;		/* receive buffers posted at a time */
 
-static volatile __u64 *mbx;	/* snapshot checkpoint mailbox */
+static volatile __u64 *mbx;	/* initialisation mailbox */
 
-/* Checkpoint mailbox values (hyperlight-common transport.rs MailboxValue). */
-#define HL_MBX_CHECKPOINT_PENDING	0
-#define HL_MBX_CHECKPOINT_COMPLETE	1
+/* Mailbox values (hyperlight-common transport.rs MailboxValue). */
+#define HL_MBX_INIT_PENDING	0
+#define HL_MBX_INIT_COMPLETE	1
 
 static __u32 next_cid = 1;
 static __u64 generation;
@@ -407,8 +407,8 @@ void hl_transport_abandon(void)
  * (h2g_repost()) -- leaves buffers out of reach: a guest that can make
  * no host call or take no guest function call is finished.  The crash
  * report goes out through DebugPrint: with the transport marked lost,
- * the console no longer tries HostWrite, which the host refuses during
- * a snapshot checkpoint, an entry any H2G path may be in.
+ * the console no longer tries HostWrite, which the transport can no
+ * longer carry.
  */
 static void __noreturn transport_lost(const char *what)
 {
@@ -606,8 +606,7 @@ __u64 hl_transport_max_recv(void)
  * completion H2G cannot account for leaves its buffers out of reach: the
  * guest could take no more guest function calls, so it stops here.  The
  * transport is marked lost first, so the report goes out through
- * DebugPrint: the entry may be a snapshot checkpoint, during which the
- * host refuses a host call.
+ * DebugPrint: the entry's host calls may not be possible.
  */
 static __u8 *h2g_take(__u16 *slot, __u32 *len)
 {
@@ -725,20 +724,20 @@ out:
 	return refuse ? -1 : (__s64)got;
 }
 
-/* ── Snapshot checkpoint ───────────────────────────────────────── */
+/* ── Initialisation complete ───────────────────────────────────── */
 
-int hl_transport_checkpoint(void)
+int hl_transport_init_complete(void)
 {
 	if (!transport_ready)
 		return -1;
-	*mbx = HL_MBX_CHECKPOINT_PENDING;
+	*mbx = HL_MBX_INIT_PENDING;
 	/* The host builds snapshot bootstrap images independently of live
 	 * queues. Keep their cursors intact so the source guest can continue
 	 * after capture with the same host consumers.
 	 */
 	if (g2h_reclaim() < 0)
 		goto lost;
-	*mbx = HL_MBX_CHECKPOINT_COMPLETE;
+	*mbx = HL_MBX_INIT_COMPLETE;
 	return 0;
 lost:
 	hl_transport_abandon();

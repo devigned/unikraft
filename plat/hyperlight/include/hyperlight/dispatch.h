@@ -59,13 +59,13 @@ int hyperlight_dispatch_active(void);
 
 /**
  * End boot: ready the transport for the boot snapshot (see
- * hl_transport_checkpoint()) and halt to the host (shutdown.c).
+ * hl_transport_init_complete()) and halt to the host (shutdown.c).
  */
 void hyperlight_halt_boot_done(void) __attribute__((noreturn));
 
 /**
- * Whether boot has ended: set just before the boot halt, after its
- * checkpoint; later entries are calls or snapshot checkpoints.
+ * Whether boot has ended: set just before the boot halt, after
+ * init-complete is reported; later entries are calls.
  */
 int hyperlight_booted(void);
 
