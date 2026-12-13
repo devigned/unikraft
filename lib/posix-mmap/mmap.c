@@ -177,6 +177,13 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 		if (unlikely(!UK_PAGING_PAGE_ALIGNED(offset)))
 			return -EINVAL;
 
+#if CONFIG_UKPLAT_SMP_SYNC
+		/* Filling a file mapping reads the file, which may sleep,
+		 * under the space's spinlock.  Refuse before anything else
+		 * is done (a fixed mapping would split what it lands on).
+		 */
+		return -ENODEV;
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 		switch (uk_fdtab_shim_get(fd, &sf)) {
 		case UK_SHIM_LEGACY:
 #if CONFIG_LIBVFSCORE
@@ -256,16 +263,31 @@ UK_SYSCALL_DEFINE(void *, mmap, void *, addr, size_t, len, int, prot,
 	return addr;
 }
 
+static inline int mmap_align_len(__vaddr_t vaddr, size_t len, __sz *alen)
+{
+	if (unlikely(len > __SZ_MAX - (UK_PAGING_PAGE_SIZE - 1)))
+		return -EINVAL;
+	*alen = UK_PAGING_PAGE_ALIGN_UP(len);
+	if (unlikely(vaddr > __VADDR_MAX - *alen))
+		return -EINVAL;
+	return 0;
+}
+
 UK_SYSCALL_R_DEFINE(int, munmap, void *, addr, size_t, len)
 {
 	struct uk_vas *vas = uk_vas_get_active();
 	__vaddr_t vaddr = (__vaddr_t)addr;
+	__sz alen;
 	int rc;
 
-	if (unlikely(len == 0))
+	if (unlikely(len == 0 || mmap_align_len(vaddr, len, &alen)))
 		return -EINVAL;
 
-	rc = uk_vma_unmap(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), 0);
+	uk_vas_lock(vas);
+	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
+	if (likely(!rc))
+		rc = uk_vma_unmap(vas, vaddr, alen, 0);
+	uk_vas_unlock(vas);
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return 0;
@@ -276,10 +298,9 @@ UK_SYSCALL_R_DEFINE(int, munmap, void *, addr, size_t, len)
 	return 0;
 }
 
-static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
-		     void *new_addr)
+static int do_mremap_locked(struct uk_vas *vas, void *addr, size_t old_len,
+			    size_t new_len, int flags, void *new_addr)
 {
-	struct uk_vas *vas = uk_vas_get_active();
 	__vaddr_t start = (__vaddr_t)addr, extension;
 	__vaddr_t target = (__vaddr_t)new_addr;
 	const struct uk_vma *vma;
@@ -337,12 +358,17 @@ static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
 	if (flags & MREMAP_FIXED)
 		return -ENOMEM;
 
-	/* Shrinking unmaps the tail, whatever it covers, as on Linux, and
-	 * the same size leaves it be
+	/* Shrinking unmaps the tail when owned by the caller, and the same
+	 * size leaves it be
 	 */
-	if (new_len < old_len)
+	if (new_len < old_len) {
+		rc = uk_vma_check_owner(vas, start + new_len,
+					old_len - new_len, MMAP_OWNER());
+		if (unlikely(rc))
+			return rc;
 		return uk_vma_unmap(vas, start + new_len,
 				    old_len - new_len, 0);
+	}
 	if (new_len == old_len)
 		return 0;
 	if (old_len > vma->end - start)
@@ -379,6 +405,21 @@ static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
 	return rc == -EEXIST ? -ENOMEM : rc;
 }
 
+/* The space stays locked from lookup to resize: the VMA found must be
+ * the one that grows or shrinks, whatever other CPUs do.
+ */
+static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
+		     void *new_addr)
+{
+	struct uk_vas *vas = uk_vas_get_active();
+	int rc;
+
+	uk_vas_lock(vas);
+	rc = do_mremap_locked(vas, addr, old_len, new_len, flags, new_addr);
+	uk_vas_unlock(vas);
+	return rc;
+}
+
 UK_LLSYSCALL_R_DEFINE(void *, mremap, void *, addr, size_t, old_len,
 		      size_t, new_len, int, flags, void *, new_addr)
 {
@@ -393,14 +434,20 @@ UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 	struct uk_vas *vas = uk_vas_get_active();
 	unsigned long vattr = prot_to_attr(prot);
 	__vaddr_t vaddr = (__vaddr_t)addr;
+	__sz alen;
 	int rc;
 
 	/* mprotect does not tolerate invalid prot values */
-	if (unlikely(prot & ~VALID_PROT_MASK))
+	if (unlikely((prot & ~VALID_PROT_MASK) ||
+		     mmap_align_len(vaddr, len, &alen)))
 		return -EINVAL;
 
-	rc = uk_vma_set_attr(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), vattr,
-			     UK_VMA_FLAG_STRICT_VMA_CHECK);
+	uk_vas_lock(vas);
+	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
+	if (likely(!rc))
+		rc = uk_vma_set_attr(vas, vaddr, alen, vattr,
+				     UK_VMA_FLAG_STRICT_VMA_CHECK);
+	uk_vas_unlock(vas);
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return -ENOMEM;
@@ -416,7 +463,11 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 	struct uk_vas *vas = uk_vas_get_active();
 	unsigned long vadvice = 0;
 	__vaddr_t vaddr = (__vaddr_t)addr;
+	__sz alen;
 	int rc;
+
+	if (unlikely(mmap_align_len(vaddr, len, &alen)))
+		return -EINVAL;
 
 	switch (advice) {
 	case MADV_DONTNEED:
@@ -430,8 +481,12 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 		break;
 	}
 
-	rc = uk_vma_advise(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), vadvice,
-			   UK_VMA_FLAG_STRICT_VMA_CHECK);
+	uk_vas_lock(vas);
+	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
+	if (likely(!rc))
+		rc = uk_vma_advise(vas, vaddr, alen, vadvice,
+				   UK_VMA_FLAG_STRICT_VMA_CHECK);
+	uk_vas_unlock(vas);
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return -ENOMEM;
@@ -455,3 +510,4 @@ UK_SYSCALL_R_DEFINE(int, mlock, const void*, addr, size_t, len)
 	/* Since swap memory is not supported, this doesn't make sense */
 	return 0;
 }
+

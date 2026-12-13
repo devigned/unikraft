@@ -183,6 +183,7 @@ extern "C" {
 	UK_PAL_PAGE_HUGE_ALIGNED(val)
 
 #if !__ASSEMBLY__
+#include <uk/plat/smp.h>
 
 /**
  * UK_PAGING_VADDR_INV / UK_PAGING_PADDR_INV definitions
@@ -313,6 +314,8 @@ extern "C" {
 
 struct uk_falloc;
 
+#define UK_PAGING_PT_DEFER_MAX		64
+
 struct uk_pagetable {
 	__vaddr_t pt_vbase;
 	__paddr_t pt_pbase;
@@ -324,6 +327,22 @@ struct uk_pagetable {
 	unsigned long nr_lx_splits[UK_PAL_PT_LEVELS];
 	unsigned long nr_pt_pages[UK_PAL_PT_LEVELS];
 #endif /* CONFIG_LIBUKPAGING_STATS */
+
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+	/* See uk_paging_pt_lock() */
+	struct {
+		uk_smp_lock_t lock;
+		unsigned int owner;	/* CPU index + 1; 0 if free */
+		unsigned int depth;
+		unsigned long irqf;
+		int stale;		/* other TLBs may hold dropped PTEs */
+		unsigned int nr_defer;
+		struct {
+			__paddr_t paddr;
+			unsigned long frames;
+		} defer[UK_PAGING_PT_DEFER_MAX];
+	} sync;
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 };
 
 /* Page operation flags */
@@ -472,6 +491,26 @@ struct uk_pagetable *uk_paging_pt_get_active(void);
  *   0 on success, a non-zero value otherwise
  */
 int uk_paging_pt_set_active(struct uk_pagetable *pt);
+
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+/**
+ * Locks a page table against other CPUs, with interrupts off.  The lock
+ * nests on one CPU.  The page operations below take it themselves;
+ * callers take it to make a walk and an update atomic.
+ *
+ * While the lock is held, an operation that drops or weakens a present
+ * PTE marks the table stale, and frames it frees are held back.  The
+ * outermost unlock, or a full batch, makes every other online CPU flush
+ * its TLB (ukplat_smp_sync()) before the frames return to the
+ * allocator.  No CPU can therefore reach a reused frame through a stale
+ * translation.
+ */
+void uk_paging_pt_lock(struct uk_pagetable *pt);
+void uk_paging_pt_unlock(struct uk_pagetable *pt);
+#else /* !CONFIG_UKPLAT_SMP_SYNC */
+static inline void uk_paging_pt_lock(struct uk_pagetable *pt __unused) {}
+static inline void uk_paging_pt_unlock(struct uk_pagetable *pt __unused) {}
+#endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
 /**
  * Initializes a new page table from the currently configured page table
