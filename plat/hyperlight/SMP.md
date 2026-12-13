@@ -111,8 +111,11 @@ When CPU 0's pump is ready to yield (`hyperlight_step_halt()`),
 `uk_schedcoop_hold_idle()` holds every parked AP at idle and inspects
 all run and sleep queues.  If any CPU has runnable work or an expired
 AP timer, holds are released and scheduling continues; otherwise CPU 0
-reports the earliest deadline across all CPUs to the host and releases
-the holds on the next `step` entry.
+reports the earliest deadline across all CPUs to the host.  On the next
+`step` entry, `uk_schedcoop_release_idle()` clears the holds under each
+AP's run-queue lock and kicks an AP only if it re-parked in the hold
+loop, has queued work, or has a pending sleep deadline; untimed idle APs
+stay parked with `uk_sched_cpu_parked` set until work is queued for them.
 
 ## Host calls, files, and sockets
 
