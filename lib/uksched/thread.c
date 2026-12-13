@@ -224,7 +224,7 @@ void uk_thread_set_exited(struct uk_thread *t)
 		return;
 
 	_uk_thread_call_termtab(t);
-	t->flags |= UK_THREADF_EXITED;
+	uk_thread_flags_set(t, UK_THREADF_EXITED);
 }
 
 static void _uk_thread_struct_init(struct uk_thread *t,
@@ -242,6 +242,7 @@ static void _uk_thread_struct_init(struct uk_thread *t,
 	UK_ASSERT(!is_uktls || tlsp);
 
 	memset(t, 0x0, sizeof(*t));
+	t->refs = 1;
 
 	t->ectx = ectx;
 	t->tlsp = tlsp;
@@ -994,7 +995,21 @@ err_out:
 	return NULL;
 }
 
+void uk_thread_get(struct uk_thread *t)
+{
+	__atomic_fetch_add(&t->refs, 1, __ATOMIC_RELAXED);
+}
+
 void uk_thread_release(struct uk_thread *t)
+{
+	UK_ASSERT(t);
+	UK_ASSERT(t != uk_thread_current());
+	UK_ASSERT(!t->sched);
+	uk_thread_set_exited(t);
+	uk_thread_put(t);
+}
+
+void uk_thread_put(struct uk_thread *t)
 {
 	struct uk_alloc *a;
 	struct uk_alloc *stack_a;
@@ -1005,10 +1020,12 @@ void uk_thread_release(struct uk_thread *t)
 	void *tls;
 
 	UK_ASSERT(t);
+	if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL))
+		return;
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(!t->sched); /* Thread must be disconnected from scheduler */
 
-	uk_thread_set_exited(t);
+	UK_ASSERT(uk_thread_is_exited(t));
 
 	/* Take copies of associated allocation information.
 	 * The destructor provided might free the struct before
@@ -1042,18 +1059,20 @@ void uk_thread_release(struct uk_thread *t)
 
 void uk_thread_block_until(struct uk_thread *thread, __snsec until)
 {
+	unsigned int cpu;
 	unsigned long flags;
 
 	UK_ASSERT(thread);
 
-	flags = uk_lcpu_save_irqf();
+	cpu = thread->cpu;
+	flags = uk_sched_cpu_lock(cpu);
 	thread->wakeup_time = until;
 	if (uk_thread_is_runnable(thread)) {
 		uk_thread_set_blocked(thread);
 		if (thread->sched)
 			uk_sched_thread_blocked(thread);
 	}
-	uk_lcpu_restore_irqf(flags);
+	uk_sched_cpu_unlock(cpu, flags);
 }
 
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec)
@@ -1072,16 +1091,32 @@ void uk_thread_block(struct uk_thread *thread)
 	uk_thread_block_until(thread, (__nsec) 0);
 }
 
-void uk_thread_wake(struct uk_thread *thread)
+int uk_thread_wake_count(struct uk_thread *thread)
 {
+	unsigned int cpu;
 	unsigned long flags;
+	int kick = 0, woke = 0;
 
-	flags = uk_lcpu_save_irqf();
-	if (!uk_thread_is_runnable(thread)) {
+	UK_ASSERT(thread);
+
+	cpu = thread->cpu;
+	flags = uk_sched_cpu_lock(cpu);
+	if (!uk_thread_is_runnable(thread) && !uk_thread_is_stopped(thread)) {
 		uk_thread_set_runnable(thread);
-		if (thread->sched)
+		if (thread->sched) {
 			uk_sched_thread_woken(thread);
+			woke = 1;
+			kick = uk_sched_cpu_needs_kick(cpu);
+		}
 	}
 	thread->wakeup_time = 0LL;
-	uk_lcpu_restore_irqf(flags);
+	uk_sched_cpu_unlock(cpu, flags);
+	if (kick)
+		ukplat_smp_kick(cpu);
+	return woke;
+}
+
+void uk_thread_wake(struct uk_thread *thread)
+{
+	(void)uk_thread_wake_count(thread);
 }

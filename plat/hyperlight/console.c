@@ -42,6 +42,48 @@
 #include <hyperlight/hcall.h>
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
+#include <uk/plat/smp.h>
+
+#if CONFIG_HYPERLIGHT_SMP_TEST
+/* Test bring-up only: AP output waits here until the BSP next writes. */
+static char hl_ap_log[16384];
+static __sz hl_ap_log_len;
+static uk_smp_lock_t hl_ap_log_lock = UK_SMP_LOCK_INITIALIZER();
+
+static void hl_ap_log_put(const char *buf, __sz len)
+{
+	unsigned long f = uk_smp_lock(&hl_ap_log_lock);
+
+	if (len > sizeof(hl_ap_log) - hl_ap_log_len)
+		len = sizeof(hl_ap_log) - hl_ap_log_len;
+	if (len)
+		memcpy(hl_ap_log + hl_ap_log_len, buf, len);
+	hl_ap_log_len += len;
+	uk_smp_unlock(&hl_ap_log_lock, f);
+}
+
+static void hl_ap_log_flush(void)
+{
+	static char out[sizeof(hl_ap_log)];
+	unsigned long f;
+	__sz n;
+
+	f = uk_smp_lock(&hl_ap_log_lock);
+	n = hl_ap_log_len;
+	if (n)
+		memcpy(out, hl_ap_log, n);
+	hl_ap_log_len = 0;
+	uk_smp_unlock(&hl_ap_log_lock, f);
+	if (n && hl_hcall_ready())
+		(void)hl_call_host_write_err(out, n);
+}
+
+/* Called by the test on the BSP: print what the APs have written */
+void hl_smp_test_flush_log(void)
+{
+	hl_ap_log_flush();
+}
+#endif /* CONFIG_HYPERLIGHT_SMP_TEST */
 
 /*
  * HostWrite once the hcall subsystem is up; what it did not send, and all
@@ -50,6 +92,31 @@
 static __ssz hl_console_write(const char *buf, __sz len, int err, int async)
 {
 	__ssz sent = 0;
+
+#if CONFIG_HYPERLIGHT_SMP
+	/* An SMP host takes no DebugPrint.  With HYPERLIGHT_SMP_SCHED an AP
+	 * writes through its own G2H lane; without it, its output is lost.
+	 */
+	if (ukplat_smp_idx() != 0) {
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+		if (hl_hcall_ready())
+			(void)(err ? hl_call_host_write_err(buf, len) :
+				     hl_call_host_write(buf, len));
+#elif CONFIG_HYPERLIGHT_SMP_TEST
+		hl_ap_log_put(buf, len);
+#endif
+		return len;
+	}
+	if (hl_scratch_num_vcpus() > 1) {
+#if CONFIG_HYPERLIGHT_SMP_TEST
+		hl_ap_log_flush();
+#endif /* CONFIG_HYPERLIGHT_SMP_TEST */
+		if (hl_hcall_ready())
+			(void)(err ? hl_call_host_write_err(buf, len) :
+				     hl_call_host_write(buf, len));
+		return len;
+	}
+#endif /* CONFIG_HYPERLIGHT_SMP */
 
 	if (hl_hcall_ready()) {
 		sent = async ? hl_call_host_write_async(buf, len, err) :
@@ -141,14 +208,15 @@ static void hyperlight_console_log_filter_refresh(void)
 		return;
 	req &= ~HL_LOG_FILTER_PENDING;
 	if (req <= HL_LOG_FILTER_MAX)
-		log_filter = req;
+		__atomic_store_n(&log_filter, req, __ATOMIC_RELEASE);
 	*slot = 0;
 }
 
 /* The filter level a message of ukprint level @lvl needs, and its level
  * in the host's log
  */
-static void hyperlight_console_log_level(int lvl, __u64 *needs, __u8 *level)
+static void hyperlight_console_log_level(int lvl, __u64 filter, __u64 *needs,
+					 __u8 *level)
 {
 	/* GuestLogData's levels, by filter level: 1 error ... 5 trace */
 	static const __u8 at_filter[] = {
@@ -161,7 +229,7 @@ static void hyperlight_console_log_level(int lvl, __u64 *needs, __u8 *level)
 		/* "Print always": at any level but off, as the most verbose
 		 * the host takes, which its own filter lets through
 		 */
-		*needs = 1, *level = at_filter[log_filter];
+		*needs = 1, *level = at_filter[filter];
 		break;
 	case UK_PRINT_KLVL_ERR:
 		*needs = 1, *level = HL_LOG_ERROR;
@@ -186,13 +254,15 @@ static void hyperlight_console_log_level(int lvl, __u64 *needs, __u8 *level)
 static int hyperlight_console_log(struct uk_console *dev __unused,
 				  const struct uk_console_log_msg *msg)
 {
-	__u64 needs;
+	__u64 needs, filter;
 	__u8 level;
 
 	/* The slot is there from entry, the transport or not */
-	hyperlight_console_log_filter_refresh();
-	hyperlight_console_log_level(msg->level, &needs, &level);
-	if (log_filter < needs)
+	if (!ukplat_smp_idx())
+		hyperlight_console_log_filter_refresh();
+	filter = __atomic_load_n(&log_filter, __ATOMIC_ACQUIRE);
+	hyperlight_console_log_level(msg->level, filter, &needs, &level);
+	if (filter < needs)
 		return 0;
 	return hl_hcall_log(level, msg->libname ? msg->libname : "",
 			    msg->srcname ? msg->srcname : "", msg->srcline,

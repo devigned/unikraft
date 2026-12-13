@@ -84,6 +84,15 @@ struct uk_thread {
 	__nsec exec_time;		/**< Time the thread was scheduled */
 	const char *name;		/**< Reference to thread name */
 	UK_TAILQ_ENTRY(struct uk_thread) thread_list;
+
+	unsigned int cpu;		/**< Home CPU; fixed once added */
+	__u32 oncpu;			/**< Running, or still on its stack */
+	unsigned int refs;		/**< Storage references, including owner */
+	unsigned int poll_wakes;	/**< Waiters this thread made runnable via poll */
+#if CONFIG_UKPLAT_SMP_SYNC
+	struct uk_thread *reap_next;
+	__u64 reap_ticket;
+#endif
 };
 
 UK_TAILQ_HEAD(uk_thread_list, struct uk_thread);
@@ -181,27 +190,55 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
  */
 #define UK_THREADF_INTERRUPT  (0x040)
 
-#define uk_thread_is_exited(t)   ((t)->flags & UK_THREADF_EXITED)
-#define uk_thread_is_runnable(t) (!uk_thread_is_exited(t) \
-				  && ((t)->flags & UK_THREADF_RUNNABLE))
-#define uk_thread_is_blocked(t)  ((t)->flags &				\
-				  (UK_THREADF_EXITED | UK_THREADF_RUNNABLE) == \
-				  0x0)
-#define uk_thread_is_queueable(t) ((t)->flags & UK_THREADF_QUEUEABLE)
+/*
+ * Set by uk_sched_thread_terminate() on a thread it ends: from here the
+ * scheduler neither queues nor wakes it.
+ */
+#define UK_THREADF_STOP       (0x080)
+/* On its home CPU's run queue, sleep queue (scheduler-private) */
+#define UK_THREADF_INRQ       (0x100)
+#define UK_THREADF_INSQ       (0x200)
+/* Termination claimed: by the thread itself or by another */
+#define UK_THREADF_DYING      (0x400)
+/* No member of the native root's POSIX thread group can use its TCB. */
+#define UK_THREADF_GROUP_DEAD (0x800)
+#define UK_THREADF_HCALL_INTERRUPT (0x1000)
+
+/*
+ * Flags change atomically: other CPUs, and the thread's own, set and
+ * clear them.  The state bits (RUNNABLE, INRQ, INSQ, STOP) change only
+ * under the home CPU's run-queue lock (uk_sched_cpu_lock()).
+ */
+#define uk_thread_flags_set(t, f) \
+	((void)__atomic_fetch_or(&(t)->flags, (f), __ATOMIC_RELAXED))
+#define uk_thread_flags_clear(t, f) \
+	((void)__atomic_fetch_and(&(t)->flags, ~(__u32)(f), __ATOMIC_RELAXED))
+#define uk_thread_flags(t) \
+	__atomic_load_n(&(t)->flags, __ATOMIC_RELAXED)
+
+#define uk_thread_is_exited(t)   (uk_thread_flags(t) & UK_THREADF_EXITED)
+#define uk_thread_is_runnable(t) ((uk_thread_flags(t) &			\
+				   (UK_THREADF_EXITED | UK_THREADF_RUNNABLE)) \
+				  == UK_THREADF_RUNNABLE)
+#define uk_thread_is_blocked(t)  ((uk_thread_flags(t) &			\
+				   (UK_THREADF_EXITED | UK_THREADF_RUNNABLE)) \
+				  == 0x0)
+#define uk_thread_is_queueable(t) (uk_thread_flags(t) & UK_THREADF_QUEUEABLE)
+#define uk_thread_is_stopped(t)  (uk_thread_flags(t) & UK_THREADF_STOP)
 
 #define uk_thread_set_runnable(t) \
-	do { (t)->flags |= UK_THREADF_RUNNABLE; } while (0)
+	uk_thread_flags_set(t, UK_THREADF_RUNNABLE)
 #define uk_thread_set_blocked(t) \
-	do { (t)->flags &= ~UK_THREADF_RUNNABLE; } while (0)
+	uk_thread_flags_clear(t, UK_THREADF_RUNNABLE)
 #define uk_thread_set_queueable(t) \
-	do { (t)->flags |= UK_THREADF_QUEUEABLE; } while (0)
+	uk_thread_flags_set(t, UK_THREADF_QUEUEABLE)
 #define uk_thread_clear_queueable(t) \
-	do { (t)->flags &= ~UK_THREADF_QUEUEABLE; } while (0)
-#define uk_thread_is_interrupted(t) ((t)->flags & UK_THREADF_INTERRUPT)
+	uk_thread_flags_clear(t, UK_THREADF_QUEUEABLE)
+#define uk_thread_is_interrupted(t) (uk_thread_flags(t) & UK_THREADF_INTERRUPT)
 #define uk_thread_set_interrupted(t) \
-	do { (t)->flags |= UK_THREADF_INTERRUPT; } while (0)
+	uk_thread_flags_set(t, UK_THREADF_INTERRUPT)
 #define uk_thread_clear_interrupted(t) \
-	do { (t)->flags &= ~UK_THREADF_INTERRUPT; } while (0)
+	uk_thread_flags_clear(t, UK_THREADF_INTERRUPT)
 /* NOTE: Setting a thread as EXITED cannot be undone. */
 /* NOTE: Never change the EXIT flag manually. Trnasition to exit state reqiures
  * the terminate funcrtiomns to be called.
@@ -678,10 +715,14 @@ struct uk_thread *uk_thread_create_fn2(struct uk_alloc *a,
 				       uk_thread_dtor_t dtor);
 
 void uk_thread_release(struct uk_thread *t);
+/* Pin storage, not execution. Take only from an already live reference. */
+void uk_thread_get(struct uk_thread *t);
+void uk_thread_put(struct uk_thread *t);
 void uk_thread_block_until(struct uk_thread *thread, __snsec until);
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec);
 void uk_thread_block(struct uk_thread *thread);
 void uk_thread_wake(struct uk_thread *thread);
+int uk_thread_wake_count(struct uk_thread *thread);
 
 /**
  * Set the wakeup timer state for thread `t`.

@@ -20,8 +20,12 @@
 #include <uk/lcpu.h>
 #include <uk/print.h>
 #include <uk/sched.h>
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+#include <uk/schedcoop.h>
+#endif
 #include <uk/sched_impl.h>
 #include <uk/thread.h>
+#include <uk/plat/smp.h>
 #if CONFIG_LIBDEVFS
 #include <vfscore/uio.h>
 #include <devfs/device.h>
@@ -363,6 +367,8 @@ static __u8 *hl_args_buf;
 
 static int hlcall_open(struct device *dev __unused, int mode __unused)
 {
+	if (hl_transport_barred())
+		return ENODEV;
 	/* The buffers for results and host call replies are allocated when
 	 * a driver first opens the device, once host calls are up and their
 	 * payload size known.  Without them a result is refused (EMSGSIZE)
@@ -407,6 +413,9 @@ static int hlcall_read(struct device *dev __unused, struct uio *uio,
 	__u8 *buf;
 	__u64 cap, n;
 
+	if (hl_transport_barred())
+		return ENODEV;
+
 	if (unlikely(!uio->uio_iov || uio->uio_iovcnt < 1))
 		return EINVAL;
 	buf = uio->uio_iov->iov_base;
@@ -450,6 +459,9 @@ static int hlcall_write(struct device *dev __unused, struct uio *uio,
 	__u64 total = 0, pos = 0;
 	__s32 status;
 	int i;
+
+	if (hl_transport_barred())
+		return ENODEV;
 
 	if (unlikely(!uio->uio_iov || uio->uio_iovcnt < 1))
 		return EINVAL;
@@ -571,8 +583,16 @@ static void hl_async_cancel(__u64 id)
 /* A killed thread must never receive a reply into its released stack. */
 static void hl_async_thread_term(struct uk_thread *thread)
 {
-	struct hl_async_wait *w = hl_async_waiters, *next;
+	struct hl_async_wait *w, *next;
 
+	if (thread->cpu)
+		return; /* AP threads never submit a BSP batch. */
+	if (hl_transport_barred()) {
+		/* An unrun thread can be released on its creator. */
+		UK_ASSERT(!thread->oncpu && !thread->sched);
+		return;
+	}
+	w = hl_async_waiters;
 	while (w) {
 		next = w->next;
 		if (w->thread == thread) {
@@ -746,14 +766,19 @@ static int hl_async_await(struct hl_async_wait *wait, __u64 *len)
 	int error;
 
 	while (!wait->done) {
-		if (!wait->uninterruptible && uk_thread_is_interrupted(wait->thread)) {
+		uk_thread_block(wait->thread);
+		if (!wait->uninterruptible &&
+		    (uk_thread_is_interrupted(wait->thread) ||
+		     (__atomic_fetch_and(&wait->thread->flags,
+					 ~UK_THREADF_HCALL_INTERRUPT,
+					 __ATOMIC_ACQ_REL) & UK_THREADF_HCALL_INTERRUPT))) {
+			uk_thread_wake(wait->thread);
 			if (wait->must_submit && wait->queued_len)
 				hl_async_flush();
 			hl_async_cancel(wait->id);
 			hl_async_remove(wait);
 			return EINTR;
 		}
-		uk_thread_block(wait->thread);
 		uk_sched_yield();
 	}
 	*len = wait->len;
@@ -777,6 +802,8 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	__u64 bytes, control;
 	__u8 *record;
 
+	if (hl_transport_barred())
+		return ENODEV;
 	hl_hcall_prepare(params, nparams, out, cap);
 	if (hl_async_waiter_count >= 1024)
 		return ENOBUFS;
@@ -1057,6 +1084,8 @@ static int hl_host_call(struct hlcall_hostcall *arg)
 static int hlcall_ioctl(struct device *dev __unused, unsigned long cmd,
 			void *arg)
 {
+	if (hl_transport_barred())
+		return ENODEV;
 	if (unlikely(!arg))
 		return EINVAL;
 
@@ -1123,20 +1152,9 @@ devfs_initcall(hlcall_register);
 void hl_hcall_interrupt_thread(struct uk_thread *thread)
 {
 #if CONFIG_LIBDEVFS
-	struct hl_async_wait *wait;
-
-	for (wait = hl_async_waiters; wait; wait = wait->next) {
-		if (wait->thread != thread || wait->done)
-			continue;
-		if (wait->queued_len)
-			hl_async_unqueue(wait);
-		hl_async_cancel(wait->id);
-		wait->id = 0;
-		wait->error = EINTR;
-		wait->len = 0;
-		wait->done = 1;
-		uk_thread_wake(thread);
-	}
+	/* Cancellation runs on the waiter, never on a remote AP. */
+	uk_thread_flags_set(thread, UK_THREADF_HCALL_INTERRUPT);
+	uk_thread_wake(thread);
 #else
 	(void)thread;
 #endif
@@ -1169,8 +1187,18 @@ static int hl_io_int(const char *name, const struct hl_param *params,
 {
 	__u8 bytes[4];
 	__u64 len;
-	int error = hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes), &len, socket);
+	int error;
 
+	/* Host file systems stay on the BSP until made SMP-safe; AP socket
+	 * operations go synchronously over the AP's own lane.
+	 */
+	if (hl_transport_barred()) {
+		if (socket)
+			return hl_hcall_int(name, params, nparams, out) < 0 ?
+				-EIO : 0;
+		return -EIO;
+	}
+	error = hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes), &len, socket);
 	if (error == EAGAIN)
 		return hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
 	if (error)
@@ -1186,8 +1214,15 @@ static int hl_io_vecbytes(const char *name, const struct hl_param *params,
 			 int nparams, void *out, __sz cap, __sz *len, int socket)
 {
 	__u64 completed;
-	int error = hl_io_try_batch(name, params, nparams, out, cap, &completed, socket);
+	int error;
 
+	if (hl_transport_barred()) {
+		if (socket)
+			return hl_hcall_vecbytes(name, params, nparams, out,
+						 cap, len) < 0 ? -EIO : 0;
+		return -EIO;
+	}
+	error = hl_io_try_batch(name, params, nparams, out, cap, &completed, socket);
 	if (error == EAGAIN)
 		return hl_hcall_vecbytes(name, params, nparams, out, cap, len) < 0 ? -EIO : 0;
 	if (error)
@@ -1445,12 +1480,37 @@ int hyperlight_step_halt(__nsec wakeup_time)
 {
 	struct uk_thread *cur = uk_thread_current();
 
+	/* The pump and its batch are the BSP's: an AP's halt returns at
+	 * once, as an early wakeup may.
+	 */
+	if (hl_transport_barred())
+		return 1;
 #if CONFIG_LIBDEVFS
 	/* Immediate network replies make threads runnable again. Let the
 	 * existing idle loop schedule them before declaring the VM blocked.
 	 */
 	if (!hl_async_can_yield() && hl_async_flush())
 		return 1;
+#endif
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+#if CONFIG_LIBHOSTSOCK && !CONFIG_LIBDEVFS
+	if (ukplat_smp_count() > 1 && (hl_pump_active || !hyperlight_booted())) {
+		int rc = hostsock_rescan_events();
+
+		if (rc < 0)
+			UK_CRASH("hostsock: readiness scan failed (%d)\n", rc);
+		if (rc)
+			return 1;
+	}
+#endif
+	if (ukplat_smp_count() > 1 &&
+	    ((hl_pump_active && cur == hl_pump_idle) ||
+	     (!hyperlight_booted() && hl_yield_thread &&
+	      !uk_thread_is_runnable(hl_yield_thread))) &&
+	    !uk_schedcoop_hold_idle(uk_sched_current(), &wakeup_time)) {
+		ukplat_smp_poll();
+		return 1;
+	}
 #endif
 	/* A pump is driving the scheduler and its idle thread reached a
 	 * halt: the run queue has drained.  Record the deadline and hand
@@ -1507,6 +1567,9 @@ void hyperlight_step_pump(const __u8 *fc, __u64 fc_len,
 		return;
 	}
 
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	uk_schedcoop_release_idle();
+#endif
 	if (hl_pc_name_is(call, hl_async_step_fn_name)) {
 #if CONFIG_LIBDEVFS
 		if (hl_async_step(call) < 0) {
