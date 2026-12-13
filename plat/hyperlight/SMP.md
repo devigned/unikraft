@@ -45,9 +45,11 @@ CPU already populated the page.
 Any operation that removes or narrows a present PTE marks the page table
 stale and queues freed frames in `pt->sync.defer[]`.  At the outermost
 `uk_paging_pt_unlock()` (or when the batch fills), `ukplat_smp_sync()`
-increments `smp_gen`, flushes the caller's TLB, sends `SYNC_VECTOR` IPIs
-to online peers, and waits until each peer has acknowledged `smp_gen`
-or parked before freeing the queued frames.
+increments `smp_gen`, flushes the caller's TLB, sends `SYNC_VECTOR` to
+unacknowledged online peers (unicast for one target, or a single
+`0xffff` multicast port write via `VcpuIpiControl.send_mask` for
+several), and waits until each peer has acknowledged `smp_gen` or parked
+before freeing the queued frames.
 
 An idle AP parks via port 112 after clearing its bit in `smp_online`.
 On return (`hl_smp_ap_resume` in `x86/smp_entry.S`), with interrupts
