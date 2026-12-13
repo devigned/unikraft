@@ -296,11 +296,15 @@ static __noreturn void idle_thread_fn(void *argp)
 #if CONFIG_UKPLAT_SMP_SYNC
 static unsigned int ap_hold[UK_SCHED_NCPU];
 
-static void release_idle(int reentry)
+static void release_idle(struct schedcoop *c, int reentry)
 {
 	for (unsigned int i = 1; i < ukplat_smp_count(); i++) {
+		struct schedcoop_cpu *q = &c->cpu[i];
 		unsigned long flags = uk_sched_cpu_lock(i);
-		int sleeping = ap_hold[i] == 2 || (ap_hold[i] && reentry);
+		int sleeping = ap_hold[i] == 2 ||
+			       (ap_hold[i] && reentry &&
+				(UK_TAILQ_FIRST(&q->run_queue) != NULL ||
+				 q->idle_return_time != 0));
 
 		ap_hold[i] = 0;
 		uk_sched_cpu_unlock(i, flags);
@@ -311,7 +315,10 @@ static void release_idle(int reentry)
 
 void uk_schedcoop_release_idle(void)
 {
-	release_idle(1);
+	struct uk_sched *s = uk_sched_current();
+
+	UK_ASSERT(s);
+	release_idle(uksched2schedcoop(s), 1);
 }
 
 int uk_schedcoop_hold_idle(struct uk_sched *s, __nsec *deadline)
@@ -351,7 +358,7 @@ int uk_schedcoop_hold_idle(struct uk_sched *s, __nsec *deadline)
 	*deadline = earliest;
 	return 1;
 retry:
-	release_idle(0);
+	release_idle(c, 0);
 	return 0;
 }
 
