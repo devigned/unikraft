@@ -32,61 +32,88 @@
 #error Do not include this header directly
 #endif
 
-#include <uk/atomic.h>
+#include <uk/arch/types.h>
 
+/*
+ * Ticket lock.  A CPU takes a ticket by atomically incrementing `next'
+ * and owns the lock when `owner' equals its ticket; unlock increments
+ * `owner'.  Waiters are served in arrival order.
+ *
+ * Ordering: the locked xadd/cmpxchg that takes the ticket is a full
+ * barrier, and x86-TSO does not move later loads or stores above the
+ * load that sees `owner' equal the ticket, so the critical section
+ * cannot leak above the acquire.  Unlock is a plain store; x86-TSO does
+ * not move earlier loads or stores below a later store, so it releases.
+ * Every asm carries a "memory" clobber so the compiler cannot move
+ * accesses across the lock either.
+ *
+ * Both 16-bit halves share one 32-bit word so trylock can test and take
+ * a ticket with a single cmpxchg.  16 bits hold more waiters than
+ * UKPLAT_CPU_MAXCOUNT allows.
+ */
 struct __spinlock {
-	volatile int lock;
+	union {
+		volatile __u32 val;
+		struct {
+			volatile __u16 owner;
+			volatile __u16 next;
+		};
+	};
 };
 
-/* Initialize a spinlock to unlocked state */
-#define UKARCH_SPINLOCK_INITIALIZER() { 0 }
+#define UKARCH_SPINLOCK_INITIALIZER() { { 0 } }
 
 static inline void ukarch_spin_init(struct __spinlock *lock)
 {
-	lock->lock = 0;
+	lock->val = 0;
+	__asm__ __volatile__("" ::: "memory");
 }
 
 static inline void ukarch_spin_lock(struct __spinlock *lock)
 {
-	register int locked = 1;
+	__u32 t = 1U << 16;
+	__u16 ticket, owner;
 
-	__asm__ __volatile__(
-		"1:	mov	(%0), %%eax\n"	/* read current value */
-		"	test	%%eax, %%eax\n"	/* check if locked */
-		"	jz	3f\n"		/* if not locked, try get it */
-		"2:	pause\n"		/* is locked, hint spinning */
-		"	jmp	1b\n"		/* retry */
-		"3:	lock; cmpxchg %1, (%0)\n" /* try to acquire spinlock */
-		"	jnz	2b\n"		/* if unsuccessful, retry */
-		:
-		: "r" (&lock->lock), "r" (locked)
-		: "eax");
+	__asm__ __volatile__("lock; xaddl %0, %1"
+			     : "+r" (t), "+m" (lock->val)
+			     :
+			     : "memory", "cc");
+	ticket = (__u16)(t >> 16);
+	owner = (__u16)t;
+	while (owner != ticket) {
+		__asm__ __volatile__("pause" ::: "memory");
+		owner = lock->owner;
+	}
+	__asm__ __volatile__("" ::: "memory");
 }
 
 static inline void ukarch_spin_unlock(struct __spinlock *lock)
 {
-	UK_WRITE_ONCE(lock->lock, 0);
+	__asm__ __volatile__("" ::: "memory");
+	lock->owner = (__u16)(lock->owner + 1);
+	__asm__ __volatile__("" ::: "memory");
 }
 
 static inline int ukarch_spin_trylock(struct __spinlock *lock)
 {
-	register int r = 0, locked = 1;
+	__u32 old, new;
+	__u8 ok;
 
-	__asm__ __volatile__(
-		"	mov	(%1), %%eax\n"	/* read current value */
-		"	test	%%eax, %%eax\n"	/* bail out if locked */
-		"	jnz	1f\n"
-		"	lock; cmpxchg %2, (%1)\n" /* try to acquire spinlock */
-		"	cmove	%2, %0\n"	/* store if successful */
-		"1:\n"
-		: "+&r" (r)
-		: "r" (&lock->lock), "r" (locked)
-		: "eax");
-
-	return r;
+	old = lock->val;
+	if ((__u16)old != (__u16)(old >> 16))
+		return 0;
+	new = old + (1U << 16);
+	__asm__ __volatile__("lock; cmpxchgl %3, %1\n\t"
+			     "sete %0"
+			     : "=q" (ok), "+m" (lock->val), "+a" (old)
+			     : "r" (new)
+			     : "memory", "cc");
+	return ok;
 }
 
 static inline int ukarch_spin_is_locked(struct __spinlock *lock)
 {
-	return UK_READ_ONCE(lock->lock);
+	__u32 v = lock->val;
+
+	return (__u16)v != (__u16)(v >> 16);
 }

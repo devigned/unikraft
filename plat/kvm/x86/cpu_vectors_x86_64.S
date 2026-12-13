@@ -24,6 +24,7 @@
  */
 /* Taken from solo5 */
 
+#include <uk/config.h>
 #include <uk/arch/x86_64.h>
 #include <x86/traps.h>
 #include <uk/asm/cfi.h>
@@ -70,6 +71,29 @@
 	popq_reg_cfi rdi
 .endm
 
+/*
+ * With several vCPUs, the interrupted code's GS base need not be this
+ * CPU's per-CPU base: set it from IA32_TSC_AUX, which the host loads
+ * with the vCPU index, and put the old one back on the way out.  R12 is
+ * callee-saved, and was saved above.
+ */
+.macro SMP_GS_ENTER
+#if CONFIG_HYPERLIGHT_SMP
+	rdgsbase %r12
+	rdtscp
+	movl	%ecx, %ecx
+	movabsq	$_uk_pcpuvar_tmpl_size, %rax
+	imulq	%rcx, %rax
+	wrgsbase %rax
+#endif /* CONFIG_HYPERLIGHT_SMP */
+.endm
+
+.macro SMP_GS_EXIT
+#if CONFIG_HYPERLIGHT_SMP
+	wrgsbase %r12
+#endif /* CONFIG_HYPERLIGHT_SMP */
+.endm
+
 .macro TRAP_ENTRY trapname, trapnr, has_ec
 ENTRY(ASM_TRAP_SYM(\trapname))
 	.cfi_startproc simple
@@ -106,10 +130,12 @@ ENTRY(ASM_TRAP_SYM(\trapname))
 	subq $UK_LCPU_X86_64_REGS_OFFSETOF_R15, %rsp
 	.cfi_adjust_cfa_offset UK_LCPU_X86_64_REGS_OFFSETOF_R15
 
+	SMP_GS_ENTER
 	movq $\trapnr, %rdi
 	movq %rsp, %rsi
 	movq UK_LCPU_X86_64_REGS_OFFSETOF_ORIG_RAX(%rsp), %rdx
 	call uk_plat_native_except_err_handler
+	SMP_GS_EXIT
 
 	/* we have some padding */
 	addq $UK_LCPU_X86_64_REGS_OFFSETOF_R15, %rsp
@@ -150,9 +176,11 @@ ENTRY(cpu_irq_\irqno)
 	subq $UK_LCPU_X86_64_REGS_OFFSETOF_R15, %rsp
 	.cfi_adjust_cfa_offset UK_LCPU_X86_64_REGS_OFFSETOF_R15
 
+	SMP_GS_ENTER
 	movq %rsp, %rdi
 	movq $\irqno, %rsi
 	call uk_plat_native_except_irq_handler
+	SMP_GS_EXIT
 
 	/* we have some padding */
 	addq $UK_LCPU_X86_64_REGS_OFFSETOF_R15, %rsp
