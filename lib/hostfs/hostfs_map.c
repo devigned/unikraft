@@ -51,6 +51,7 @@
 #include <uk/list.h>
 #include <uk/arch/limits.h>
 #include <uk/paging.h>
+#include <uk/plat/smp.h>
 #include <uk/print.h>
 #include <uk/vmem.h>
 #include <vfscore/uio.h>
@@ -116,6 +117,8 @@ int hostfs_map_mount(void)
 	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
 	int rc;
 
+	if (ukplat_smp_count() > 1)
+		return 0;
 	if (hostfs_map_va)
 		return 1;
 	if (hostfs_map_va_failed)

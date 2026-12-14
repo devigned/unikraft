@@ -1798,15 +1798,12 @@ static int hl_io_int(const char *name, const struct hl_param *params,
 	__u64 len;
 	int error;
 
-	/* Host file systems stay on the BSP until made SMP-safe; AP socket
-	 * operations go synchronously over the AP's own lane.
+	/* An AP never batches: the batch and its completions are the BSP's.
+	 * Every kind goes synchronously over the AP's own lane, which fails
+	 * (-EIO) when it has none.
 	 */
-	if (hl_transport_barred()) {
-		if (socket)
-			return hl_hcall_int(name, params, nparams, out) < 0 ?
-				-EIO : 0;
-		return -EIO;
-	}
+	if (hl_transport_barred())
+		return hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
 	error = socket ?
 		hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes),
 				&len, socket) :
@@ -1829,12 +1826,10 @@ static int hl_io_vecbytes(const char *name, const struct hl_param *params,
 	__u64 completed;
 	int error;
 
-	if (hl_transport_barred()) {
-		if (socket)
-			return hl_hcall_vecbytes(name, params, nparams, out,
-						 cap, len) < 0 ? -EIO : 0;
-		return -EIO;
-	}
+	/* As hl_io_int() */
+	if (hl_transport_barred())
+		return hl_hcall_vecbytes(name, params, nparams, out, cap, len) < 0 ?
+			-EIO : 0;
 	error = socket ?
 		hl_io_try_batch(name, params, nparams, out, cap, &completed,
 				socket) :
