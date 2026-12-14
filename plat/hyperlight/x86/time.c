@@ -27,6 +27,7 @@
 #include <uk/assert.h>
 #include <uk/atomic.h>
 #include <uk/lcpu.h>
+#include <uk/plat/smp.h>
 #include <uk/plat/time.h>
 #include <uk/print.h>
 
@@ -214,6 +215,10 @@ void time_block_until(__snsec until)
 
 	while ((now = (__snsec)ukplat_monotonic_clock()) < until) {
 		uk_arch_x86_64_nop();
+		/* An AP may wait on this CPU's TLB acknowledgement before it
+		 * can wake it; interrupts may be off here
+		 */
+		ukplat_smp_poll();
 
 		if (uk_and_relax(&sched_have_pending_events, 0))
 			break;

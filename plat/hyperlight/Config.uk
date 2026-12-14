@@ -60,6 +60,44 @@ config HYPERLIGHT_RANDOM
 	  generator LIBUKRANDOM_LCPU can use, such as arm64 cores without
 	  FEAT_RNG.
 
+config HYPERLIGHT_SMP
+	bool "Several vCPUs in one address space (x86-64 KVM)"
+	default n
+	depends on ARCH_X86_64 && HAVE_SMP
+	select UKPLAT_SMP_SYNC
+	help
+	  Run on up to UKPLAT_CPU_MAXCOUNT vCPUs of a Hyperlight SMP
+	  partition (2 to 8, Linux KVM only).  The kernel advertises
+	  FEATURE_SMP (bit 0): refuses v7+json snapshot/clone restore and
+	  supports 1-to-1 stopped-machine moves when the host preserves
+	  vCPU state, live RAM and active page-table roots.  Locks the
+	  frame allocator, the heap and the page tables, and synchronises
+	  translations across vCPUs on every unmap or downgrade.  File
+	  mappings are refused.  With HYPERLIGHT_SMP_SCHED each
+	  vCPU runs its own scheduler queue.  See plat/hyperlight/SMP.md.
+
+config HYPERLIGHT_SMP_SCHED
+	bool "Schedule threads on every vCPU"
+	default y
+	depends on HYPERLIGHT_SMP && LIBUKSCHEDCOOP && !HYPERLIGHT_SMP_TEST
+	help
+	  Start each AP in an idle thread of its own cooperative run
+	  queue, and place new threads of a process on the vCPUs in turn.
+	  A thread stays on its vCPU; there is no stealing.  An idle AP
+	  leaves the guest until a wake or its next timer.  An AP makes
+	  generic host calls and synchronous socket calls on its
+	  own G2H ring; the BSP owns H2G, stdin, /dev/hlcall and the
+	  async batch.
+
+config HYPERLIGHT_SMP_TEST
+	bool "Test-only AP bring-up"
+	default n
+	depends on HYPERLIGHT_SMP
+	help
+	  Provide hl_smp_start(), which starts an AP on one function, for
+	  the kernel's own multi-vCPU tests.  Not a scheduler; excludes
+	  HYPERLIGHT_SMP_SCHED.
+
 config HYPERLIGHT_STEP
 	bool
 	default y

@@ -33,6 +33,10 @@ struct hyperlight_entry_args {
  */
 int hyperlight_boot_stack_intact(void);
 
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+int hyperlight_ap_shutdown_init(void);
+#endif
+
 /* Report the overwritten canary and abort the guest, without UK_CRASH,
  * whose reboot action would re-enter the shutdown's canary check.
  * Defined in shutdown.c.

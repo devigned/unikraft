@@ -19,6 +19,7 @@
 #include <uk/thread.h>
 #include <hyperlight/console.h>
 #include <hyperlight/hcall.h>
+#include <hyperlight/transport.h>
 
 #if CONFIG_LIBPOSIX_TTY_DEVFS
 #include <uk/devfs.h>
@@ -112,6 +113,8 @@ static ssize_t stream_read(const struct uk_file *f, const struct iovec *iov,
 
 	if (off)
 		return -ESPIPE;
+	if (hl_transport_barred())
+		return -EIO;
 	if (input_eof || !uk_file_poll_immediate(f, UKFD_POLLIN))
 		return 0;
 	terminal = uk_console_is_terminal(f == &streams[2] ?

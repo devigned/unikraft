@@ -75,9 +75,10 @@ void _uk_waitq_remove(struct uk_thread *thread)
 static inline
 void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 {
-	uk_thread_set_wakeup(thread, deadline);
-	uk_thread_set_blocked(thread);
-	uk_sched_thread_blocked(thread);
+	/* Under the thread's run-queue lock, as a wake from another CPU
+	 * takes it.
+	 */
+	uk_thread_block_until(thread, deadline);
 }
 
 /**
@@ -123,28 +124,28 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 		}							\
 		/* Need to wait; add self to waitqueue & block */	\
 		_uk_waitq_add((wq), _uk_waitq_current);			\
-		for (;;) {						\
-			_uk_waitq_block_until(_uk_waitq_current, (deadline));\
-			_uk_waitq_unlock((wq), _uk_waitq_flags);	\
-			if ((lock))					\
-				unlock_fn((lock));			\
-			uk_sched_yield();				\
-			/* Awoken */					\
-			if ((lock))					\
-				lock_fn((lock));			\
-			_uk_waitq_lock((wq), _uk_waitq_flags);		\
-			if ((condition))				\
-				break;					\
-			if ((deadline) && ((clock_expr) >= (deadline))) {\
-				_uk_waitq_timedout = 1;			\
-				break;					\
-			}						\
-			/* Still need to wait; back to sleep */		\
-		}							\
-		/* No more waiting, remove from queue & exit */		\
+		_uk_waitq_block_until(_uk_waitq_current, (deadline));	\
+		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
+		if ((lock))						\
+			unlock_fn((lock));				\
+		uk_sched_yield();					\
+		/* Awoken. Leave the queue before taking `lock`: that	\
+		 * may block, on another CPU's holder, in a waitqueue	\
+		 * of its own. A waker changes `condition` under `lock`,\
+		 * and we re-add under it, so no wake is lost.		\
+		 */							\
+		_uk_waitq_lock((wq), _uk_waitq_flags);			\
 		_uk_waitq_remove(_uk_waitq_current);			\
 		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
-		break;							\
+		if ((lock))						\
+			lock_fn((lock));				\
+		if ((condition))					\
+			break;						\
+		if ((deadline) && ((clock_expr) >= (deadline))) {	\
+			_uk_waitq_timedout = 1;				\
+			break;						\
+		}							\
+		/* Still need to wait; back to sleep */			\
 	}								\
 	_uk_waitq_timedout;						\
 })
@@ -174,14 +175,16 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 	if ((lock))							\
 		unlock_fn((lock));					\
 	uk_sched_yield();						\
-	/* Awoken */							\
-	if ((lock))							\
-		lock_fn((lock));					\
+	/* Awoken. Leave the queue before taking `lock`, which may	\
+	 * block in a waitqueue of its own.				\
+	 */								\
 	_uk_waitq_lock((wq), _uk_waitq_flags);				\
 	if ((deadline) && ((clock_expr) >= (deadline)))			\
 		_uk_waitq_timedout = 1;					\
 	_uk_waitq_remove(_uk_waitq_current);				\
 	_uk_waitq_unlock((wq), _uk_waitq_flags);			\
+	if ((lock))							\
+		lock_fn((lock));					\
 									\
 	_uk_waitq_timedout;						\
 })
