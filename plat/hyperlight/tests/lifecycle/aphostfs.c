@@ -145,6 +145,7 @@ static int start(struct pinned *p, uk_thread_fn1_t fn, unsigned int cpu)
 		p->released = 1;
 		return 0;
 	}
+	uk_thread_pin(p->t);
 	if (uk_sched_thread_add_cpu(s, p->t, cpu)) {
 		uk_thread_release(p->t);
 		return 0;

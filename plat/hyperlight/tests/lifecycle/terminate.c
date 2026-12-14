@@ -41,9 +41,11 @@ int main(void)
 			if (!peers[i])
 				return 1;
 		}
-		for (unsigned int i = 0; i < 2; i++)
+		for (unsigned int i = 0; i < 2; i++) {
+			uk_thread_pin(peers[i]);
 			if (uk_sched_thread_add_cpu(s, peers[i], i))
 				return 1;
+		}
 		while (__atomic_load_n(&released, __ATOMIC_ACQUIRE) != 2)
 			uk_sched_yield();
 	}

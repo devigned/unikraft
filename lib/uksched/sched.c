@@ -480,14 +480,17 @@ static void __noreturn sched_thread_exit_self(struct uk_sched *sched,
 	unsigned int cpu;
 	unsigned long flags;
 
+	/* Pin and run termination callbacks before detaching so teardown
+	 * locks can block and wake without migrating off this CPU.
+	 */
+	uk_thread_pin(thread);
+	uk_thread_set_exited(thread);
 	if (uk_thread_in_waitq(thread))
 		uk_waitq_cancel(thread);
 	sched_thread_stop(sched, thread);
 	cpu = uk_sched_cpu_idx();
 	UK_ASSERT(cpu == __atomic_load_n(&thread->cpu, __ATOMIC_RELAXED));
 	sched_thread_unlist(sched, thread, false);
-	/* causes calling termination table */
-	uk_thread_set_exited(thread);
 
 	uk_pr_debug("%p: thread %p (%s) on gc list\n",
 		    sched, thread, thread->name ? thread->name : "<unnamed>");
