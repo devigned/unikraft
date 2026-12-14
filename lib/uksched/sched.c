@@ -448,12 +448,14 @@ static void __noreturn sched_thread_exit_self(struct uk_sched *sched,
 	unsigned int cpu = thread->cpu;
 	unsigned long flags;
 
+	/* Run termination callbacks before detaching from the scheduler so
+	 * process/VMA/VFS teardown locks can block and wake normally.
+	 */
+	uk_thread_set_exited(thread);
 	if (uk_thread_in_waitq(thread))
 		uk_waitq_cancel(thread);
 	sched_thread_stop(sched, thread);
 	sched_thread_unlist(sched, thread, false);
-	/* causes calling termination table */
-	uk_thread_set_exited(thread);
 
 	uk_pr_debug("%p: thread %p (%s) on gc list\n",
 		    sched, thread, thread->name ? thread->name : "<unnamed>");

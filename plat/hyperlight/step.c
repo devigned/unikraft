@@ -1142,7 +1142,8 @@ static int hl_ending_quiesce(struct hl_ending *e)
 
 		for (w = hl_async_waiters; w; w = w->next) {
 			if (w->pid != e->pid || w->thread == e->owner ||
-			    !w->thread->sched)
+			    !w->thread->sched ||
+			    (uk_thread_flags(w->thread) & UK_THREADF_DYING))
 				continue;
 			parked = 1;
 			__atomic_store_n(&uk_thread_uktls_var(w->thread,
@@ -1159,12 +1160,12 @@ static int hl_ending_quiesce(struct hl_ending *e)
 	}
 
 	for (w = hl_async_waiters; w; w = w->next) {
-		/* A wait of a thread that is exiting (it left its scheduler
-		 * and cannot be woken) is not one to wait for: its thread
-		 * ends by itself, where it stands or not.
+		/* A wait of a thread that is exiting is not one to wait for:
+		 * its thread ends by itself, where it stands or not.
 		 */
 		if (w->pid != e->pid || w->thread == e->owner ||
-		    !w->thread->sched)
+		    !w->thread->sched ||
+		    (uk_thread_flags(w->thread) & UK_THREADF_DYING))
 			continue;
 		parked = 1;
 		if (w->queued_len && (w->must_submit || w->uninterruptible))
@@ -1181,7 +1182,8 @@ static int hl_ending_quiesce(struct hl_ending *e)
 		hl_async_flush();
 	for (w = hl_async_waiters; w; w = w->next) {
 		if (w->pid != e->pid || w->thread == e->owner ||
-		    !w->thread->sched)
+		    !w->thread->sched ||
+		    (uk_thread_flags(w->thread) & UK_THREADF_DYING))
 			continue;
 		/* Also one whose call completes on its own: back in the
 		 * program it could call again and again, each call now
@@ -1703,16 +1705,14 @@ static int hl_io_can_wait(void)
 	    uk_thread_current() != hl_yield_thread &&
 	    uk_thread_current() != hl_pump_idle &&
 	    !uk_lcpu_irqs_disabled()) {
-		if (uk_thread_current()->sched)
+		if (uk_thread_current()->sched &&
+		    !(uk_thread_flags(uk_thread_current()) & UK_THREADF_DYING))
 			return 1;
-		/* An exiting thread runs its termination hooks after it has
-		 * left the scheduler (uk_sched_thread_terminate()), and the
-		 * last thread of a process closes its files there: a socket
-		 * still open sends net_close. Such a thread can never be
-		 * woken, so it cannot wait for a future. What is queued goes
-		 * first: closing a socket has just queued the cancellation
-		 * of the readiness wait that names it, and on the batched
-		 * path the host sees that before the close.
+		/* An exiting thread runs its termination hooks inside
+		 * uk_sched_thread_terminate(), and the last thread of a
+		 * process closes its files there: a socket still open sends
+		 * net_close.  Flush any queued batch first so socket
+		 * cancellations precede the synchronous close.
 		 */
 		hl_async_flush();
 	}

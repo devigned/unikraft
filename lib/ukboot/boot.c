@@ -954,6 +954,10 @@ static __noreturn void main_thread(void *a0, void *a1)
 #else /* !CONFIG_LIBUKBOOT_INIT */
 	tctx->exit_code = do_main(ictx->cmdline.argc, ictx->cmdline.argv);
 #endif /* !CONFIG_LIBUKBOOT_INIT */
+#if !CONFIG_LIBUKBOOT_MAINTHREAD_NOHALT && \
+	CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+	exit(tctx->exit_code);
+#endif
 
 #if !CONFIG_LIBUKBOOT_MAINTHREAD_NOHALT
 	/* NOTE: The scheduler's garbage collector would also initiate a
