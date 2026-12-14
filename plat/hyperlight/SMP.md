@@ -30,8 +30,9 @@ halves) acquired with interrupts masked.  Waiters call
 
     frame allocator   one ticket lock (fallocbuddy)
     heap              one ticket lock (bbuddy); spare chunk headers are
-                      faulted in and DONTNEED frames released unlocked,
-                      while the chunk stays marked allocated
+                      faulted in unlocked, and free merges release only
+                      newly freed pages and absorbed split headers under
+                      one VAS lock while the chunk stays marked allocated
     page table + VMAs one recursive ticket lock per page table
 
 `uk_vas_lock()` nests on the page-table lock to keep a VMA lookup and a
@@ -43,7 +44,11 @@ re-walks the leaf PTE under the VAS lock and returns at once if another
 CPU already populated the page.
 
 Any operation that removes or narrows a present PTE marks the page table
-stale and queues freed frames in `pt->sync.defer[]`.  At the outermost
+stale and queues freed frames in `pt->sync.defer[]` (`512` runs,
+coalescing forward- and backward-adjacent physical ranges).  Multi-VMA
+unmaps (`uk_vma_unmap()`, `uk_vma_unmap_owner()`, `uk_vas_destroy()`)
+hold the page-table lock across consecutive `uk_vma_op_unmap()` entries
+and destroy detached VMA structures after unlocking.  At the outermost
 `uk_paging_pt_unlock()` (or when the batch fills), `ukplat_smp_sync()`
 increments `smp_gen`, flushes the caller's TLB, sends `SYNC_VECTOR` to
 unacknowledged online peers (unicast for one target, or a single
@@ -150,8 +155,10 @@ console output, and synchronous `hostfs` and `hostsock` calls:
 
 `hostfs` initialises transfer sizes once under `hostfs_io_init_lock`,
 storing `chunk` before releasing `result_max`, and refuses `"map"`
-file-mapping windows when `ukplat_smp_count() > 1`.  Active and spare
-per-call I/O buffers are tracked under `hostfs_buffers_lock` and
+file-mapping windows when `ukplat_smp_count() > 1`.  Under SMP,
+`:immediate:` syscall exits yield only when the local CPU has a queued
+runnable or sleeping thread (`uk_sched_cpu_has_runnable()`).  Active and
+spare per-call I/O buffers are tracked under `hostfs_buffers_lock` and
 reclaimed by a thread-termination hook if a thread stops at a scheduling
 point.  `hostfs_getattr()` copies the path under the vnode lock, calls
 `host_stat` unlocked, retries if `hf_ren` changed across a concurrent

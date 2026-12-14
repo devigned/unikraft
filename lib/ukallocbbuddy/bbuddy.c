@@ -460,11 +460,20 @@ err_nomem:
  *
  * @return Order of `*ch` after merging
  */
+#if CONFIG_UKPLAT_SMP_SYNC
+static inline size_t bbuddy_merge(struct uk_bbpalloc *b,
+				  struct chunk_head **chp, size_t ord,
+				  uintptr_t *buddies)
+#else
 static inline size_t bbuddy_merge(struct uk_bbpalloc *b,
 				  struct chunk_head **chp, size_t ord)
+#endif
 {
 	struct chunk_head *ch = *chp;
 	struct chunk_head *buddy;
+#if CONFIG_UKPLAT_SMP_SYNC
+	size_t start_ord = ord;
+#endif
 
 	/* After successfully merging with our first buddy, we may be able to
 	 * merge again with a higher-order buddy, and so on, up to max order.
@@ -483,6 +492,9 @@ static inline size_t bbuddy_merge(struct uk_bbpalloc *b,
 			ch = buddy;
 		/* else: ch is already correct base, increase ord to merge up */
 
+#if CONFIG_UKPLAT_SMP_SYNC
+		buddies[ord - start_ord] = (uintptr_t)buddy;
+#endif
 		/* Unlink buddy from freelist & continue to next order */
 		uk_hlist_del(&buddy->link);
 		ord++;
@@ -502,25 +514,28 @@ static void bbuddy_free_chunk(struct uk_alloc *a, struct uk_bbpalloc *b,
 			      struct chunk_head *ch, size_t ord,
 			      unsigned long *flags)
 {
+	uintptr_t buddies[FREELIST_SIZE];
 	struct chunk_head *old;
 	int released = 0;
 	size_t merged;
 
 	for (;;) {
 		old = ch;
-		merged = bbuddy_merge(b, &ch, ord);
+		merged = bbuddy_merge(b, &ch, ord, buddies);
 		if (merged != ord) {
 			map_free(b, (uintptr_t)old, BBUDDY_PAGES(ord));
 			map_alloc(b, (uintptr_t)ch, BBUDDY_PAGES(merged));
 		} else if (released) {
 			break;
 		}
-		ord = merged;
-		if (!b->release || ord == 0)
+		if (!b->release || merged == 0) {
+			ord = merged;
 			break;
+		}
 		uk_smp_unlock(&b->lock, *flags);
-		b->release(a, (char *)ch + __PAGE_SIZE, BBUDDY_PAGES(ord) - 1);
+		b->release(a, ch, merged, old, ord, released, buddies);
 		*flags = uk_smp_lock(&b->lock);
+		ord = merged;
 		released = 1;
 	}
 	ch->page_order = ord;
@@ -562,10 +577,7 @@ static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
 
 #if CONFIG_UKPLAT_SMP_SYNC
 		bbuddy_free_chunk(a, b, ch, ord, &flags);
-		num_pages -= freed_pages;
-		base += freed_pages * __PAGE_SIZE;
-		continue;
-#endif
+#else
 		ord = bbuddy_merge(b, &ch, ord);
 
 		/* Populate chunk (must be done before marking free) */
@@ -579,6 +591,7 @@ static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
 		if (b->release && ord > 0)
 			b->release(a, (char *)ch + __PAGE_SIZE,
 				   BBUDDY_PAGES(ord) - 1);
+#endif
 
 		num_pages -= freed_pages;
 		base += freed_pages * __PAGE_SIZE;

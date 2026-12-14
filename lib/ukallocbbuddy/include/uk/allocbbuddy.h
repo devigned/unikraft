@@ -35,6 +35,7 @@
 #define __UKALLOCBBUDDY_H__
 
 #include <uk/alloc.h>
+#include <uk/config.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +43,22 @@ extern "C" {
 
 struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len);
 
+#if CONFIG_UKPLAT_SMP_SYNC
+#include <stddef.h>
+#include <stdint.h>
+
+/**
+ * Called, once a free merge step completes, with the merged free block
+ * (@chunk, @ord), the input block (@freed, @freed_ord) at the start of this
+ * merge pass (@freed_released non-zero if already passed through release),
+ * and the @ord - @freed_ord free buddy addresses absorbed in ascending order.
+ */
+typedef void (*uk_allocbbuddy_release_func_t)(struct uk_alloc *a,
+					       void *chunk, size_t ord,
+					       void *freed, size_t freed_ord,
+					       int freed_released,
+					       const uintptr_t *buddies);
+#else /* !CONFIG_UKPLAT_SMP_SYNC */
 /**
  * Called, once a free is done, with each free block the free made or grew
  * (merged with its free buddies) but for its first page, which holds its free
@@ -52,6 +69,7 @@ struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len);
 typedef void (*uk_allocbbuddy_release_func_t)(struct uk_alloc *a,
 					       void *base,
 					       unsigned long num_pages);
+#endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
 /**
  * Set the function called with the pages the allocator stops using

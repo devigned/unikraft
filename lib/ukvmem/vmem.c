@@ -51,6 +51,7 @@ static struct uk_vas *vmem_active_vas;
 
 /* Forward declarations */
 static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len);
+static void vmem_vma_destroy(struct uk_vma *vma);
 static void vmem_vma_unlink_and_free(struct uk_vma *vma);
 
 struct uk_vas *uk_vas_get_active(void)
@@ -95,14 +96,33 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 	return 0;
 }
 
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+static void vmem_vma_unmap_detached_unlock(struct uk_vas *vas,
+					   struct uk_list_head *list,
+					   int pt_locked);
+static void vmem_vma_destroy_list(struct uk_list_head *list);
+#endif /* CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBUKPAGING */
+
 void uk_vas_destroy(struct uk_vas *vas)
 {
 	struct uk_vma *vma, *next;
 
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+	UK_LIST_HEAD(reap);
+
+	vmem_lock(vas);
+	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
+		uk_list_del(&vma->vma_list);
+		uk_list_add_tail(&vma->vma_list, &reap);
+	}
+	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
+	vmem_vma_destroy_list(&reap);
+#else
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
 		vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
 		vmem_vma_unlink_and_free(vma);
 	}
+#endif
 
 	UK_ASSERT(uk_list_empty(&vas->vma_list));
 
@@ -608,6 +628,54 @@ static void vmem_vma_unmap_and_free_vmas(struct uk_vma *start,
 	vmem_vma_unmap_and_free(end);
 }
 
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+static void vmem_vma_detach_range(struct uk_vma *start, struct uk_vma *end,
+				  struct uk_list_head *out)
+{
+	start->vma_list.prev->next = end->vma_list.next;
+	end->vma_list.next->prev   = start->vma_list.prev;
+
+	out->next = &start->vma_list;
+	start->vma_list.prev = out;
+	out->prev = &end->vma_list;
+	end->vma_list.next = out;
+}
+
+/* Unmap detached VMAs in @list, holding vas->pt's lock across consecutive
+ * uk_vma_op_unmap entries so one shootdown covers the whole batch.  Caller
+ * enters with @pt_locked reflecting whether vmem_lock(vas) is held, and
+ * exits unlocked.
+ */
+static void vmem_vma_unmap_detached_unlock(struct uk_vas *vas,
+					   struct uk_list_head *list,
+					   int pt_locked)
+{
+	struct uk_vma *vma;
+
+	uk_list_for_each_entry(vma, list, vma_list) {
+		if (vma->ops->unmap == uk_vma_op_unmap) {
+			if (!pt_locked) {
+				uk_paging_pt_lock(vas->pt);
+				pt_locked = 1;
+			}
+		} else if (pt_locked) {
+			uk_paging_pt_unlock(vas->pt);
+			pt_locked = 0;
+		}
+		vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
+	}
+	if (pt_locked)
+		uk_paging_pt_unlock(vas->pt);
+}
+
+static void vmem_vma_destroy_list(struct uk_list_head *list)
+{
+	struct uk_vma *vma, *next;
+
+	uk_list_for_each_entry_safe(vma, next, list, vma_list)
+		vmem_vma_destroy(vma);
+}
+#else /* !CONFIG_UKPLAT_SMP_SYNC || !CONFIG_LIBUKPAGING */
 static int vmem_do_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 			 unsigned long flags)
 {
@@ -635,16 +703,39 @@ static int vmem_do_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 
 	return 0;
 }
+#endif /* !CONFIG_UKPLAT_SMP_SYNC || !CONFIG_LIBUKPAGING */
 
 int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		 unsigned long flags)
 {
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+	struct uk_vma *vma_start = __NULL, *vma_end;
+	int strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_LIST_HEAD(reap);
+	int rc;
+
+	if (unlikely(len == 0))
+		return 0;
+
+	vmem_lock(vas);
+	rc = vmem_vma_split_vmas(vas, vaddr, len, __NULL,
+				 &vma_start, &vma_end, strict);
+	if (unlikely(rc)) {
+		vmem_unlock(vas);
+		return (rc == -ENOENT && !strict) ? 0 : rc;
+	}
+	vmem_vma_detach_range(vma_start, vma_end, &reap);
+	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
+	vmem_vma_destroy_list(&reap);
+	return 0;
+#else
 	int rc;
 
 	vmem_lock(vas);
 	rc = vmem_do_unmap(vas, vaddr, len, flags);
 	vmem_unlock(vas);
 	return rc;
+#endif
 }
 
 static __vaddr_t vmem_first_fit(struct uk_vas *vas, __vaddr_t base, __sz align,
@@ -1006,9 +1097,14 @@ void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
 		uk_list_add_tail(&vma->vma_list, &owned);
 	}
 
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+	vmem_vma_unmap_detached_unlock(vas, &owned, 1);
+	vmem_vma_destroy_list(&owned);
+#else
 	uk_list_for_each_entry_safe(vma, next, &owned, vma_list)
 		vmem_vma_unmap_and_free(vma);
 	vmem_unlock(vas);
+#endif
 }
 
 int uk_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)

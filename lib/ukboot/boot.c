@@ -272,10 +272,71 @@ __vaddr_t uk_heap_release_range(void *base, unsigned long num_pages,
 {
 	struct heap_walk w = { .start = start, .end = end, .lowest = end };
 
+#if CONFIG_UKPLAT_SMP_SYNC
+	uk_vas_lock(&kernel_vas);
+#endif
 	uk_allocbbuddy_foreach_chunk(base, num_pages, heap_release_chunk, &w);
+#if CONFIG_UKPLAT_SMP_SYNC
+	uk_vas_unlock(&kernel_vas);
+#endif
 	return w.lowest;
 }
 
+#if CONFIG_UKPLAT_SMP_SYNC
+UK_CTASSERT(HEAP_RELEASE_MIN_PAGES >= 4);
+
+/* Release pages of @sub (order @sub_ord) inside merged chunk (@chunk, @size)
+ * that @sub kept before merging and (@chunk, @size) does not.
+ */
+static void heap_release_prev(__vaddr_t chunk, unsigned long size,
+			      __vaddr_t sub, size_t sub_ord,
+			      struct heap_walk *w)
+{
+	unsigned long sub_pages = 1UL << sub_ord;
+
+	if (sub_pages < HEAP_RELEASE_MIN_PAGES) {
+		heap_chunk_runs(chunk, size, sub,
+				sub + (sub_pages << UK_PAGING_PAGE_SHIFT),
+				false, heap_release_run, w);
+		return;
+	}
+	if (sub == chunk)
+		return;
+	heap_chunk_runs(chunk, size, sub,
+			sub + (3UL << UK_PAGING_PAGE_SHIFT),
+			false, heap_release_run, w);
+	for (size_t j = 2; j < sub_ord; j++) {
+		__vaddr_t p = sub + (1UL << (j + UK_PAGING_PAGE_SHIFT));
+
+		heap_chunk_runs(chunk, size, p, p + UK_PAGING_PAGE_SIZE,
+				false, heap_release_run, w);
+	}
+}
+
+static void heap_release(struct uk_alloc *a __unused, void *chunk,
+			 size_t ord, void *freed, size_t freed_ord,
+			 int freed_released, const uintptr_t *buddies)
+{
+	unsigned long size = 1UL << ord;
+	__vaddr_t c = (__vaddr_t)chunk;
+	__vaddr_t f = (__vaddr_t)freed;
+	struct heap_walk w = { .lowest = c + (size << UK_PAGING_PAGE_SHIFT) };
+
+	if (size < HEAP_RELEASE_MIN_PAGES)
+		return;
+
+	uk_vas_lock(&kernel_vas);
+	if (freed_released)
+		heap_release_prev(c, size, f, freed_ord, &w);
+	else
+		heap_chunk_runs(c, size, MAX(f, c + UK_PAGING_PAGE_SIZE),
+				f + (1UL << (freed_ord + UK_PAGING_PAGE_SHIFT)),
+				false, heap_release_run, &w);
+	for (size_t k = freed_ord; k < ord; k++)
+		heap_release_prev(c, size, buddies[k - freed_ord], k, &w);
+	uk_vas_unlock(&kernel_vas);
+}
+#else /* !CONFIG_UKPLAT_SMP_SYNC */
 /* The allocator does not use these free pages, the block at @base less one
  * page but its first (see uk_allocbbuddy_release_func_t): their frames are
  * the processes' again, but for the pages heap_release_chunk() keeps.
@@ -288,6 +349,7 @@ static void heap_release(struct uk_alloc *a __unused, void *base,
 			      (__vaddr_t)base +
 			      (num_pages << UK_PAGING_PAGE_SHIFT));
 }
+#endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
 /* Whether there are frames for @pages more heap pages: what heap_pages_left()
  * counts, the page tables mapping them and the frames ukvmem keeps for faults

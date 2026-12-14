@@ -200,6 +200,10 @@ typedef unsigned int (*uk_sched_cpu_load_func_t)
 		(struct uk_sched *s, unsigned int cpu);
 typedef unsigned int (*uk_sched_assist_ap_func_t)
 		(struct uk_sched *s, unsigned int cpu);
+#if CONFIG_UKPLAT_SMP_SYNC
+typedef bool (*uk_sched_cpu_runnable_func_t)
+		(struct uk_sched *s, unsigned int cpu);
+#endif
 
 typedef int   (*uk_sched_start_t)(struct uk_sched *s, struct uk_thread *main);
 
@@ -223,6 +227,9 @@ struct uk_sched {
 	uk_sched_idle_thread_func_t     idle_thread;
 	uk_sched_cpu_load_func_t        cpu_load;
 	uk_sched_assist_ap_func_t       assist_ap;
+#if CONFIG_UKPLAT_SMP_SYNC
+	uk_sched_cpu_runnable_func_t    cpu_runnable;
+#endif
 
 	uk_sched_start_t sched_start;
 
@@ -265,6 +272,14 @@ static inline void uk_sched_yield(void)
 	UK_ASSERT(s);
 	s->yield(s);
 }
+
+#if CONFIG_UKPLAT_SMP_SYNC
+static inline bool uk_sched_cpu_has_runnable(struct uk_sched *s,
+					     unsigned int cpu)
+{
+	return !s || !s->cpu_runnable || s->cpu_runnable(s, cpu);
+}
+#endif
 
 /* Places @t on CPU 0 */
 int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t);
