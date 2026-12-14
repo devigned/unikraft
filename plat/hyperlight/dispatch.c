@@ -165,8 +165,8 @@ static int hyperlight_dispatch_env_init(struct uk_init_ctx *ictx __unused)
 }
 uk_late_initcall(hyperlight_dispatch_env_init, 0x0);
 
-/* Postcard WireResult::Ok(WireValue::Void). */
-static const __u8 HL_VOID_RESULT[] = { 0, 8 };
+/* Postcard WireResult::Ok(Values::new()). */
+static const __u8 HL_VOID_RESULT[] = { 0, 0 };
 
 /*
  * GuestError FunctionCallResult (ErrorCode::GuestError, "the kernel could
