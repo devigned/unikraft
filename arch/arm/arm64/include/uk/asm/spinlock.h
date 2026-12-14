@@ -61,7 +61,8 @@ static inline void ukarch_spin_lock(struct __spinlock *lock)
 		"	stxr	%w0, %w2, [%1]\n"/* try to lock it */
 		"	cbnz	%w0, 2b\n"	/* jump to l2 if we failed */
 		: "=&r" (r)
-		: "r" (&lock->lock), "r" (locked));
+		: "r" (&lock->lock), "r" (locked)
+		: "memory");
 }
 
 static inline void ukarch_spin_unlock(struct __spinlock *lock)
@@ -70,7 +71,8 @@ static inline void ukarch_spin_unlock(struct __spinlock *lock)
 		"stlr	wzr, [%0]\n"		/* unlock lock */
 		"sev\n"				/* wake up any waiters */
 		:
-		: "r" (&lock->lock));
+		: "r" (&lock->lock)
+		: "memory");
 }
 
 static inline int ukarch_spin_trylock(struct __spinlock *lock)
@@ -83,7 +85,8 @@ static inline int ukarch_spin_trylock(struct __spinlock *lock)
 		"	stxr	%w0, %w2, [%1]\n"/* try to lock it */
 		"1:\n"
 		: "=&r" (r)
-		: "r" (&lock->lock), "r" (locked));
+		: "r" (&lock->lock), "r" (locked)
+		: "memory");
 
 	return !r;
 }

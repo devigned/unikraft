@@ -22,7 +22,7 @@
 #include <uk/prio.h>
 #include <uk/paging.h>
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT
 #include <uk/psci.h>
 
 extern void lcpu_start(void);
@@ -37,7 +37,7 @@ static int plat_native_lcpu_start(__u64 idx)
 
 	return uk_psci_cpu_on(cpuid, entry, idx);
 }
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT */
 
 static void plat_native_lcpu_halt(void)
 {
@@ -57,9 +57,9 @@ static void plat_native_lcpu_halt_irq(void)
 }
 
 static const struct uk_lcpu_pm_ops plat_native_pm_ops = {
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT
 	.start = plat_native_lcpu_start,
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT */
 	.halt = plat_native_lcpu_halt,
 	.halt_irq = plat_native_lcpu_halt_irq,
 };

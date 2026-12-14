@@ -27,6 +27,7 @@ SECTIONS {
 		_uk_pcpuvar_base = .;
 
 		_uk_pcpuvar_tmpl_start = .;
+		KEEP(*(.uk_pcpuvar.0))
 		KEEP(*(.uk_pcpuvar*))
 		. = ALIGN(UK_ARCH_CACHE_LINE_SIZE);
 		_uk_pcpuvar_tmpl_end = .;
@@ -62,3 +63,8 @@ SECTIONS {
 }
 
 INSERT AFTER .data
+
+#if CONFIG_PLAT_HYPERLIGHT && CONFIG_ARCH_ARM_64
+ASSERT(uk_plat_native_except_scratch == _uk_pcpuvar_base,
+       "uk_plat_native_except_scratch must sit at offset 0 of .uk_pcpuvar");
+#endif

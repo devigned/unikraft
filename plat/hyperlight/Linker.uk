@@ -5,6 +5,7 @@ endif
 ifeq (arm64,$(CONFIG_UK_ARCH))
 HYPERLIGHT_LDFLAGS-y += -Wl,--entry=_hyperlight_entry
 HYPERLIGHT_LDFLAGS-y += -Wl,-m,aarch64elf
+HYPERLIGHT_LDLIBS-y += -lgcc
 endif
 
 ##
@@ -26,6 +27,11 @@ HYPERLIGHT_LD_SCRIPT_FLAGS += $(addprefix -Wl$(comma)-T$(comma), $(HYPERLIGHT_LD
 ## The host finds the SYSCALL entry of a CPL0 SMP partition by name
 HYPERLIGHT_STRIPFLAGS-$(CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL) += \
 	-K _hyperlight_cpl0_syscall_v1
+ifeq ($(CONFIG_HYPERLIGHT_SMP)$(CONFIG_ARCH_ARM_64),yy)
+HYPERLIGHT_STRIP_MODE := --strip-debug
+else
+HYPERLIGHT_STRIP_MODE := -s
+endif
 
 ##
 ## Link the debug image (unstripped ELF)
@@ -58,7 +64,7 @@ endif
 ##
 $(HYPERLIGHT_IMAGE): $(HYPERLIGHT_IMAGE).dbg
 	$(call build_cmd,SCSTRIP,,$@,\
-		$(STRIP) -s \
+		$(STRIP) $(HYPERLIGHT_STRIP_MODE) \
 			$(SECT_STRIP_FLAGS) $(SECT_STRIP_FLAGS-y) \
 			$(HYPERLIGHT_STRIPFLAGS) $(HYPERLIGHT_STRIPFLAGS-y) \
 			$< -o $@ 2>&1 | \

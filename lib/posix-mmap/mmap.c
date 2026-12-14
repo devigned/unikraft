@@ -65,7 +65,9 @@ static inline unsigned long prot_to_attr(int prot)
  * their files; under SMP the file VMAs it would need are refused.
  */
 #define MMAP_PRIVATE_COPY (CONFIG_UKPLAT_SMP_SYNC &&			\
-			   CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL &&	\
+			   (CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL ||	\
+			    (CONFIG_ARCH_ARM_64 &&			\
+			     CONFIG_HYPERLIGHT_SMP)) &&			\
 			   CONFIG_LIBPOSIX_FDTAB && CONFIG_LIBPOSIX_FDIO)
 
 #if MMAP_PRIVATE_COPY
@@ -89,10 +91,14 @@ static inline unsigned long prot_to_attr(int prot)
 /* Pages the host or boot code mapped have no VMA, so a map there succeeds,
  * WILLNEED skips their present PTEs and the copy would land on them: the
  * identity-mapped image, PEB and initrd (below the heap) and the scratch
- * alias (upper canonical half). A caller's address must stay between the
- * VMA base and the top of the lower half (x86-64, 4-level).
+ * alias (upper canonical half on x86-64; top of TTBR0 on arm64).
  */
+#if CONFIG_ARCH_ARM_64 && CONFIG_HYPERLIGHT_SMP
+extern __vaddr_t hyperlight_mmap_vaddr_top(void);
+#define MMAP_COPY_VADDR_TOP	hyperlight_mmap_vaddr_top()
+#else
 #define MMAP_COPY_VADDR_TOP	0x0000800000000000UL
+#endif
 
 static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				int fd, off_t offset);

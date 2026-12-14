@@ -12,7 +12,13 @@
 static int keep, drop;
 
 /* The loader supplies an aligned program-entry stack, not a C call frame. */
-static void __attribute__((force_align_arg_pointer, noreturn)) image(void)
+#if defined(__x86_64__)
+#define ENTRY_ATTR __attribute__((force_align_arg_pointer, noreturn))
+#else
+#define ENTRY_ATTR __attribute__((noreturn))
+#endif
+
+static void ENTRY_ATTR image(void)
 {
 	if (fcntl(keep, F_GETFD) || fcntl(drop, F_GETFD) != -1 || errno != EBADF)
 		_exit(1);

@@ -22,6 +22,16 @@
 .extern uk_plat_native_except_stack_base
 .extern _uk_pcpuvar_base
 
+#if CONFIG_PLAT_HYPERLIGHT
+.section .uk_pcpuvar.0, "aw"
+.balign 16
+.globl uk_plat_native_except_scratch
+uk_plat_native_except_scratch:
+	.quad	0
+	.quad	0
+.previous
+#endif
+
 .macro EXCHANGE_SP_WITH_X0
 	add sp, sp, x0	// new_sp = sp + x0
 	sub x0, sp, x0	// new_x0 = new_sp - x0 = sp + x0 - x0 = sp
@@ -62,6 +72,17 @@
 .endm
 
 .macro SAVE_REGS, except_type
+#if CONFIG_PLAT_HYPERLIGHT
+	/* Hyperlight keeps the vCPU index in TPIDRRO_EL0.  Save x0 via
+	 * SP_EL0 into per-CPU scratch slots [TPIDR_EL1, #0..15] while
+	 * interrupts remain masked on exception entry.
+	 */
+	msr	sp_el0, x0
+	mrs	x0, tpidr_el1
+	str	x1, [x0, #8]
+	mrs	x1, sp_el0
+	str	x1, [x0, #0]
+#else
 	/* Use TPIDRRO_EL0 and SP_EL0 to save x0 and x1, as we can't
 	 * assume that there is space for temporary register storage
 	 * in the application's stack.
@@ -73,6 +94,7 @@
 	 */
 	msr     tpidrro_el0, x0
 	msr     sp_el0, x1
+#endif
 
 	uk_pcpuvar_arm64_ldr	x0, UK_PLAT_NATIVE_EXCEPT_SWITCH_STACK_SYM, x1
 	cbz			x0, 0f
@@ -195,8 +217,13 @@
 	sub	sp, sp, #UK_PLAT_NATIVE_REGS_SIZE
 3:
 	/* Restore x0, x1 */
+#if CONFIG_PLAT_HYPERLIGHT
+	mrs	x0, tpidr_el1
+	ldp	x0, x1, [x0]
+#else
 	mrs     x0, tpidrro_el0
 	mrs     x1, sp_el0
+#endif
 
 	/* Save general purpose registers */
 	stp	x0, x1, [sp, #16 * 0]

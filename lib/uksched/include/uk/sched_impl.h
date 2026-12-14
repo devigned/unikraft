@@ -146,7 +146,7 @@ void uk_sched_thread_switch(struct uk_thread *next)
 	ukarch_ctx_switch(&prev->ctx, &next->ctx);
 }
 
-#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_ARCH_X86_64
+#if CONFIG_UKPLAT_SMP_SYNC && (CONFIG_ARCH_X86_64 || CONFIG_ARCH_ARM_64)
 void uk_sched_ctx_switch_release(struct ukarch_ctx *prev,
 				 struct ukarch_ctx *next, __u32 *prev_oncpu);
 #endif
@@ -165,7 +165,7 @@ void uk_sched_thread_switch_release(struct uk_thread *prev,
 	prev->tlsp = uk_lcpu_tlsp_get();
 	uk_lcpu_tlsp_set(next->tlsp);
 	uk_lcpu_set_auxsp(next->auxsp);
-#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_ARCH_X86_64
+#if CONFIG_UKPLAT_SMP_SYNC && (CONFIG_ARCH_X86_64 || CONFIG_ARCH_ARM_64)
 	uk_sched_ctx_switch_release(&prev->ctx, &next->ctx, &prev->oncpu);
 #else
 	/* One CPU: nobody else looks at oncpu while this one switches */

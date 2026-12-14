@@ -89,14 +89,22 @@ static inline __u64 ns_to_cnt(__u64 ns)
 
 __nsec ukplat_monotonic_clock(void)
 {
-	__nsec now;
+	__nsec now, prev;
 
 	if (unlikely(!cnt_freq))
 		return 0;
 
-	now = cnt_to_ns(cnt_read() - cnt_start);
-	mono_last = now;
-	return now;
+	now = cnt_to_ns(cnt_read() - __atomic_load_n(&cnt_start,
+						     __ATOMIC_RELAXED));
+	prev = __atomic_load_n(&mono_last, __ATOMIC_RELAXED);
+	for (;;) {
+		if (now <= prev)
+			return prev;
+		if (__atomic_compare_exchange_n(&mono_last, &prev, now, 1,
+						__ATOMIC_RELAXED,
+						__ATOMIC_RELAXED))
+			return now;
+	}
 }
 
 __nsec ukplat_wall_clock(void)
@@ -106,15 +114,19 @@ __nsec ukplat_wall_clock(void)
 
 void hyperlight_time_restore(void)
 {
+	__nsec last;
+
 	if (!cnt_freq)
 		return;
+	last = __atomic_load_n(&mono_last, __ATOMIC_RELAXED);
 	cnt_start_kept = cnt_start;
 	cnt_reanchored = 1;
-	cnt_start = cnt_read() - ns_to_cnt(mono_last);
+	cnt_start = cnt_read() - ns_to_cnt(last);
 }
 
 void hyperlight_time_continue(int restored)
 {
+	__nsec last;
 	__u64 cnt;
 
 	if (!cnt_reanchored)
@@ -126,9 +138,10 @@ void hyperlight_time_continue(int restored)
 	if (restored)
 		return;
 	/* Not behind the last reading, the re-anchored clock's included */
+	last = __atomic_load_n(&mono_last, __ATOMIC_RELAXED);
 	cnt = cnt_read();
 	if (cnt >= cnt_start_kept &&
-	    cnt - cnt_start_kept >= ns_to_cnt(mono_last))
+	    cnt - cnt_start_kept >= ns_to_cnt(last))
 		cnt_start = cnt_start_kept;
 }
 

@@ -30,6 +30,9 @@
 #include <uk/sched.h>
 #include <uk/wait.h>
 #endif
+#if CONFIG_HYPERLIGHT_SMP_TEST
+#include <hyperlight/smp.h>
+#endif
 #include <hyperlight/dispatch.h>
 #include <hyperlight/hcall.h>
 #include <hyperlight/outb.h>
@@ -94,12 +97,25 @@ static void __noreturn hyperlight_halt_to_host(__u64 value)
 	);
 #elif defined(__aarch64__)
 	extern __u64 hl_halt_tpidr_el0;	/* arm/entry64.S */
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	/* The host retains an image-backed stack for the next dispatch.
+	 * The yield thread or the shutdown worker may be on a heap stack.
+	 * Dispatch installs its own scratch stack before its first push.
+	 */
+	static __u8 entry_stack[4096] __align(16);
+#endif
 
 	__asm__ volatile(
 		"mrs x9, tpidr_el0\n\t"
 		"str x9, [%2]\n\t"
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+		"msr daifset, #0xf\n\t"
+		"mov x9, %3\n\t"
+		"mov sp, x9\n\t"
+#else
 		"mov x9, sp\n\t"
 		"and x9, x9, #~0xf\n\t"
+#endif
 		"msr sp_el0, x9\n\t"
 		"msr spsel, #0\n\t"
 		"mov x0, %0\n\t"
@@ -108,6 +124,9 @@ static void __noreturn hyperlight_halt_to_host(__u64 value)
 		: : "r"(value),
 		    "r"(HL_IO_PAGE_GVA + 8 * HYPERLIGHT_PORT_HALT),
 		    "r"(&hl_halt_tpidr_el0)
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+		  , "r"(entry_stack + sizeof(entry_stack))
+#endif
 		: "x0", "x9", "memory"
 	);
 #endif
@@ -285,9 +304,14 @@ static int hyperlight_crash(void)
 	/* An AP that crashes stops here; the test's BSP times out and
 	 * prints the AP's report.
 	 */
-	if (ukplat_smp_idx() != 0)
+	if (ukplat_smp_idx() != 0) {
+#if defined(__x86_64__)
 		for (;;)
 			__asm__ __volatile__("cli; hlt");
+#elif defined(__aarch64__)
+		hl_smp_park(0);
+#endif
+	}
 #endif /* CONFIG_HYPERLIGHT_SMP_TEST */
 	hyperlight_out32(102, 0x0000FF01);
 	__builtin_unreachable();
