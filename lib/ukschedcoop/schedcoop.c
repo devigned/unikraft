@@ -45,14 +45,6 @@ static inline struct schedcoop_cpu *schedcoop_cpu(struct schedcoop *c,
 	return &c->cpu[cpu];
 }
 
-static void rq_del(struct schedcoop_cpu *q, struct uk_thread *t)
-{
-	if (uk_thread_flags(t) & UK_THREADF_INRQ) {
-		UK_TAILQ_REMOVE(&q->run_queue, t, queue);
-		uk_thread_flags_clear(t, UK_THREADF_INRQ);
-	}
-}
-
 static void sq_del(struct schedcoop_cpu *q, struct uk_thread *t)
 {
 	if (uk_thread_flags(t) & UK_THREADF_INSQ) {
@@ -60,6 +52,73 @@ static void sq_del(struct schedcoop_cpu *q, struct uk_thread *t)
 		uk_thread_flags_clear(t, UK_THREADF_INSQ);
 	}
 }
+
+#if CONFIG_UKPLAT_SMP_SYNC
+static unsigned int ap_hold[UK_SCHED_NCPU];
+static unsigned int assist_rr;
+
+static unsigned int schedcoop_cpu_load(struct uk_sched *s, unsigned int cpu)
+{
+	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), cpu);
+
+	return __atomic_load_n(&q->active_nonidle, __ATOMIC_RELAXED) +
+	       __atomic_load_n(&q->rq_len, __ATOMIC_RELAXED);
+}
+
+/*
+ * With @cpu locked: if @cpu has at least one unpinned thread waiting
+ * behind another runnable/running thread, pick at most one parked AP to
+ * kick outside the lock so it wakes and steals the backlog.
+ */
+static unsigned int schedcoop_assist_ap(struct uk_sched *s, unsigned int cpu)
+{
+	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), cpu);
+	unsigned int count = ukplat_smp_count();
+	unsigned int base;
+
+	if (count < 2 || !q->rq_stealable ||
+	    q->active_nonidle + q->rq_len < 2)
+		return 0;
+	base = __atomic_fetch_add(&assist_rr, 1, __ATOMIC_RELAXED);
+	for (unsigned int k = 0; k + 1 < count; k++) {
+		unsigned int ap = 1 + ((base + k) % (count - 1));
+
+		if (ap == cpu || !uk_sched_cpu_is_ready(ap))
+			continue;
+		if (__atomic_load_n(&uk_sched_cpu_parked[ap],
+				    __ATOMIC_SEQ_CST) &&
+		    !__atomic_load_n(&ap_hold[ap], __ATOMIC_RELAXED))
+			return ap;
+	}
+	return 0;
+}
+
+static unsigned int schedcoop_find_victim(struct schedcoop *c,
+					  unsigned int cpu)
+{
+	unsigned int count = ukplat_smp_count();
+	unsigned int best_v = ~0U, best_load = 1;
+
+	for (unsigned int k = 0; k + 1 < count; k++) {
+		unsigned int v = (cpu + 1 + k) % count;
+		struct schedcoop_cpu *qv;
+		unsigned int load;
+
+		if (!uk_sched_cpu_is_ready(v))
+			continue;
+		qv = &c->cpu[v];
+		if (!__atomic_load_n(&qv->rq_stealable, __ATOMIC_SEQ_CST))
+			continue;
+		load = __atomic_load_n(&qv->rq_len, __ATOMIC_RELAXED) +
+		       __atomic_load_n(&qv->active_nonidle, __ATOMIC_RELAXED);
+		if (load > best_load) {
+			best_load = load;
+			best_v = v;
+		}
+	}
+	return best_v;
+}
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 
 /*
  * Wake sleepers whose time has come; return the earliest time still to
@@ -92,6 +151,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 	struct schedcoop_cpu *q = schedcoop_cpu(c, cpu);
 	struct uk_thread *prev, *next;
 	__snsec now, min_wakeup_time;
+	unsigned int assist = 0;
 	unsigned long flags;
 	int keep;
 
@@ -120,25 +180,123 @@ static void schedcoop_schedule(struct uk_sched *s)
 		UK_ASSERT(next != prev);
 		UK_ASSERT(uk_thread_is_runnable(next));
 		UK_ASSERT(!uk_thread_is_exited(next));
-		rq_del(q, next);
+		schedcoop_rq_del(q, next);
 
 		/* Put previous thread on the end of the list */
 		if (keep) {
-			UK_TAILQ_INSERT_TAIL(&q->run_queue, prev, queue);
-			uk_thread_flags_set(prev, UK_THREADF_INRQ);
+			schedcoop_rq_add(q, prev);
+#if CONFIG_UKPLAT_SMP_SYNC
+			assist = schedcoop_assist_ap(s, cpu);
+#endif
 		}
-	} else if (keep || (prev == q->idle && uk_thread_is_runnable(prev))) {
+	} else if (keep) {
 		next = prev;
 	} else {
+#if CONFIG_UKPLAT_SMP_SYNC
+		if (!(cpu && __atomic_load_n(&ap_hold[cpu], __ATOMIC_RELAXED))) {
+			unsigned int v = schedcoop_find_victim(c, cpu);
+
+			if (v != ~0U) {
+				unsigned int lo = MIN(cpu, v), hi = MAX(cpu, v);
+				struct schedcoop_cpu *qv = schedcoop_cpu(c, v);
+				unsigned long flags_lo, flags_hi;
+
+				uk_sched_cpu_unlock(cpu, flags);
+				flags_lo = uk_sched_cpu_lock(lo);
+				flags_hi = uk_sched_cpu_lock(hi);
+
+				now = ukplat_monotonic_clock();
+				min_wakeup_time = schedcoop_wake_expired(c, q,
+									 now);
+				keep = prev != q->idle &&
+				       uk_thread_is_runnable(prev) &&
+				       !uk_thread_is_stopped(prev);
+				next = UK_TAILQ_FIRST(&q->run_queue);
+				if (next) {
+					UK_ASSERT(next != prev);
+					UK_ASSERT(uk_thread_is_runnable(next));
+					UK_ASSERT(!uk_thread_is_exited(next));
+					schedcoop_rq_del(q, next);
+					if (keep) {
+						schedcoop_rq_add(q, prev);
+						assist = schedcoop_assist_ap(
+							s, cpu);
+					}
+				} else if (keep) {
+					next = prev;
+				} else if (!(cpu && ap_hold[cpu]) &&
+					   qv->rq_stealable > 0 &&
+					   qv->rq_len + qv->active_nonidle > 1) {
+					struct uk_thread *t;
+
+					UK_TAILQ_FOREACH(t, &qv->run_queue,
+							 queue) {
+						if (uk_thread_is_pinned(t) ||
+						    (uk_thread_flags(t) &
+						     UK_THREADF_INSQ))
+							continue;
+						if (!uk_thread_is_runnable(t) ||
+						    uk_thread_is_stopped(t) ||
+						    uk_thread_is_exited(t))
+							continue;
+						if (__atomic_load_n(&t->oncpu,
+							__ATOMIC_ACQUIRE) ||
+						    schedcoop_is_current(t))
+							continue;
+						schedcoop_rq_del(qv, t);
+						uk_sched_migrate_thread_cpu(
+							t, v, cpu);
+						next = t;
+						break;
+					}
+				}
+
+				if (!next) {
+					q->idle_return_time = min_wakeup_time;
+					if (prev == q->idle &&
+					    uk_thread_is_runnable(prev)) {
+						next = prev;
+					} else {
+						next = q->idle;
+						uk_sched_stats_idle_count_incr(
+							s);
+					}
+				}
+				__atomic_store_n(&q->active_nonidle,
+						 next != q->idle,
+						 __ATOMIC_RELAXED);
+				if (next != q->idle)
+					q->dispatch_seq++;
+				if (next != prev) {
+					uk_pcpuvar_current_set(
+						__uk_sched_thread_current,
+						next);
+					next->oncpu = 1;
+				}
+				uk_sched_stats_sched_count_incr(s);
+				uk_sched_cpu_unlock(hi, flags_hi);
+				uk_sched_cpu_unlock(lo, flags_lo);
+				goto switch_out;
+			}
+		}
+#endif
 		/*
 		 * Schedule idle thread that will halt the CPU
 		 * We select the idle thread only if we do not have anything
 		 * else to execute
 		 */
 		q->idle_return_time = min_wakeup_time;
-		next = q->idle;
-		uk_sched_stats_idle_count_incr(s);
+		if (prev == q->idle && uk_thread_is_runnable(prev)) {
+			next = prev;
+		} else {
+			next = q->idle;
+			uk_sched_stats_idle_count_incr(s);
+		}
 	}
+
+	__atomic_store_n(&q->active_nonidle, next != q->idle, __ATOMIC_RELAXED);
+	if (next != q->idle)
+		q->dispatch_seq++;
 
 	/* From here a wake of prev, from any CPU, queues it: this CPU takes
 	 * it from its queue only after it has left prev's stack.
@@ -152,6 +310,13 @@ static void schedcoop_schedule(struct uk_sched *s)
 
 	uk_sched_cpu_unlock(cpu, flags);
 
+#if CONFIG_UKPLAT_SMP_SYNC
+switch_out:
+	if (assist)
+		ukplat_smp_kick(assist);
+#else
+	(void)assist;
+#endif
 	/* Interrupting the switch is equivalent to having the next thread
 	 * interrupted at the return instruction. And therefore at safe point.
 	 */
@@ -162,11 +327,11 @@ static void schedcoop_schedule(struct uk_sched *s)
 	}
 
 #if CONFIG_UKPLAT_SMP_SYNC
-	/* Back on this CPU: collect what exited here, as idle would.  A
-	 * CPU whose queue never empties would otherwise keep its exited
-	 * threads, and their joiners waiting, for ever.  A peek that misses
-	 * a concurrent exit is caught on the next pass.
+	/* Reload CPU index after resuming: an unpinned thread may have
+	 * been stolen onto another CPU while off-stack.
 	 */
+	cpu = uk_sched_cpu_idx();
+	q = schedcoop_cpu(c, cpu);
 	if (prev != q->idle && !uk_thread_is_stopped(prev) &&
 	    __atomic_load_n(&UK_TAILQ_FIRST(&s->exited_threads[cpu]),
 			    __ATOMIC_RELAXED))
@@ -183,23 +348,23 @@ static void schedcoop_yield(struct uk_sched *s)
 /* The four below: with t's home CPU locked */
 static int schedcoop_thread_add(struct uk_sched *s, struct uk_thread *t)
 {
-	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), t->cpu);
+	unsigned int cpu = __atomic_load_n(&t->cpu, __ATOMIC_RELAXED);
+	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), cpu);
 
 	UK_ASSERT(t);
 	UK_ASSERT(!uk_thread_is_exited(t));
 
 	/* Add to run queue if runnable */
-	if (uk_thread_is_runnable(t)) {
-		UK_TAILQ_INSERT_TAIL(&q->run_queue, t, queue);
-		uk_thread_flags_set(t, UK_THREADF_INRQ);
-	}
+	if (uk_thread_is_runnable(t))
+		schedcoop_rq_add(q, t);
 
 	return 0;
 }
 
 static void schedcoop_thread_remove(struct uk_sched *s, struct uk_thread *t)
 {
-	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), t->cpu);
+	unsigned int cpu = __atomic_load_n(&t->cpu, __ATOMIC_RELAXED);
+	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), cpu);
 
 	/* A runnable thread sits on the run queue; a blocked one with a
 	 * wake-up time sits on the sleep queue (schedcoop_thread_blocked),
@@ -208,17 +373,18 @@ static void schedcoop_thread_remove(struct uk_sched *s, struct uk_thread *t)
 	 * process exiting while another of its threads sleeps in
 	 * nanosleep(2) ended with the scheduler switching to a dead thread.
 	 */
-	rq_del(q, t);
+	schedcoop_rq_del(q, t);
 	sq_del(q, t);
 }
 
 static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
 {
-	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), t->cpu);
+	unsigned int cpu = __atomic_load_n(&t->cpu, __ATOMIC_RELAXED);
+	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), cpu);
 
 	UK_ASSERT(uk_lcpu_irqs_disabled());
 
-	rq_del(q, t);
+	schedcoop_rq_del(q, t);
 	if (t->wakeup_time > 0 && !uk_thread_is_stopped(t) &&
 	    !(uk_thread_flags(t) & UK_THREADF_INSQ)) {
 		UK_TAILQ_INSERT_TAIL(&q->sleep_queue, t, queue);
@@ -266,6 +432,22 @@ static __noreturn void idle_thread_fn(void *argp)
 
 			continue;
 		}
+#if CONFIG_UKPLAT_SMP_SYNC
+		if (schedcoop_find_victim(c, 0) != ~0U) {
+			unsigned int seq = q->dispatch_seq;
+
+			uk_lcpu_restore_irqf(flags);
+			schedcoop_yield(&c->sched);
+			if (q->dispatch_seq != seq)
+				continue;
+			flags = uk_lcpu_save_irqf();
+			if (UK_TAILQ_FIRST(&q->run_queue)) {
+				uk_lcpu_restore_irqf(flags);
+				schedcoop_yield(&c->sched);
+				continue;
+			}
+		}
+#endif
 
 		/* Read return time set by last schedule operation */
 		wake_up_time = (volatile __nsec) q->idle_return_time;
@@ -294,8 +476,6 @@ static __noreturn void idle_thread_fn(void *argp)
 }
 
 #if CONFIG_UKPLAT_SMP_SYNC
-static unsigned int ap_hold[UK_SCHED_NCPU];
-
 static void release_idle(struct schedcoop *c, int reentry)
 {
 	for (unsigned int i = 1; i < ukplat_smp_count(); i++) {
@@ -306,7 +486,7 @@ static void release_idle(struct schedcoop *c, int reentry)
 				(UK_TAILQ_FIRST(&q->run_queue) != NULL ||
 				 q->idle_return_time != 0));
 
-		ap_hold[i] = 0;
+		__atomic_store_n(&ap_hold[i], 0, __ATOMIC_RELAXED);
 		uk_sched_cpu_unlock(i, flags);
 		if (sleeping)
 			ukplat_smp_kick(i);
@@ -336,7 +516,7 @@ int uk_schedcoop_hold_idle(struct uk_sched *s, __nsec *deadline)
 		int parked = uk_sched_cpu_parked[i];
 
 		if (parked)
-			ap_hold[i] = 1;
+			__atomic_store_n(&ap_hold[i], 1, __ATOMIC_RELAXED);
 		uk_sched_cpu_unlock(i, flags);
 		if (!parked)
 			goto retry;
@@ -394,10 +574,34 @@ static __noreturn void ap_idle_thread_fn(void *argp)
 		q->idle_return_time = until;
 		uk_sched_cpu_unlock(cpu, flags);
 
+		if (!__atomic_load_n(&ap_hold[cpu], __ATOMIC_RELAXED) &&
+		    schedcoop_find_victim(c, cpu) != ~0U) {
+			flags = uk_sched_cpu_lock(cpu);
+			if (!ap_hold[cpu]) {
+				unsigned int seq = q->dispatch_seq;
+
+				__atomic_store_n(&uk_sched_cpu_parked[cpu], 0,
+						 __ATOMIC_SEQ_CST);
+				uk_sched_cpu_unlock(cpu, flags);
+				schedcoop_yield(&c->sched);
+				if (q->dispatch_seq != seq)
+					continue;
+				flags = uk_sched_cpu_lock(cpu);
+				if (UK_TAILQ_FIRST(&q->run_queue)) {
+					uk_sched_cpu_unlock(cpu, flags);
+					schedcoop_yield(&c->sched);
+					continue;
+				}
+				__atomic_store_n(&uk_sched_cpu_parked[cpu], 1,
+						 __ATOMIC_SEQ_CST);
+			}
+			uk_sched_cpu_unlock(cpu, flags);
+		}
+
 		ukplat_smp_idle(until);
 		flags = uk_sched_cpu_lock(cpu);
 		while (ap_hold[cpu]) {
-			ap_hold[cpu] = 2;
+			__atomic_store_n(&ap_hold[cpu], 2, __ATOMIC_RELAXED);
 			uk_sched_cpu_unlock(cpu, flags);
 			ukplat_smp_idle(0);
 			flags = uk_sched_cpu_lock(cpu);
@@ -405,6 +609,9 @@ static __noreturn void ap_idle_thread_fn(void *argp)
 		__atomic_store_n(&uk_sched_cpu_parked[cpu], 0,
 				 __ATOMIC_SEQ_CST);
 		uk_sched_cpu_unlock(cpu, flags);
+
+		if (schedcoop_find_victim(c, cpu) != ~0U)
+			schedcoop_yield(&c->sched);
 	}
 }
 
@@ -430,6 +637,7 @@ struct uk_thread *uk_schedcoop_idle_create(struct uk_sched *s,
 		return NULL;
 	t->sched = s;
 	t->cpu = cpu;
+	uk_thread_pin(t);
 	uk_thread_set_runnable(t);
 	q->ts_prev_switch = ukplat_monotonic_clock();
 	q->idle = t;
@@ -452,6 +660,7 @@ static int schedcoop_start(struct uk_sched *s,
 	 * as the start time for the first time slice.
 	 */
 	c->cpu[0].ts_prev_switch = ukplat_monotonic_clock();
+	__atomic_store_n(&c->cpu[0].active_nonidle, 1, __ATOMIC_RELAXED);
 
 	/* NOTE: We do not put `main_thread` into the thread list.
 	 *       Current running threads will be added as soon as
@@ -506,6 +715,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 		goto err_free_c;
 
 	c->idle.sched = &c->sched;
+	uk_thread_pin(&c->idle);
 	c->cpu[0].idle = &c->idle;
 
 	uk_sched_init(&c->sched,
@@ -518,6 +728,10 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 			schedcoop_thread_woken_isr,
 			schedcoop_idle_thread,
 			a, sa, auxsa, tls_a);
+#if CONFIG_UKPLAT_SMP_SYNC
+	c->sched.cpu_load = schedcoop_cpu_load;
+	c->sched.assist_ap = schedcoop_assist_ap;
+#endif
 
 	/* Add idle thread to the scheduler's thread list */
 	UK_TAILQ_INSERT_TAIL(&c->sched.thread_list, &c->idle, thread_list);

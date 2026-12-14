@@ -14,7 +14,7 @@ enum { LAPS = 64, MAX_CPUS = 8 };
 
 struct endpoint {
 	int queue[2];
-	unsigned cpu;
+	unsigned cpus;
 	unsigned moved[2], woke[2], received[2];
 	int error;
 };
@@ -70,8 +70,14 @@ static void *run(void *arg)
 {
 	struct endpoint *p = arg;
 	unsigned i = p - peers;
+	unsigned c = ukplat_smp_idx();
 
-	p->cpu = ukplat_smp_idx();
+	if (c >= count) {
+		p->error = EXDEV;
+		__atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+		return NULL;
+	}
+	p->cpus |= 1U << c;
 	for (unsigned lap = 0; lap < 2 * LAPS; lap++) {
 		unsigned d = lap % 2;
 		struct endpoint *next = &peers[(i + (d ? count - 1 : 1)) % count];
@@ -89,10 +95,12 @@ static void *run(void *arg)
 			break;
 		if (!i && (p->error = receive_token(p, d)))
 			break;
-		if (ukplat_smp_idx() != p->cpu) {
+		c = ukplat_smp_idx();
+		if (c >= count) {
 			p->error = EXDEV;
 			break;
 		}
+		p->cpus |= 1U << c;
 	}
 	if (p->error)
 		__atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
@@ -102,12 +110,13 @@ static void *run(void *arg)
 int main(void)
 {
 	pthread_t workers[MAX_CPUS];
-	unsigned started = 0, joined = 0, mask = 0;
+	unsigned started = 0, joined = 0, mask = 0, all;
 	int rc, failed = 0;
 
 	count = ukplat_smp_count();
 	if (count < 2 || count > MAX_CPUS)
 		return 1;
+	all = (1U << count) - 1U;
 	for (; started < count; started++) {
 		rc = pthread_create(&workers[started], NULL, run, &peers[started]);
 		if (rc) {
@@ -126,11 +135,12 @@ int main(void)
 			continue;
 		}
 		joined++;
-		if (p->cpu >= count || (mask & (1U << p->cpu)))
+		if (!p->cpus || (p->cpus & ~all))
 			failed = 1;
 		else
-			mask |= 1U << p->cpu;
-		printf("futexping: worker %u cpu %u error %d", i, p->cpu, p->error);
+			mask |= p->cpus;
+		printf("futexping: worker %u cpus=%#x error %d",
+		       i, p->cpus, p->error);
 		for (unsigned d = 0; d < 2; d++) {
 			printf(" %s=%u/%u/%u", d ? "reverse" : "forward",
 			       p->moved[d], p->woke[d], p->received[d]);
@@ -141,7 +151,7 @@ int main(void)
 		putchar('\n');
 	}
 	printf("futexping: cpus=%u mask=%#x joined=%u\n", count, mask, joined);
-	if (joined != count || failed)
+	if (joined != count || mask != all || failed)
 		return 1;
 	puts("smptest: PASS");
 	return 0;

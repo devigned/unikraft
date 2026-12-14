@@ -475,14 +475,14 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		    t, t->name ? child->name : "<unnamed>",
 		    child, child->name ? child->name : "<unnamed>", ret);
 
-	/* Threads of a process spread over the CPUs, in turn; they stay
-	 * where they start.  Any other child starts on its parent's CPU,
-	 * where it cannot run before the parent yields: a vfork() parent,
-	 * thread or not, blocks first.  clone_setup_child_ctx() reads the
-	 * choice.
+	/* Threads of a process start on the least-loaded ready CPU and
+	 * remain eligible for idle-CPU work stealing unless pinned.  A
+	 * vfork() child starts pinned on its parent's CPU while borrowing
+	 * the parent's stack; execve() unpins it once on its own stack.
 	 */
 	child->cpu = ((cl_args->flags & (CLONE_THREAD | CLONE_VFORK))
-		      == CLONE_THREAD) ? uk_sched_cpu_next() : t->cpu;
+		      == CLONE_THREAD) ? uk_sched_cpu_next() :
+		     __atomic_load_n(&t->cpu, __ATOMIC_RELAXED);
 	clone_setup_child_ctx(execenv, child, (__uptr)stack, utlsp);
 
 	/* Update user parameters before the child can run, on another CPU
@@ -497,6 +497,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	if (flags & CLONE_VFORK) {
 		unsigned long irqf = uk_smp_lock(&tid_lock);
 
+		uk_thread_pin(child);
 		pthread = uk_pthread_current();
 		pthread->vfork_child = uk_thread_uktls_var(child, pthread_self);
 		pthread->state = POSIX_THREAD_BLOCKED_VFORK;

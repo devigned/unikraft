@@ -54,9 +54,9 @@ struct uk_sched;
 
 /*
  * CPUs the scheduler runs threads on.  With UKPLAT_SMP_SYNC every CPU
- * has its own run queue, guarded by its own lock; a thread stays on the
- * CPU it was placed on (uk_thread.cpu).  Otherwise there is one CPU and
- * the "lock" only disables interrupts.
+ * has its own run queue, guarded by its own lock; an idle CPU may steal
+ * an unpinned, off-stack runnable thread in ascending CPU lock order.
+ * Otherwise there is one CPU and the "lock" only disables interrupts.
  */
 #if CONFIG_UKPLAT_SMP_SYNC
 #define UK_SCHED_NCPU	CONFIG_UKPLAT_CPU_MAXCOUNT
@@ -81,8 +81,10 @@ extern uk_smp_lock_t uk_sched_list_lock;
 
 /*
  * Lock CPU @cpu's run queue, with interrupts off.  Lock order: a wait
- * queue, futex or other subsystem lock, then one run-queue lock.  Never
- * two run-queue locks at once; never allocate or free under one.
+ * queue, futex or other subsystem lock, then one run-queue lock; idle
+ * work stealing takes two run-queue locks in strictly ascending CPU
+ * order with no outer subsystem lock held.  Never allocate or free
+ * under a run-queue lock.
  */
 static inline unsigned long uk_sched_cpu_lock(unsigned int cpu __maybe_unused)
 {
@@ -100,6 +102,31 @@ static inline void uk_sched_cpu_unlock(unsigned int cpu __maybe_unused,
 	uk_smp_unlock(&uk_sched_rq_lock[cpu], flags);
 #else
 	uk_lcpu_restore_irqf(flags);
+#endif
+}
+
+/*
+ * Lock @t's current home CPU run queue, retrying if an idle peer stole
+ * @t onto another CPU before the lock was acquired.
+ */
+static inline unsigned long uk_sched_thread_lock(struct uk_thread *t,
+						 unsigned int *cpu_out)
+{
+#if CONFIG_UKPLAT_SMP_SYNC
+	for (;;) {
+		unsigned int cpu = __atomic_load_n(&t->cpu, __ATOMIC_ACQUIRE);
+		unsigned long flags = uk_sched_cpu_lock(cpu);
+
+		if (likely(__atomic_load_n(&t->cpu, __ATOMIC_RELAXED) == cpu)) {
+			*cpu_out = cpu;
+			return flags;
+		}
+		uk_sched_cpu_unlock(cpu, flags);
+	}
+#else
+	(void)t;
+	*cpu_out = 0;
+	return uk_sched_cpu_lock(0);
 #endif
 }
 
@@ -169,6 +196,10 @@ typedef void  (*uk_sched_thread_woken_func_t)
 
 typedef const struct uk_thread * (*uk_sched_idle_thread_func_t)
 		(struct uk_sched *s, unsigned int proc_id);
+typedef unsigned int (*uk_sched_cpu_load_func_t)
+		(struct uk_sched *s, unsigned int cpu);
+typedef unsigned int (*uk_sched_assist_ap_func_t)
+		(struct uk_sched *s, unsigned int cpu);
 
 typedef int   (*uk_sched_start_t)(struct uk_sched *s, struct uk_thread *main);
 
@@ -190,6 +221,8 @@ struct uk_sched {
 	uk_sched_thread_woken_func_t    thread_woken;
 	uk_sched_thread_woken_func_t    thread_woken_isr;
 	uk_sched_idle_thread_func_t     idle_thread;
+	uk_sched_cpu_load_func_t        cpu_load;
+	uk_sched_assist_ap_func_t       assist_ap;
 
 	uk_sched_start_t sched_start;
 
