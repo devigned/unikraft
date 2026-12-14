@@ -365,10 +365,19 @@ static __u64 hl_reply_cap;
 /* A HostCall's name and args, hl_hcall_max_payload() bytes. */
 static __u8 *hl_args_buf;
 
+static inline void hl_pin_current(void)
+{
+	struct uk_thread *cur = uk_thread_current();
+
+	if (cur)
+		uk_thread_pin(cur);
+}
+
 static int hlcall_open(struct device *dev __unused, int mode __unused)
 {
 	if (hl_transport_barred())
 		return ENODEV;
+	hl_pin_current();
 	/* The buffers for results and host call replies are allocated when
 	 * a driver first opens the device, once host calls are up and their
 	 * payload size known.  Without them a result is refused (EMSGSIZE)
@@ -415,6 +424,7 @@ static int hlcall_read(struct device *dev __unused, struct uio *uio,
 
 	if (hl_transport_barred())
 		return ENODEV;
+	hl_pin_current();
 
 	if (unlikely(!uio->uio_iov || uio->uio_iovcnt < 1))
 		return EINVAL;
@@ -462,6 +472,7 @@ static int hlcall_write(struct device *dev __unused, struct uio *uio,
 
 	if (hl_transport_barred())
 		return ENODEV;
+	hl_pin_current();
 
 	if (unlikely(!uio->uio_iov || uio->uio_iovcnt < 1))
 		return EINVAL;
@@ -804,6 +815,7 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 
 	if (hl_transport_barred())
 		return ENODEV;
+	hl_pin_current();
 	hl_hcall_prepare(params, nparams, out, cap);
 	if (hl_async_waiter_count >= 1024)
 		return ENOBUFS;
@@ -856,6 +868,7 @@ static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len)
 
 	if (!id)
 		return EPROTO;
+	hl_pin_current();
 	wait = uk_malloc(uk_alloc_get_default(), sizeof(*wait));
 	if (!wait) {
 		hl_async_cancel(id);
@@ -1086,6 +1099,7 @@ static int hlcall_ioctl(struct device *dev __unused, unsigned long cmd,
 {
 	if (hl_transport_barred())
 		return ENODEV;
+	hl_pin_current();
 	if (unlikely(!arg))
 		return EINVAL;
 
@@ -1336,6 +1350,7 @@ static int hl_yield_thread_create(struct uk_init_ctx *ictx __unused)
 			  "the step model is unavailable\n");
 		return 0;
 	}
+	uk_thread_pin(hl_yield_thread);
 	/* A driverless entry can wait on networking before the first idle. */
 	hl_async_init();
 	return 0;

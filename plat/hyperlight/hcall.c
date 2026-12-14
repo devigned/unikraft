@@ -19,6 +19,9 @@
 #include <uk/lcpu.h>
 #include <uk/plat/smp.h>
 #include <uk/print.h>
+#if CONFIG_LIBUKSCHED
+#include <uk/thread.h>
+#endif
 
 #include <hyperlight/hcall.h>
 #include <hyperlight/mem.h>
@@ -26,9 +29,8 @@
 #include <hyperlight/transport.h>
 
 /* Each CPU has one request/reply buffer pair: its G2H lane (transport.c).
- * Disable interrupts while using it, and reject reentrant calls
- * (including kernel logging).  Threads do not migrate, and no other CPU
- * touches the lane, so no lock is needed.
+ * Interrupts stay disabled across the call, so the caller cannot yield or
+ * migrate while using the lane, and no other CPU touches it.
  */
 #if CONFIG_HYPERLIGHT_SMP
 #define HL_HCALL_CPUS	HL_MAX_VCPUS
@@ -189,6 +191,10 @@ static int read_stdin(char *out_buf, __sz buf_sz, int async)
 
 	if (hl_transport_barred())
 		return -EIO;
+#if CONFIG_LIBUKSCHED
+	if (uk_thread_current())
+		uk_thread_pin(uk_thread_current());
+#endif
 	if (!buf_sz)
 		return 0;
 

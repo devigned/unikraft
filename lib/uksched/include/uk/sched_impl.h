@@ -77,6 +77,8 @@ int uk_sched_register(struct uk_sched *s);
 		(s)->thread_woken     = thread_woken_func; \
 		(s)->thread_woken_isr = thread_woken_isr_func; \
 		(s)->idle_thread      = idle_thread_func; \
+		(s)->cpu_load         = NULL; \
+		(s)->assist_ap        = NULL; \
 		uk_sched_register((s)); \
 		\
 		(s)->a = (sched_a); \
@@ -99,6 +101,8 @@ int uk_sched_register(struct uk_sched *s);
  *   - (>0): Number of threads that were cleaned up
  */
 unsigned int uk_sched_thread_gc(struct uk_sched *sched);
+void uk_sched_migrate_thread_cpu(struct uk_thread *t, unsigned int from_cpu,
+				 unsigned int to_cpu);
 
 static inline
 void uk_sched_thread_switch(struct uk_thread *next)

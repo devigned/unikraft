@@ -203,6 +203,8 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
 /* No member of the native root's POSIX thread group can use its TCB. */
 #define UK_THREADF_GROUP_DEAD (0x800)
 #define UK_THREADF_HCALL_INTERRUPT (0x1000)
+/* Pinned to its assigned CPU (t->cpu); never stolen across CPUs */
+#define UK_THREADF_PINNED     (0x2000)
 
 /*
  * Flags change atomically: other CPUs, and the thread's own, set and
@@ -215,6 +217,28 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
 	((void)__atomic_fetch_and(&(t)->flags, ~(__u32)(f), __ATOMIC_RELAXED))
 #define uk_thread_flags(t) \
 	__atomic_load_n(&(t)->flags, __ATOMIC_RELAXED)
+
+static inline int uk_thread_is_pinned(const struct uk_thread *t)
+{
+	return !!(__atomic_load_n(&t->flags, __ATOMIC_RELAXED) &
+		  UK_THREADF_PINNED);
+}
+
+static inline void uk_thread_pin(struct uk_thread *t)
+{
+	if (!uk_thread_is_pinned(t)) {
+		UK_ASSERT(!(uk_thread_flags(t) & UK_THREADF_INRQ));
+		uk_thread_flags_set(t, UK_THREADF_PINNED);
+	}
+}
+
+static inline void uk_thread_unpin(struct uk_thread *t)
+{
+	if (uk_thread_is_pinned(t)) {
+		UK_ASSERT(!(uk_thread_flags(t) & UK_THREADF_INRQ));
+		uk_thread_flags_clear(t, UK_THREADF_PINNED);
+	}
+}
 
 #define uk_thread_is_exited(t)   (uk_thread_flags(t) & UK_THREADF_EXITED)
 #define uk_thread_is_runnable(t) ((uk_thread_flags(t) &			\

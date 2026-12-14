@@ -83,12 +83,14 @@ config HYPERLIGHT_SMP_SCHED
 	depends on HYPERLIGHT_SMP && LIBUKSCHEDCOOP && !HYPERLIGHT_SMP_TEST
 	help
 	  Start each AP in an idle thread of its own cooperative run
-	  queue, and place new threads of a process on the vCPUs in turn.
-	  A thread stays on its vCPU; there is no stealing.  An idle AP
-	  leaves the guest until a wake or its next timer.  An AP makes
-	  generic host calls and synchronous file and socket calls on its
-	  own G2H ring; the BSP owns H2G, stdin, /dev/hlcall and the
-	  async batch.
+	  queue, place new threads on the ready vCPU with the lowest
+	  runnable load, and let idle vCPUs steal unpinned off-stack
+	  runnable threads from overloaded peers.  Kernel workers,
+	  vfork() stack borrowers and threads using BSP-only interfaces
+	  are pinned.  An idle AP leaves the guest until a wake or its
+	  next timer.  An AP makes generic host calls and synchronous
+	  file and socket calls on its own G2H ring; the BSP owns H2G,
+	  stdin, /dev/hlcall and the async batch.
 
 config HYPERLIGHT_SMP_CPL0_SYSCALL
 	bool "Linux ELF SYSCALL on every vCPU (same privilege)"

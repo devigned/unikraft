@@ -71,11 +71,30 @@ started AP (`ukplat_smp_pt_bound()`), including parked APs.
 ## Scheduling, process lifetime, and Step quiescence
 
 Each CPU owns a cooperative run queue and sleep queue (`ukschedcoop`)
-guarded by `uk_sched_rq_lock[cpu]`.  Threads stay on the CPU assigned at
-creation; there is no migration or work stealing.  `clone(2)` with
-`CLONE_THREAD` (and without `CLONE_VFORK`) assigns `uk_sched_cpu_next()`
-in round-robin order across ready CPUs; other children stay on the
-parent's CPU.
+guarded by `uk_sched_rq_lock[cpu]`, tracking its active non-idle flag
+and queued runnable counts (`rq_len`, `rq_stealable`).  `clone(2)` with
+`CLONE_THREAD` (and without `CLONE_VFORK`) assigns `uk_sched_cpu_next()`,
+which selects the ready CPU with the lowest runnable load
+(`active_nonidle + rq_len`) and breaks ties round-robin.  When a CPU
+has no local runnable thread and is not held at a `Step` boundary, it
+scans peers locklessly and, if an overloaded peer (`active_nonidle +
+rq_len > 1`) has an unpinned runnable thread, acquires both run-queue
+locks in ascending CPU order to steal the first runnable, off-stack
+(`!oncpu`), unpinned thread, migrating per-CPU thread counts (`add`
+before `sub`) so `sched_ap_nthr` never dips transiently to zero.  Adding
+or waking an unpinned runnable thread onto a busy CPU kicks at most one
+parked AP outside the lock.  External callers locking a thread's queue
+use `uk_sched_thread_lock()` to re-verify `t->cpu` after acquiring the
+lock.
+
+Kernel threads, idle threads, `vfork()` children while borrowing the
+parent's stack, and any thread entering a BSP-only host path (`stdin`,
+`/dev/hlcall`, async host-call batch) carry `UK_THREADF_PINNED` and are
+never stolen.  `execve()` clears `UK_THREADF_PINNED` once running on
+`stack_new` and yields after returning a `vfork()` stack so pipeline
+stages can spread across idle APs.  `uk_plat_native_sysctx_load()`
+rebases saved kernel per-CPU `GS_BASE` strides onto the current CPU
+after migration while preserving non-zero user `GS_BASE` values.
 
 `uk_sched_ctx_switch_release()` clears `prev->oncpu` in assembly only
 after switching to `next`'s stack, so a remote terminator waiting on
@@ -197,8 +216,8 @@ in place with `MAP_FIXED` so concurrent `mmap(NULL)` and sibling
 - Without `HYPERLIGHT_SMP_CPL0_SYSCALL`, `execve()` accepts only loaders
   marked `native = 1`.  With it, synchronous fault signal handlers run
   on the kernel `GS` base, nested `SYSCALL` inside a syscall is
-  unsupported, and `clone()` rebases a child's `GS` when the parent's
-  `GS` equals its CPU's per-CPU base (0 on the BSP).
+  unsupported, and kernel per-CPU `GS_BASE` values are rebased onto the
+  current CPU at `clone()` and `uk_plat_native_sysctx_load()`.
 - `sched_setaffinity(2)` validates arguments and ignores the mask.
 - `clone(CLONE_THREAD | CLONE_VFORK, ...)` returns `ENOTSUP`.
 - Synchronous AP `hostfs` calls run with interrupts masked on that AP,

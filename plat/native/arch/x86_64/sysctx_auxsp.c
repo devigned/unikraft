@@ -15,7 +15,12 @@
 #include <uk/arch/ctx.h>
 #include <uk/arch/util.h>
 #include <uk/arch/x86_64.h>
+#include <uk/config.h>
 #include <uk/ctors.h>
+#if CONFIG_UKPLAT_SMP_SYNC
+#include <uk/pcpuvar.h>
+#include <uk/plat/smp.h>
+#endif
 
 static void uk_arch_wrmsrgsbase(__u64 gsbase)
 {
@@ -121,9 +126,25 @@ __isr void uk_plat_native_sysctx_store(struct uk_plat_native_sysctx *sysctx)
 
 __isr void uk_plat_native_sysctx_load(struct uk_plat_native_sysctx *sysctx)
 {
+	__u64 gsbase;
+
 	UK_ASSERT(sysctx);
 
-	wrgsbasefn(sysctx->gsbase);
+	gsbase = sysctx->gsbase;
+#if CONFIG_UKPLAT_SMP_SYNC
+	/* Kernel per-CPU GS_BASE strides [0, tmpl * MAXCPU) lie inside the
+	 * unmapped low guard region; rebase to the current CPU after a
+	 * thread migrates across CPUs while leaving user GS_BASE untouched.
+	 */
+	{
+		__sz tmpl = (__sz)_uk_pcpuvar_tmpl_size_ptr;
+
+		if (tmpl && gsbase < tmpl * CONFIG_UKPLAT_CPU_MAXCOUNT &&
+		    gsbase % tmpl == 0)
+			gsbase = tmpl * ukplat_smp_idx();
+	}
+#endif
+	wrgsbasefn(gsbase);
 	uk_plat_native_wrfsbasefn(sysctx->fsbase);
 }
 

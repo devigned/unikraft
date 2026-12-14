@@ -8,7 +8,8 @@
 /* With t's home CPU locked */
 void schedcoop_thread_woken_isr(struct uk_sched *s, struct uk_thread *t)
 {
-	struct schedcoop_cpu *q = &uksched2schedcoop(s)->cpu[t->cpu];
+	unsigned int cpu = __atomic_load_n(&t->cpu, __ATOMIC_RELAXED);
+	struct schedcoop_cpu *q = &uksched2schedcoop(s)->cpu[cpu];
 	__u32 f = uk_thread_flags(t);
 
 	UK_ASSERT(uk_lcpu_irqs_disabled());
@@ -20,6 +21,5 @@ void schedcoop_thread_woken_isr(struct uk_sched *s, struct uk_thread *t)
 	if ((f & (UK_THREADF_STOP | UK_THREADF_INRQ)) ||
 	    !uk_thread_is_runnable(t) || schedcoop_is_current(t))
 		return;
-	UK_TAILQ_INSERT_TAIL(&q->run_queue, t, queue);
-	uk_thread_flags_set(t, UK_THREADF_INRQ);
+	schedcoop_rq_add(q, t);
 }

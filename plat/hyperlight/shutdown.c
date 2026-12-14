@@ -209,10 +209,16 @@ static __noreturn void bsp_shutdown(void)
 
 int hyperlight_ap_shutdown_init(void)
 {
+	struct uk_thread *t;
+
 	uk_waitq_init(&ap_shutdown_wait);
-	return uk_sched_thread_create_fn0(uk_sched_current(), bsp_shutdown,
-					 0, 0, false, false, "hl-shutdown",
-					 NULL, NULL) ? 0 : -ENOMEM;
+	t = uk_sched_thread_create_fn0(uk_sched_current(), bsp_shutdown,
+				       0, 0, false, false, "hl-shutdown",
+				       NULL, NULL);
+	if (!t)
+		return -ENOMEM;
+	uk_thread_pin(t);
+	return 0;
 }
 #endif
 
