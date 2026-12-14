@@ -232,8 +232,10 @@ int hl_hcall_log(__u8 level, const char *source, const char *file,
 		 __u32 line, const char *msg, __sz len);
 
 /*
- * Postcard ReturnType tags (hyperlight-common function_types.rs).
- * Used as expected_return_type in FunctionCall.
+ * Kernel return-type identifiers (translated to ABI-14 ValueType sequences
+ * in postcard.h: HL_RT_VOID encodes as 0 return values; 0..7 match
+ * ValueType; HL_RT_VECBYTES maps to ValueType::VecBytes = 8 and
+ * WireValue::ExternalBytes = 8).
  */
 #define HL_RT_INT	0
 #define HL_RT_UINT	1
