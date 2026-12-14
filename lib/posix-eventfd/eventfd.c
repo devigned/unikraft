@@ -9,6 +9,7 @@
 #include <uk/alloc.h>
 #include <uk/errptr.h>
 #include <uk/file/nops.h>
+#include <uk/mutex.h>
 #include <uk/posix-eventfd.h>
 #include <uk/posix-fd.h>
 
@@ -26,13 +27,12 @@ static const char EVENTFD_SEM_VOLID[] = "eventfd_semaphore_vol";
 
 #define _IS_EVFVOL(v) ((v) == EVENTFD_VOLID || (v) == EVENTFD_SEM_VOLID)
 
-typedef volatile uint64_t *evfd_node;
-
 struct evfd_alloc {
 	struct uk_alloc *alloc;
 	struct uk_file f;
 	uk_file_refcnt frefcnt;
 	struct uk_file_state fstate;
+	struct uk_mutex lock;
 	uint64_t counter;
 };
 
@@ -42,7 +42,7 @@ static ssize_t evfd_read(const struct uk_file *f,
 			 size_t off, long flags __unused)
 {
 	int semaphore;
-	evfd_node n;
+	struct evfd_alloc *n = f->node;
 	uint64_t val;
 	uint64_t next;
 	uint64_t ret;
@@ -54,23 +54,20 @@ static ssize_t evfd_read(const struct uk_file *f,
 		return -EINVAL;
 
 	semaphore = f->vol == EVENTFD_SEM_VOLID;
-	n = (evfd_node)f->node;
-	val = *n;
-	do {
-		if (!val)
-			return -EAGAIN;
-		if (semaphore) {
-			next = val - 1;
-			ret = 1;
-		} else {
-			next = 0;
-			ret = val;
-		}
-	} while (!uk_compare_exchange_n(n, &val, next));
+	uk_mutex_lock(&n->lock);
+	val = n->counter;
+	if (!val) {
+		uk_mutex_unlock(&n->lock);
+		return -EAGAIN;
+	}
+	ret = semaphore ? 1 : val;
+	next = val - ret;
+	n->counter = next;
 
 	if (!next)
 		uk_file_event_clear(f, UKFD_POLLIN);
 	uk_file_event_set(f, UKFD_POLLOUT);
+	uk_mutex_unlock(&n->lock);
 
 	*(uint64_t *)iov[0].iov_base = ret;
 	return sizeof(ret);
@@ -82,7 +79,7 @@ static ssize_t evfd_write(const struct uk_file *f,
 			  size_t off, long flags __unused)
 {
 	uint64_t add;
-	evfd_node n;
+	struct evfd_alloc *n = f->node;
 	uint64_t val;
 
 	UK_ASSERT(_IS_EVFVOL(f->vol));
@@ -95,16 +92,19 @@ static ssize_t evfd_write(const struct uk_file *f,
 	if (unlikely(add == UINT64_MAX))
 		return -EINVAL;
 
-	n = (evfd_node)f->node;
-	val = *n;
-	do {
-		if (add > UINT64_MAX - 1 - val)
-			return -EAGAIN;
-	} while (!uk_compare_exchange_n(n, &val, val + add));
+	uk_mutex_lock(&n->lock);
+	val = n->counter;
+	if (add > UINT64_MAX - 1 - val) {
+		uk_mutex_unlock(&n->lock);
+		return -EAGAIN;
+	}
+	n->counter = val + add;
 
 	if (val + add == UINT64_MAX - 1)
 		uk_file_event_clear(f, UKFD_POLLOUT);
-	uk_file_event_set(f, UKFD_POLLIN);
+	if (add)
+		uk_file_event_set(f, UKFD_POLLIN);
+	uk_mutex_unlock(&n->lock);
 
 	return sizeof(val);
 }
@@ -143,11 +143,12 @@ struct uk_file *uk_eventfile_create(unsigned int count, int flags)
 
 	al->alloc = a;
 	al->counter = count;
+	uk_mutex_init(&al->lock);
 	al->fstate = UK_FILE_STATE_INIT_VALUE(al->fstate);
 	al->frefcnt = UK_FILE_REFCNT_INIT_VALUE(al->frefcnt);
 	al->f = (struct uk_file){
 		.vol = vol,
-		.node = &al->counter,
+		.node = al,
 		.refcnt = &al->frefcnt,
 		.state = &al->fstate,
 		.ops = &evfd_ops,
