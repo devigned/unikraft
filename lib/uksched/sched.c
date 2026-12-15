@@ -99,6 +99,7 @@ struct uk_thread *uk_sched_thread_create_fn0(struct uk_sched *s,
 	if (!t)
 		goto err_out;
 
+	uk_thread_pin(t);
 	rc = uk_sched_thread_add(s, t);
 	if (rc < 0)
 		goto err_free_t;
@@ -144,6 +145,7 @@ struct uk_thread *uk_sched_thread_create_fn1(struct uk_sched *s,
 	if (!t)
 		goto err_out;
 
+	uk_thread_pin(t);
 	rc = uk_sched_thread_add(s, t);
 	if (rc < 0)
 		goto err_free_t;
@@ -189,6 +191,7 @@ struct uk_thread *uk_sched_thread_create_fn2(struct uk_sched *s,
 	if (!t)
 		goto err_out;
 
+	uk_thread_pin(t);
 	rc = uk_sched_thread_add(s, t);
 	if (rc < 0)
 		goto err_free_t;
@@ -231,6 +234,21 @@ static void sched_nthr_sub(unsigned int cpu)
 	 */
 	if (cpu && __atomic_sub_fetch(&sched_ap_nthr, 1, __ATOMIC_SEQ_CST) == 0)
 		ukplat_smp_kick(0);
+}
+
+void uk_sched_migrate_thread_cpu(struct uk_thread *t, unsigned int from_cpu,
+				 unsigned int to_cpu)
+{
+	UK_ASSERT(t);
+	UK_ASSERT(from_cpu < UK_SCHED_NCPU && to_cpu < UK_SCHED_NCPU);
+	UK_ASSERT(from_cpu != to_cpu);
+
+	/* Increment destination before decrementing source so sched_ap_nthr
+	 * never transiently reaches zero during an AP-to-AP migration.
+	 */
+	sched_nthr_add(to_cpu);
+	sched_nthr_sub(from_cpu);
+	__atomic_store_n(&t->cpu, to_cpu, __ATOMIC_RELEASE);
 }
 
 static void sched_list_add(struct uk_sched *s, struct uk_thread *t)
@@ -276,18 +294,31 @@ unsigned int uk_sched_ap_nthreads(void)
 unsigned int uk_sched_cpu_next(void)
 {
 	__u64 ready = __atomic_load_n(&sched_cpu_ready, __ATOMIC_ACQUIRE);
-	unsigned int n, cpu, nready = 0;
-	__u64 r;
+	struct uk_sched *s = uk_sched_current();
+	unsigned int cand[UK_SCHED_NCPU];
+	unsigned int start, i, nready = 0;
+	unsigned int best_cpu = 0, best_load = ~0U;
 
 	if (ready == 1)
 		return 0;
-	/* No __builtin_popcountll(): it needs libgcc without POPCNT */
-	for (r = ready; r; r &= r - 1)
-		nready++;
-	n = __atomic_fetch_add(&sched_cpu_rr, 1, __ATOMIC_RELAXED) % nready;
-	for (cpu = 0; ; cpu++)
-		if ((ready & (1ULL << cpu)) && n-- == 0)
-			return cpu;
+	for (i = 0; i < UK_SCHED_NCPU; i++)
+		if (ready & (1ULL << i))
+			cand[nready++] = i;
+	start = __atomic_fetch_add(&sched_cpu_rr, 1, __ATOMIC_RELAXED) % nready;
+	if (!s || !s->cpu_load)
+		return cand[start];
+	for (i = 0; i < nready; i++) {
+		unsigned int cpu = cand[(start + i) % nready];
+		unsigned int load = s->cpu_load(s, cpu);
+
+		if (load < best_load) {
+			best_load = load;
+			best_cpu = cpu;
+			if (load == 0)
+				break;
+		}
+	}
+	return best_cpu;
 }
 
 int uk_sched_start(struct uk_sched *s)
@@ -323,6 +354,7 @@ int uk_sched_start(struct uk_sched *s)
 	 * the thread as RUNNABLE.
 	 */
 	uk_thread_set_runnable(main_thread);
+	uk_thread_pin(main_thread);
 	main_thread->cpu = 0;
 	main_thread->oncpu = 1;
 
@@ -414,10 +446,10 @@ void uk_sched_thread_gc_current(void)
 /* Take @t off its home CPU's queues; from here nothing queues it */
 static void sched_thread_stop(struct uk_sched *s, struct uk_thread *t)
 {
-	unsigned int cpu = t->cpu;
+	unsigned int cpu;
 	unsigned long flags;
 
-	flags = uk_sched_cpu_lock(cpu);
+	flags = uk_sched_thread_lock(t, &cpu);
 	uk_thread_flags_set(t, UK_THREADF_STOP);
 	s->thread_remove(s, t);
 	uk_sched_cpu_unlock(cpu, flags);
@@ -430,7 +462,7 @@ static void sched_thread_stop(struct uk_sched *s, struct uk_thread *t)
 static void sched_thread_unlist(struct uk_sched *s, struct uk_thread *t,
 				bool uncount)
 {
-	unsigned int cpu = t->cpu;
+	unsigned int cpu = __atomic_load_n(&t->cpu, __ATOMIC_ACQUIRE);
 
 	t->sched = NULL;
 	sched_list_del(s, t);
@@ -445,16 +477,19 @@ static void sched_thread_unlist(struct uk_sched *s, struct uk_thread *t,
 static void __noreturn sched_thread_exit_self(struct uk_sched *sched,
 					      struct uk_thread *thread)
 {
-	unsigned int cpu = thread->cpu;
+	unsigned int cpu;
 	unsigned long flags;
 
-	/* Run termination callbacks before detaching from the scheduler so
-	 * process/VMA/VFS teardown locks can block and wake normally.
+	/* Pin and run termination callbacks before detaching so teardown
+	 * locks can block and wake without migrating off this CPU.
 	 */
+	uk_thread_pin(thread);
 	uk_thread_set_exited(thread);
 	if (uk_thread_in_waitq(thread))
 		uk_waitq_cancel(thread);
 	sched_thread_stop(sched, thread);
+	cpu = uk_sched_cpu_idx();
+	UK_ASSERT(cpu == __atomic_load_n(&thread->cpu, __ATOMIC_RELAXED));
 	sched_thread_unlist(sched, thread, false);
 
 	uk_pr_debug("%p: thread %p (%s) on gc list\n",
@@ -536,7 +571,10 @@ int uk_sched_reaper_start(struct uk_sched *s)
 {
 	reaper = uk_sched_thread_create_fn0(s, sched_reaper, 0, 0,
 					   false, false, "reaper", NULL, NULL);
-	return reaper ? 0 : -ENOMEM;
+	if (!reaper)
+		return -ENOMEM;
+	uk_thread_pin(reaper);
+	return 0;
 }
 
 static void sched_reap_remote(struct uk_sched *s, struct uk_thread *t)
@@ -624,6 +662,7 @@ void uk_sched_thread_sleep(__nsec nsec)
 int uk_sched_thread_add_cpu(struct uk_sched *s, struct uk_thread *t,
 			    unsigned int cpu)
 {
+	unsigned int assist = 0;
 	unsigned long flags;
 	int kick = 0;
 	int rc;
@@ -635,7 +674,7 @@ int uk_sched_thread_add_cpu(struct uk_sched *s, struct uk_thread *t,
 	UK_ASSERT(__atomic_load_n(&sched_cpu_ready, __ATOMIC_ACQUIRE) &
 		  (1ULL << cpu));
 
-	t->cpu = cpu;
+	__atomic_store_n(&t->cpu, cpu, __ATOMIC_RELEASE);
 	t->oncpu = 0;
 	t->sched = s;
 	sched_list_add(s, t);
@@ -643,8 +682,11 @@ int uk_sched_thread_add_cpu(struct uk_sched *s, struct uk_thread *t,
 
 	flags = uk_sched_cpu_lock(cpu);
 	rc = s->thread_add(s, t);
-	if (rc >= 0 && uk_thread_is_runnable(t))
+	if (rc >= 0 && uk_thread_is_runnable(t)) {
 		kick = uk_sched_cpu_needs_kick(cpu);
+		if (s->assist_ap)
+			assist = s->assist_ap(s, cpu);
+	}
 	uk_sched_cpu_unlock(cpu, flags);
 
 	if (rc < 0) {
@@ -653,6 +695,8 @@ int uk_sched_thread_add_cpu(struct uk_sched *s, struct uk_thread *t,
 	}
 	if (kick)
 		ukplat_smp_kick(cpu);
+	if (assist && (!kick || assist != cpu))
+		ukplat_smp_kick(assist);
 	return rc;
 }
 
@@ -661,21 +705,23 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 	/* Kernel threads stay with the boot CPU: drivers and the
 	 * platform's host interface run there.
 	 */
+	uk_thread_pin(t);
 	return uk_sched_thread_add_cpu(s, t, 0);
 }
 
 int uk_sched_thread_remove(struct uk_thread *t)
 {
 	struct uk_sched *s;
+	unsigned int cpu;
 	unsigned long flags;
 
 	UK_ASSERT(t);
 	UK_ASSERT(t->sched);
 
 	s = t->sched;
-	flags = uk_sched_cpu_lock(t->cpu);
+	flags = uk_sched_thread_lock(t, &cpu);
 	s->thread_remove(s, t);
-	uk_sched_cpu_unlock(t->cpu, flags);
+	uk_sched_cpu_unlock(cpu, flags);
 	sched_thread_unlist(s, t, true);
 	return 0;
 }

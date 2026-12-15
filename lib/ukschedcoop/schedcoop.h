@@ -10,7 +10,8 @@
 
 /*
  * One per CPU, each under that CPU's run-queue lock
- * (uk_sched_cpu_lock()).  A thread sits on its home CPU's queues only.
+ * (uk_sched_cpu_lock()).  An idle CPU may steal an unpinned, off-stack
+ * runnable thread under ascending dual CPU locks.
  */
 struct schedcoop_cpu {
 	struct uk_thread_list run_queue;
@@ -18,6 +19,10 @@ struct schedcoop_cpu {
 	struct uk_thread *idle;
 	__nsec idle_return_time;
 	__nsec ts_prev_switch;
+	unsigned int rq_len;
+	unsigned int rq_stealable;
+	unsigned int active_nonidle;
+	unsigned int dispatch_seq;
 } __align(64);
 
 struct schedcoop {
@@ -34,6 +39,34 @@ static inline struct schedcoop *uksched2schedcoop(struct uk_sched *s)
 	return __containerof(s, struct schedcoop, sched);
 }
 
+static inline void schedcoop_rq_add(struct schedcoop_cpu *q,
+				    struct uk_thread *t)
+{
+	UK_ASSERT(!(uk_thread_flags(t) & UK_THREADF_INRQ));
+	UK_TAILQ_INSERT_TAIL(&q->run_queue, t, queue);
+	uk_thread_flags_set(t, UK_THREADF_INRQ);
+	__atomic_store_n(&q->rq_len, q->rq_len + 1, __ATOMIC_RELAXED);
+	if (!uk_thread_is_pinned(t))
+		__atomic_store_n(&q->rq_stealable, q->rq_stealable + 1,
+				 __ATOMIC_SEQ_CST);
+}
+
+static inline void schedcoop_rq_del(struct schedcoop_cpu *q,
+				    struct uk_thread *t)
+{
+	if (uk_thread_flags(t) & UK_THREADF_INRQ) {
+		UK_TAILQ_REMOVE(&q->run_queue, t, queue);
+		uk_thread_flags_clear(t, UK_THREADF_INRQ);
+		UK_ASSERT(q->rq_len > 0);
+		__atomic_store_n(&q->rq_len, q->rq_len - 1, __ATOMIC_RELAXED);
+		if (!uk_thread_is_pinned(t)) {
+			UK_ASSERT(q->rq_stealable > 0);
+			__atomic_store_n(&q->rq_stealable, q->rq_stealable - 1,
+					 __ATOMIC_RELAXED);
+		}
+	}
+}
+
 void schedcoop_thread_woken_isr(struct uk_sched *s, struct uk_thread *t);
 
 /* Whether @t is what its home CPU runs: its own call to schedule()
@@ -42,7 +75,9 @@ void schedcoop_thread_woken_isr(struct uk_sched *s, struct uk_thread *t);
 static inline int schedcoop_is_current(struct uk_thread *t)
 {
 #if CONFIG_UKPLAT_SMP_SYNC
-	return uk_pcpuvar_lval(t->cpu, __uk_sched_thread_current) == t;
+	unsigned int cpu = __atomic_load_n(&t->cpu, __ATOMIC_RELAXED);
+
+	return uk_pcpuvar_lval(cpu, __uk_sched_thread_current) == t;
 #else
 	return uk_thread_current() == t;
 #endif

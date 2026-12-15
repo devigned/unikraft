@@ -115,6 +115,10 @@ static ssize_t stream_read(const struct uk_file *f, const struct iovec *iov,
 		return -ESPIPE;
 	if (hl_transport_barred())
 		return -EIO;
+#if CONFIG_LIBUKSCHED
+	if (uk_thread_current())
+		uk_thread_pin(uk_thread_current());
+#endif
 	if (input_eof || !uk_file_poll_immediate(f, UKFD_POLLIN))
 		return 0;
 	terminal = uk_console_is_terminal(f == &streams[2] ?

@@ -13,7 +13,8 @@
 #include <uk/syscall.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
-#if CONFIG_HYPERLIGHT_SMP
+#if CONFIG_UKPLAT_SMP_SYNC
+#include <uk/lcpu.h>
 #include <uk/plat/smp.h>
 #endif
 
@@ -30,6 +31,9 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 	struct posix_thread *pthread;
 	struct uk_thread *this_thread;
 	void *stack_old;
+#if CONFIG_UKPLAT_SMP_SYNC
+	int from_vfork;
+#endif
 
 	execenv_new = (struct ukarch_execenv *)arg0;
 	stack_old = (void *)arg1;
@@ -40,11 +44,23 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 	pthread = uk_pthread_current();
 	UK_ASSERT(pthread);
 
-	/* A borrowed stack has no owned allocation. */
+#if CONFIG_UKPLAT_SMP_SYNC
+	from_vfork = uk_thread_is_pinned(this_thread) && !stack_old;
+	/* Switched onto stack_new: release any vfork pin and borrowed stack. */
+	if (from_vfork)
+		uk_thread_unpin(this_thread);
+#else
+	/* Switched onto stack_new: release any vfork pin and borrowed stack. */
+	uk_thread_unpin(this_thread);
+#endif
 	pthread_return_vfork_stack(pthread);
 	if (stack_old)
 		uk_free(this_thread->_mem.stack_a, stack_old);
 	pprocess_end_exec(pthread->process);
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (from_vfork && ukplat_smp_count() > 1 && !uk_lcpu_irqs_disabled())
+		uk_sched_yield();
+#endif
 
 	uk_pr_debug("Switching context\n");
 	ukarch_execenv_load((long)execenv_new);

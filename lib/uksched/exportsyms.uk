@@ -55,3 +55,4 @@ uk_sched_rq_lock
 uk_sched_list_lock
 uk_sched_cpu_parked
 uk_sched_cpu_is_ready
+uk_sched_migrate_thread_cpu
