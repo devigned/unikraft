@@ -403,6 +403,11 @@ void hyperlight_paging_reinit(void)
 	__paddr_t scratch_block;
 	int rc;
 
+#if CONFIG_HYPERLIGHT_SMP
+	/* An SMP partition boots fresh: nothing restores it */
+	UK_CRASH("Snapshot restore with HYPERLIGHT_SMP\n");
+#endif
+
 	/* Fix pt_pbase / pt_vbase to match the current root. */
 	root = read_pt_root();
 	hyperlight_pt.pt_pbase = root;

@@ -15,13 +15,21 @@ static void pollq_notify_n(struct uk_pollq *q, uk_pollevent set, int one)
 		uk_pollevent seen = 0;
 		int broke_early = 0;
 
-		if (one)
-			uk_waitq_wake_up_one_if(&q->waitq, t,
-				(seen |= t->cookie,
-				 broke_early = !!(t->cookie & set)));
-		else
-			uk_waitq_wake_up_if(&q->waitq, t,
-				(seen |= t->cookie, !!(t->cookie & set)));
+		unsigned long flags;
+
+		_uk_waitq_lock(&q->waitq, flags);
+		uk_list_for_each_entry(t, &q->waitq.waiters, link) {
+			seen |= t->cookie;
+			if ((t->cookie & set) &&
+			    uk_thread_wake_count(uk_thread_of_wait_ticket(t))) {
+				uk_thread_current()->poll_wakes++;
+				if (one) {
+					broke_early = 1;
+					break;
+				}
+			}
+		}
+		_uk_waitq_unlock(&q->waitq, flags);
 		/* Prune waitmask if we've seen all tickets */
 		if (!broke_early)
 			q->waitmask = seen;

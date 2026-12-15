@@ -19,7 +19,8 @@
  * later one, for the VEX opmask instructions) AVX-512 as well when all
  * its components are there; the context store switches to XSAVE and the
  * instruction runs again.  Anything else is left to the
- * next handler, which raises SIGILL.
+ * next handler, which raises SIGILL.  With HYPERLIGHT_SMP this is done
+ * only before the first AP starts; see hl_smp_aps_started.
  */
 
 #include <uk/arch/types.h>
@@ -31,6 +32,7 @@
 #include <uk/plat/native/ectx.h>
 
 #include <hyperlight/dispatch.h>
+#include <hyperlight/smp.h>
 
 #define AVX512_XCR0	(UK_ARCH_X86_64_XCR0_AVX512_OPMASK |		\
 			 UK_ARCH_X86_64_XCR0_AVX512_ZMM_HI256 |		\
@@ -81,6 +83,14 @@ static int hyperlight_xsave_ud_handler(void *arg)
 	if (!kind)
 		return UK_EVENT_NOT_HANDLED;
 
+#if CONFIG_HYPERLIGHT_SMP
+	/* The context store method is global, and an AP may be using it or
+	 * about to come back with the old XCR0: once one exists, it is fixed.
+	 */
+	if (__atomic_load_n(&hl_smp_aps_started, __ATOMIC_RELAXED))
+		return UK_EVENT_NOT_HANDLED;
+#endif /* CONFIG_HYPERLIGHT_SMP */
+
 	/*
 	 * A VEX instruction enables AVX; AVX-512 waits for an EVEX one, as
 	 * its larger state makes every system call's save dearer.  The
@@ -120,7 +130,7 @@ static int hyperlight_xsave_ud_handler(void *arg)
 	__asm__ volatile("xsetbv"
 			 :: "a"((__u32)xcr0), "d"((__u32)(xcr0 >> 32)),
 			    "c"(0));
-	g_xcr0 = xcr0;
+	__atomic_store_n(&g_xcr0, xcr0, __ATOMIC_RELEASE);
 
 	uk_plat_native_ectx_reinit();
 
