@@ -1399,8 +1399,16 @@ static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
 	__atomic_store_n(&hl_ending_call, 0, __ATOMIC_RELEASE);
 	if (unlikely(hl_yield_due)) {
 		hl_yield_due = 0;
+#if CONFIG_UKPLAT_SMP_SYNC
+		if (self->sched && !uk_lcpu_irqs_disabled() &&
+		    (ukplat_smp_count() <= 1 ||
+		     uk_sched_cpu_has_runnable(self->sched,
+					       uk_sched_cpu_idx())))
+			uk_sched_yield();
+#else
 		if (self->sched && !uk_lcpu_irqs_disabled())
 			uk_sched_yield();
+#endif
 	}
 	if (unlikely(hl_host_turn_due)) {
 		hl_host_turn_due = 0;

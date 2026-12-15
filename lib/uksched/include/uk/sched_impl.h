@@ -63,6 +63,12 @@ int uk_sched_register(struct uk_sched *s);
 #define uk_sched_stats_reset(_s) do {} while (0)
 #endif /* CONFIG_LIBUKSCHED_STATS */
 
+#if CONFIG_UKPLAT_SMP_SYNC
+#define _uk_sched_init_smp(s)	do { (s)->cpu_runnable = NULL; } while (0)
+#else
+#define _uk_sched_init_smp(s)	do {} while (0)
+#endif
+
 #define uk_sched_init(s, start_func, yield_func, \
 		thread_add_func, thread_remove_func, \
 		thread_blocked_func, thread_woken_func, \
@@ -79,6 +85,7 @@ int uk_sched_register(struct uk_sched *s);
 		(s)->idle_thread      = idle_thread_func; \
 		(s)->cpu_load         = NULL; \
 		(s)->assist_ap        = NULL; \
+		_uk_sched_init_smp(s); \
 		uk_sched_register((s)); \
 		\
 		(s)->a = (sched_a); \

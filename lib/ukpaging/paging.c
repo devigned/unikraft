@@ -542,17 +542,37 @@ static inline int pg_falloc(struct uk_pagetable *pt, __paddr_t *paddr,
 static inline void pg_ffree(struct uk_pagetable *pt, __paddr_t paddr,
 			    unsigned int level)
 {
+	unsigned long pages = PG_Lx_L0_PAGES(level);
+
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
 
 	/* An unlocked table is private to its builder (clone, init) */
 	if (!pg_locked(pt)) {
-		pg_ffree_now(pt, paddr, PG_Lx_L0_PAGES(level));
+		pg_ffree_now(pt, paddr, pages);
 		return;
+	}
+	if (pt->sync.nr_defer > 0) {
+		__paddr_t bytes = (__paddr_t)pages << UK_PAGING_PAGE_SHIFT;
+		__paddr_t last_paddr =
+			pt->sync.defer[pt->sync.nr_defer - 1].paddr;
+		__paddr_t last_bytes =
+			(__paddr_t)pt->sync.defer[pt->sync.nr_defer - 1].frames
+			<< UK_PAGING_PAGE_SHIFT;
+
+		if (last_paddr + last_bytes == paddr) {
+			pt->sync.defer[pt->sync.nr_defer - 1].frames += pages;
+			return;
+		}
+		if (paddr + bytes == last_paddr) {
+			pt->sync.defer[pt->sync.nr_defer - 1].paddr = paddr;
+			pt->sync.defer[pt->sync.nr_defer - 1].frames += pages;
+			return;
+		}
 	}
 	if (pt->sync.nr_defer == UK_PAGING_PT_DEFER_MAX)
 		pg_sync_drain(pt);
 	pt->sync.defer[pt->sync.nr_defer].paddr = paddr;
-	pt->sync.defer[pt->sync.nr_defer].frames = PG_Lx_L0_PAGES(level);
+	pt->sync.defer[pt->sync.nr_defer].frames = pages;
 	pt->sync.nr_defer++;
 }
 

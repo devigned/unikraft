@@ -314,7 +314,7 @@ extern "C" {
 
 struct uk_falloc;
 
-#define UK_PAGING_PT_DEFER_MAX		64
+#define UK_PAGING_PT_DEFER_MAX		512
 
 struct uk_pagetable {
 	__vaddr_t pt_vbase;

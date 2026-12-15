@@ -65,6 +65,15 @@ static unsigned int schedcoop_cpu_load(struct uk_sched *s, unsigned int cpu)
 	       __atomic_load_n(&q->rq_len, __ATOMIC_RELAXED);
 }
 
+static bool schedcoop_cpu_runnable(struct uk_sched *s, unsigned int cpu)
+{
+	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), cpu);
+
+	return __atomic_load_n(&q->rq_len, __ATOMIC_RELAXED) != 0 ||
+	       __atomic_load_n(&UK_TAILQ_FIRST(&q->sleep_queue),
+			       __ATOMIC_RELAXED) != __NULL;
+}
+
 /*
  * With @cpu locked: if @cpu has at least one unpinned thread waiting
  * behind another runnable/running thread, pick at most one parked AP to
@@ -731,6 +740,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 #if CONFIG_UKPLAT_SMP_SYNC
 	c->sched.cpu_load = schedcoop_cpu_load;
 	c->sched.assist_ap = schedcoop_assist_ap;
+	c->sched.cpu_runnable = schedcoop_cpu_runnable;
 #endif
 
 	/* Add idle thread to the scheduler's thread list */
