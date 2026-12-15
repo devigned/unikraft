@@ -36,6 +36,7 @@
 #include <uk/lcpu.h>
 #include <uk/paging.h>
 #include <uk/plat/memory.h>
+#include <uk/plat/smp.h>
 #include <uk/plat/common/sections.h>
 #include <uk/plat/common/bootinfo.h>
 
@@ -136,9 +137,10 @@ static void _ukplat_entry(struct ukplat_bootinfo *bi)
 	 */
 	{
 		volatile __u8 *p;
-		/* 3 exception stacks (IST on x86), each PAGE_SIZE << order */
-		__sz total = 3UL * (__PAGE_SIZE <<
-				    CONFIG_CPU_EXCEPT_STACK_SIZE_PAGE_ORDER);
+		/* 3 exception stacks per active CPU, each PAGE_SIZE << order */
+		__sz total = (__sz)ukplat_smp_count() * 3UL *
+			     (__PAGE_SIZE <<
+			      CONFIG_CPU_EXCEPT_STACK_SIZE_PAGE_ORDER);
 		__sz i;
 
 		p = (volatile __u8 *)uk_pal_except_get_except_stack_base();

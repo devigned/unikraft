@@ -66,6 +66,37 @@ void ukplat_smp_idle(__nsec until);
 /* Non-zero if @pt or its physical root is bound to any started AP */
 int ukplat_smp_pt_bound(const struct uk_pagetable *pt);
 
+#if defined(__aarch64__)
+typedef struct {
+	__u32 next;
+	__u32 owner;
+} uk_smp_lock_t;
+#define UK_SMP_LOCK_INITIALIZER()	{ 0, 0 }
+
+static inline unsigned long uk_smp_lock(uk_smp_lock_t *l)
+{
+	unsigned long flags = uk_pal_save_irqf();
+	__u32 ticket = __atomic_fetch_add(&l->next, 1, __ATOMIC_ACQUIRE);
+
+	if (unlikely(__atomic_load_n(&l->owner, __ATOMIC_ACQUIRE) != ticket)) {
+		__asm__ __volatile__("sevl" ::: "memory");
+		do {
+			__asm__ __volatile__("wfe" ::: "memory");
+		} while (__atomic_load_n(&l->owner, __ATOMIC_ACQUIRE) !=
+			 ticket);
+	}
+	return flags;
+}
+
+static inline void uk_smp_unlock(uk_smp_lock_t *l, unsigned long flags)
+{
+	__u32 next = __atomic_load_n(&l->owner, __ATOMIC_RELAXED) + 1;
+
+	__atomic_store_n(&l->owner, next, __ATOMIC_RELEASE);
+	__asm__ __volatile__("sev" ::: "memory");
+	uk_pal_restore_irqf(flags);
+}
+#else /* !__aarch64__ */
 typedef __spinlock uk_smp_lock_t;
 #define UK_SMP_LOCK_INITIALIZER()	UKARCH_SPINLOCK_INITIALIZER()
 
@@ -85,6 +116,7 @@ static inline void uk_smp_unlock(uk_smp_lock_t *l, unsigned long flags)
 	ukarch_spin_unlock(l);
 	uk_pal_restore_irqf(flags);
 }
+#endif /* !__aarch64__ */
 
 #else /* !CONFIG_UKPLAT_SMP_SYNC */
 

@@ -32,7 +32,13 @@ static void *exit_during_exec(void *unused)
 	_exit(0);
 }
 
-static void __attribute__((force_align_arg_pointer, noreturn)) image(void)
+#if defined(__x86_64__)
+#define ENTRY_ATTR __attribute__((force_align_arg_pointer, noreturn))
+#else
+#define ENTRY_ATTR __attribute__((noreturn))
+#endif
+
+static void ENTRY_ATTR image(void)
 {
 	_exit(1); /* The pending exit must run before this image. */
 }

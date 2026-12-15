@@ -61,21 +61,22 @@ config HYPERLIGHT_RANDOM
 	  FEAT_RNG.
 
 config HYPERLIGHT_SMP
-	bool "Several vCPUs in one address space (x86-64 KVM)"
+	bool "Several vCPUs in one address space"
 	default n
-	depends on ARCH_X86_64 && HAVE_SMP
+	depends on (ARCH_X86_64 || ARCH_ARM_64) && HAVE_SMP
 	select UKPLAT_SMP_SYNC
 	help
 	  Run on up to UKPLAT_CPU_MAXCOUNT vCPUs of a Hyperlight SMP
-	  partition (2 to 8, Linux KVM only).  The kernel advertises
+	  partition (x86-64 KVM or arm64 HVF/KVM).  The kernel advertises
 	  FEATURE_SMP (bit 0): refuses v7+json snapshot/clone restore and
 	  supports 1-to-1 stopped-machine moves when the host preserves
 	  vCPU state, live RAM and active page-table roots.  Locks the
 	  frame allocator, the heap and the page tables, and synchronises
 	  translations across vCPUs on every unmap or downgrade.  Shared
-	  file mappings are refused; HYPERLIGHT_SMP_CPL0_SYSCALL supports
-	  private file mappings by copy.  With HYPERLIGHT_SMP_SCHED each
-	  vCPU runs its own scheduler queue.  See plat/hyperlight/SMP.md.
+	  file mappings are refused; private file mappings are satisfied
+	  by copy on arm64 and under HYPERLIGHT_SMP_CPL0_SYSCALL on
+	  x86-64.  With HYPERLIGHT_SMP_SCHED each vCPU runs its own
+	  scheduler queue.  See plat/hyperlight/SMP.md.
 
 config HYPERLIGHT_SMP_SCHED
 	bool "Schedule threads on every vCPU"
@@ -93,9 +94,9 @@ config HYPERLIGHT_SMP_SCHED
 	  stdin, /dev/hlcall and the async batch.
 
 config HYPERLIGHT_SMP_CPL0_SYSCALL
-	bool "Linux ELF SYSCALL on every vCPU (same privilege)"
+	bool "Linux ELF SYSCALL on every vCPU (x86-64, same privilege)"
 	default n
-	depends on HYPERLIGHT_SMP && LIBSYSCALL_SHIM_HANDLER
+	depends on ARCH_X86_64 && HYPERLIGHT_SMP && LIBSYSCALL_SHIM_HANDLER
 	help
 	  Export the syscall entry as the sized, global function
 	  _hyperlight_cpl0_syscall_v1 that a Hyperlight host started with

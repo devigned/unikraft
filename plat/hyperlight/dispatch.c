@@ -464,10 +464,11 @@ hyperlight_dispatch_prefault(void)
 #if defined(__x86_64__)
 	uk_plat_native_except_state(hyperlight_dispatch_touch, NULL);
 #elif defined(__aarch64__)
-	/* On arm64 the CPU writes nothing on exception entry: the vectors
-	 * store the registers on the native PAL's exception stacks (one
-	 * each for critical, trap and IRQ), and those are all.
+	/* On arm64 the vectors store the saved registers onto the native
+	 * PAL's exception stacks and stage x0/x1 through the scratch pair
+	 * at _uk_pcpuvar_base before switching stacks.
 	 */
+	hyperlight_dispatch_touch(_uk_pcpuvar_base, 16, 1, NULL);
 	hyperlight_dispatch_touch(
 		(void *)uk_plat_native_except_get_except_stack_base(),
 		3 * CPU_EXCEPT_STACK_SIZE, 0, NULL);

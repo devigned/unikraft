@@ -104,7 +104,13 @@ static void on_term(struct uk_thread *t)
 
 UK_THREAD_INIT_PRIO_FLAGS(0, on_term, 0, 0);
 
-static void __attribute__((force_align_arg_pointer, noreturn)) image(void)
+#if defined(__x86_64__)
+#define ENTRY_ATTR __attribute__((force_align_arg_pointer, noreturn))
+#else
+#define ENTRY_ATTR __attribute__((noreturn))
+#endif
+
+static void ENTRY_ATTR image(void)
 {
 	int terms = __atomic_load_n(&exec_terms, __ATOMIC_ACQUIRE);
 

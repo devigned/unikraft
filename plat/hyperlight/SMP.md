@@ -1,9 +1,10 @@
-# SMP on Hyperlight (x86-64)
+# SMP on Hyperlight (x86-64 and arm64)
 
 `CONFIG_HYPERLIGHT_SMP` runs one Unikraft image across 2 to
-`UKPLAT_CPU_MAXCOUNT` vCPUs of a Hyperlight x86-64 KVM partition.  It
-selects `CONFIG_UKPLAT_SMP_SYNC`; without it the synchronisation
-primitives compile to inline no-ops and every CPU index is 0.
+`UKPLAT_CPU_MAXCOUNT` vCPUs of a Hyperlight x86-64 (KVM) or arm64
+(HVF/KVM) partition.  It selects `CONFIG_UKPLAT_SMP_SYNC`; without it
+the synchronisation primitives compile to inline no-ops and every CPU
+index is 0.
 
 `CONFIG_HYPERLIGHT_SMP_SCHED` (default) places and schedules threads on
 every vCPU.  `CONFIG_HYPERLIGHT_SMP_TEST` instead provides
@@ -12,21 +13,33 @@ processor (AP); the two options exclude each other.
 
 ## CPU identity and entry
 
-The host loads `IA32_TSC_AUX` with the vCPU index before first entry;
-`ukplat_smp_idx()` reads it in any context with `RDTSCP`.  Each CPU
-owns its own IDT descriptor pointer (`idtptr[cpu]`), GDT, TSS and
-exception stacks.  Trap and interrupt vectors (`cpu_vectors_x86_64.S`)
-save the interrupted `GS_BASE` in `%r12`, compute the CPU's per-CPU
-offset from `RDTSCP` (`idx * _uk_pcpuvar_tmpl_size`), install it with
-`WRGSBASE`, and restore `%r12` on return, so faults and IPIs work
-whether interrupted code ran with the kernel's `GS` or an application's.
+On x86-64, the host loads `IA32_TSC_AUX` with the vCPU index before
+first entry; `ukplat_smp_idx()` reads it in any context with `RDTSCP`.
+Each CPU owns its own IDT descriptor pointer (`idtptr[cpu]`), GDT, TSS
+and exception stacks.  Trap and interrupt vectors
+(`cpu_vectors_x86_64.S`) save the interrupted `GS_BASE` in `%r12`,
+compute the CPU's per-CPU offset from `RDTSCP`
+(`idx * _uk_pcpuvar_tmpl_size`), install it with `WRGSBASE`, and restore
+`%r12` on return, so faults and IPIs work whether interrupted code ran
+with the kernel's `GS` or an application's.
+
+On arm64, the host sets `TPIDRRO_EL0` to the vCPU index (`0..N-1`);
+`ukplat_smp_idx()` reads `TPIDRRO_EL0`, and exception/syscall prologues
+stage `x0` and `x1` through `SP_EL0` and `[TPIDR_EL1, #0..15]` so
+`TPIDRRO_EL0` remains read-only.  `TPIDR_EL1` holds
+`_uk_pcpuvar_base + id * _uk_pcpuvar_tmpl_size` and `TPIDR_EL0` holds
+application TLS.  Before starting the first AP, the BSP pre-faults all
+writable image pages so arm64 break-before-make CoW remaps never run on
+kernel data beneath live peers, and reserves `[hl_scratch_base_gva(),
+1 << 48)` in `kernel_vas`.
 
 ## Locks and memory synchronisation
 
-`uk_smp_lock()` is a 32-bit ticket spinlock (`owner` and `next` 16-bit
-halves) acquired with interrupts masked.  Waiters call
-`ukplat_smp_poll()` while spinning so a lock holder waiting in
-`ukplat_smp_sync()` always receives TLB acknowledgements.
+`uk_smp_lock()` is a ticket spinlock acquired with interrupts masked:
+on x86-64, waiters call `ukplat_smp_poll()` while spinning so a lock
+holder waiting in `ukplat_smp_sync()` always receives TLB
+acknowledgements; on arm64, waiters sleep in `WFE` and unlock signals
+`SEV`.
 
     frame allocator   one ticket lock (fallocbuddy)
     heap              one ticket lock (bbuddy); spare chunk headers are
@@ -48,18 +61,28 @@ stale and queues freed frames in `pt->sync.defer[]` (`512` runs,
 coalescing forward- and backward-adjacent physical ranges).  Multi-VMA
 unmaps (`uk_vma_unmap()`, `uk_vma_unmap_owner()`, `uk_vas_destroy()`)
 hold the page-table lock across consecutive `uk_vma_op_unmap()` entries
-and destroy detached VMA structures after unlocking.  At the outermost
-`uk_paging_pt_unlock()` (or when the batch fills), `ukplat_smp_sync()`
-increments `smp_gen`, flushes the caller's TLB, sends `SYNC_VECTOR` to
-unacknowledged online peers (unicast for one target, or a single
-`0xffff` multicast port write via `VcpuIpiControl.send_mask` for
-several), and waits until each peer has acknowledged `smp_gen` or parked
-before freeing the queued frames.
+and destroy detached VMA structures after unlocking.  At the outermost `uk_paging_pt_unlock()` (or when the batch fills):
+
+- On x86-64, `ukplat_smp_sync()` increments `smp_gen`, flushes the
+  caller's TLB, sends `SYNC_VECTOR` to unacknowledged online peers
+  (unicast for one target, or a single `0xffff` multicast port write via
+  `VcpuIpiControl.send_mask` for several), and waits until each peer has
+  acknowledged `smp_gen` or parked before freeing the queued frames.
+- On arm64, `ukplat_smp_sync()` executes `dsb ish; tlbi vmalle1is;
+  dsb ish; isb`, completing inner-shareable TLB invalidation across all
+  vCPUs in hardware with zero IPIs and zero VM exits.  Wake and LCPU
+  IPIs travel over MMIO port 111 (`SendIpi`) and per-vCPU
+  `pv_irq_pending` / `pv_irq_pending_ext` bitmaps in `VcpuIpiControl`;
+  `smp_irq_handler()` drains the four pending words and executes
+  `hvc #0x484d` before `eret` to clear the host's level-sensitive
+  virtual IRQ line.  `hl_smp_ap_resume + 0` flushes local TLBs
+  (`tlbi vmalle1`) and `+ 4` skips the flush when the host kept the
+  vCPU's TLB coherent.
 
 An idle AP parks via port 112 after clearing its bit in `smp_online`.
-On return (`hl_smp_ap_resume` in `x86/smp_entry.S`), with interrupts
-off and using only fixed kernel symbols and scratch registers before
-any C call or pointer dereference, the AP:
+On x86-64 return (`hl_smp_ap_resume` in `x86/smp_entry.S`), with
+interrupts off and using only fixed kernel symbols and scratch registers
+before any C call or pointer dereference, the AP:
 
 1. validates `1 <= %rdi < UKPLAT_CPU_MAXCOUNT` (`ud2` otherwise);
 2. clears any stale pre-park `smp_cpu[id].pending` with `xchgl`;
@@ -190,14 +213,16 @@ both `GS_BASE` and `KernelGSBase` (`swapgs`) to the CPU's per-CPU base
 so `SYSCALL` on any vCPU switches onto that CPU's `auxsp`.  Linux
 binaries execute in ring 0 without user/kernel privilege isolation.
 
-Under this option, `MAP_PRIVATE` file `mmap()` is satisfied by copy
-(`do_mmap_private_copy()`): the regular file is read into a transient
-kernel buffer with no VAS lock held, then under `uk_vas_lock()` each
-frame is allocated, filled and zero-padded through `uk_paging_page_kmap()`
-before its PTE is published, and the VMA is retyped to anonymous memory.
-Caller-supplied addresses must lie within
-`[CONFIG_LIBUKVMEM_DEFAULT_BASE, 0x800000000000)` so copies cannot
-overwrite identity-mapped boot/initrd pages or the upper-half scratch
+Under `CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL` on x86-64 and natively on
+arm64 SMP (`svc #0` via `VBAR_EL1`), `MAP_PRIVATE` file `mmap()` is
+satisfied by copy (`do_mmap_private_copy()`): the regular file is read
+into a transient kernel buffer with no VAS lock held, then under
+`uk_vas_lock()` each frame is allocated, filled and zero-padded through
+`uk_paging_page_kmap()` before its PTE is published, and the VMA is
+retyped to anonymous memory.  Caller-supplied addresses must lie within
+`[CONFIG_LIBUKVMEM_DEFAULT_BASE, 0x800000000000)` on x86-64 and
+`[CONFIG_LIBUKVMEM_DEFAULT_BASE, hl_scratch_base_gva())` on arm64 so
+copies cannot overwrite identity-mapped boot/initrd pages or the scratch
 alias.
 
 Under `CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS`, each process and each

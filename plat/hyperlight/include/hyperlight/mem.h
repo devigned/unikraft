@@ -138,6 +138,11 @@ static inline __u64 hl_scratch_base_gpa(void)
 	return HL_MAX_GPA - *(volatile __u64 *)HL_SCRATCH_SIZE_GVA + 1;
 }
 
+static inline __u64 hl_scratch_base_gva(void)
+{
+	return HL_SCRATCH_TOP_GVA + 1 - *(volatile __u64 *)HL_SCRATCH_SIZE_GVA;
+}
+
 static inline __u64 hl_scratch_num_vcpus(void)
 {
 	return *(volatile __u64 *)HL_SCRATCH_META_GVA(HL_SCRATCH_NUM_VCPUS_OFF);
