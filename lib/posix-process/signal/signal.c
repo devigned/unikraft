@@ -38,6 +38,7 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 				   struct uk_signal *sig)
 {
 	struct uk_signal_queue *sigqueue;
+	unsigned long flags;
 	int signum;
 
 	UK_ASSERT(sig);
@@ -53,8 +54,11 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 	 */
 	sigqueue = pthread ? &pthread->signal->sigqueue
 			   : &pproc->signal->sigqueue;
-	if (signum < SIGRTMIN && IS_PENDING(*sigqueue, signum))
+	flags = uk_smp_lock(&pproc->signal->queue_lock);
+	if (signum < SIGRTMIN && IS_PENDING(*sigqueue, signum)) {
+		uk_smp_unlock(&pproc->signal->queue_lock, flags);
 		return 1;
+	}
 
 	/* The limit is on realtime signals, as on Linux: a standard one
 	 * takes one place at most, and is never refused for want of room.
@@ -62,13 +66,12 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 	 * say) still takes SIGKILL, SIGTERM and SIGCHLD.
 	 */
 	if (unlikely(signum >= SIGRTMIN &&
-		     pproc->signal->queued_count >= pproc->signal->queued_max))
+		     pproc->signal->queued_count >= pproc->signal->queued_max)) {
+		uk_smp_unlock(&pproc->signal->queue_lock, flags);
 		return -EAGAIN;
+	}
 
 	if (pthread) {
-		uk_pr_debug("Queueing signal %d for tid %d (pid %d)\n",
-			    signum, pthread->tid, pproc->pid);
-
 		uk_list_add_tail(&sig->list_head,
 				 &pthread->signal->sigqueue.list_head[signum]);
 		/* The thread's, as the dequeue clears it: marked on the
@@ -77,15 +80,13 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 		 */
 		SET_PENDING(pthread->signal->sigqueue, signum);
 	} else {
-		uk_pr_debug("Queueing signal %d for pid %d\n",
-			    signum, pproc->pid);
-
 		uk_list_add_tail(&sig->list_head,
 				 &pproc->signal->sigqueue.list_head[signum]);
 		SET_PENDING(pproc->signal->sigqueue, signum);
 	}
 
 	pproc->signal->queued_count++;
+	uk_smp_unlock(&pproc->signal->queue_lock, flags);
 
 	return 0;
 }
@@ -96,6 +97,7 @@ struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
 {
 	struct uk_signal_queue *sigqueue;
 	struct uk_signal *sig;
+	unsigned long flags;
 
 	UK_ASSERT(pproc);
 
@@ -106,11 +108,14 @@ struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
 		sigqueue = &pproc->signal->sigqueue;
 	}
 
+	flags = uk_smp_lock(&pproc->signal->queue_lock);
 	sig = uk_list_first_entry_or_null(&sigqueue->list_head[signum],
 					  struct uk_signal,
 					  list_head);
-	if (!sig)
+	if (!sig) {
+		uk_smp_unlock(&pproc->signal->queue_lock, flags);
 		return sig;
+	}
 
 	uk_list_del(&sig->list_head);
 
@@ -123,6 +128,7 @@ struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
 	}
 
 	pproc->signal->queued_count--;
+	uk_smp_unlock(&pproc->signal->queue_lock, flags);
 
 	return sig;
 }
@@ -148,9 +154,34 @@ struct uk_signal *pprocess_signal_next_pending_t(struct posix_thread *pthread)
 	return NULL;
 }
 
+static struct posix_thread *next_thread(struct posix_process *p, pid_t *tid)
+{
+	unsigned long flags = uk_smp_lock(&tid_lock);
+	struct posix_thread *pt = NULL;
+
+	while (*tid < TIDMAP_SIZE) {
+		pt = tid2pthread((*tid)++);
+		if (pt && pt->process == p) {
+			pthread_get(pt);
+			uk_thread_get(pt->thread);
+			break;
+		}
+		pt = NULL;
+	}
+	uk_smp_unlock(&tid_lock, flags);
+	return pt;
+}
+
+static void put_thread(struct posix_thread *pt)
+{
+	uk_thread_put(pt->thread);
+	pthread_put(pt);
+}
+
 void pprocess_signal_clear_pending(struct posix_process *proc, int signum)
 {
-	struct posix_thread *thread, *threadn;
+	struct posix_thread *thread;
+	pid_t tid = 1;
 	struct uk_signal *sig;
 
 	if (IS_PENDING(proc->signal->sigqueue, signum)) {
@@ -158,11 +189,10 @@ void pprocess_signal_clear_pending(struct posix_process *proc, int signum)
 			uk_signal_free(proc->_a, sig);
 	}
 
-	uk_pprocess_foreach_pthread(proc, thread, threadn) {
-		if (!IS_PENDING(thread->signal->sigqueue, signum))
-			continue;
+	while ((thread = next_thread(proc, &tid))) {
 		while ((sig = pprocess_signal_dequeue(proc, thread, signum)))
-			uk_signal_free(thread->_a, sig);
+			uk_signal_free(proc->_a, sig);
+		put_thread(thread);
 	}
 }
 
@@ -174,18 +204,31 @@ void pprocess_signal_sigaction_clear(struct kern_sigaction *ks)
 	uk_sigemptyset(&ks->ks_mask);
 }
 
-int pprocess_signal_sigaction_new(struct uk_alloc *alloc, struct uk_signal_pdesc *pd)
+uk_smp_lock_t sigaction_lock = UK_SMP_LOCK_INITIALIZER();
+
+struct kern_sigaction pprocess_sigaction_get(struct posix_process *p, int sn,
+					     bool delivering)
 {
-	pd->sigaction = uk_malloc(alloc, sizeof(struct uk_sigaction));
-	if (unlikely(!pd->sigaction)) {
+	unsigned long flags = uk_smp_lock(&sigaction_lock);
+	struct kern_sigaction action = *KERN_SIGACTION(p, sn);
+
+	if (delivering && (action.ks_flags & SA_RESETHAND))
+		pprocess_signal_sigaction_clear(KERN_SIGACTION(p, sn));
+	uk_smp_unlock(&sigaction_lock, flags);
+	return action;
+}
+
+static struct uk_sigaction *sigaction_new(struct uk_alloc *alloc)
+{
+	struct uk_sigaction *table = uk_malloc(alloc, sizeof(*table));
+
+	if (unlikely(!table)) {
 		uk_pr_err("Could not allocate memory\n");
-		return -ENOMEM;
+		return NULL;
 	}
-
-	pd->sigaction->alloc = alloc;
-	uk_refcount_init(&pd->sigaction->refcnt, 1);
-
-	return 0;
+	table->alloc = alloc;
+	uk_refcount_init(&table->refcnt, 1);
+	return table;
 }
 
 /* Whether @signum, sent to @pproc, ends a pause() or sigsuspend() that
@@ -209,8 +252,8 @@ static bool pthread_signal_takes_queued(struct posix_thread *pthread)
 	pprocess_signal_foreach(signum) {
 		if (IS_MASKED(pthread, signum) || IS_IGNORED(pproc, signum))
 			continue;
-		if (!uk_list_empty(&pthread->signal->sigqueue.list_head[signum]) ||
-		    !uk_list_empty(&pproc->signal->sigqueue.list_head[signum]))
+		if (IS_PENDING(pthread->signal->sigqueue, signum) ||
+		    IS_PENDING(pproc->signal->sigqueue, signum))
 			return true;
 	}
 	return false;
@@ -301,18 +344,24 @@ static bool pthread_signal_interrupt(struct posix_process *pproc,
 {
 	struct uk_thread *t = thread->thread;
 	__bool restarts;
+	long nr;
 
 	if (!t || t == uk_thread_current() || uk_thread_is_exited(t))
 		return false;
-	if (!thread->sys_nr ||
-	    !pthread_signal_interrupts(thread->sys_nr - 1, &restarts))
+	if (thread->state == POSIX_THREAD_BLOCKED_VFORK)
+		return false;
+	nr = __atomic_load_n(&thread->sys_nr, __ATOMIC_ACQUIRE);
+	if (!nr || !pthread_signal_interrupts(nr - 1, &restarts))
 		return false;
 	/* Already asked: the first request decides how the call ends */
 	if (uk_thread_is_interrupted(t))
 		return true;
 
-	thread->sys_restart = restarts &&
-		(KERN_SIGACTION(pproc, signum)->ks_flags & SA_RESTART);
+	__atomic_store_n(&thread->sys_restart,
+			 restarts && (pprocess_sigaction_get(pproc, signum,
+							     false).ks_flags &
+				      SA_RESTART),
+			 __ATOMIC_RELEASE);
 	uk_thread_set_interrupted_signal(t);
 	if (thread->state == POSIX_THREAD_BLOCKED_WAIT)
 		uk_semaphore_up(&thread->wait_semaphore);
@@ -324,8 +373,9 @@ static bool pthread_signal_interrupt(struct posix_process *pproc,
 /* Whether @pproc runs a handler for @signum */
 static bool pprocess_signal_is_caught(struct posix_process *pproc, int signum)
 {
-	return KERN_SIGACTION(pproc, signum)->ks_handler != SIG_DFL &&
-	       KERN_SIGACTION(pproc, signum)->ks_handler != SIG_IGN;
+	void *h = pprocess_sigaction_get(pproc, signum, false).ks_handler;
+
+	return h != SIG_DFL && h != SIG_IGN;
 }
 
 /* Whether @thread is the one to run the handler of @signum, sent to its
@@ -350,10 +400,10 @@ static bool pthread_signal_takes(struct posix_process *pproc,
 int pprocess_signal_send(struct posix_process *proc, int signum,
 			 siginfo_t *siginfo)
 {
-	struct posix_thread *thread, *threadn;
-	struct posix_thread *first = NULL;
+	struct posix_thread *thread;
 	struct uk_signal *sig;
 	bool taken = false;
+	pid_t tid = 1;
 	int rc;
 
 	/* A standard signal pending already stands for this one (see
@@ -393,11 +443,12 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	/* Wake up any threads that may be paused, in sigsuspend() or pause(),
 	 * whoever sent the signal: a SIGCHLD from an exiting child included.
 	 */
-	uk_pprocess_foreach_pthread(proc, thread, threadn) {
+	while ((thread = next_thread(proc, &tid))) {
 		if (pthread_signal_wakes(proc, thread, signum)) {
 			uk_semaphore_up(&thread->signal->deliver_semaphore);
 			taken = true;
 		}
+		put_thread(thread);
 	}
 
 	/* A caught signal is for one thread to take, as on Linux: the first
@@ -410,21 +461,46 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	 */
 	if (taken || !pprocess_signal_is_caught(proc, signum))
 		return 0;
-	uk_pprocess_foreach_pthread(proc, thread, threadn) {
+	tid = 1;
+	while ((thread = next_thread(proc, &tid))) {
 		if (thread->tid == proc->pid) {
-			first = thread;
+			bool main_took = pthread_signal_takes(proc, thread,
+							      signum);
+
+			put_thread(thread);
+			if (main_took)
+				return 0;
 			break;
 		}
+		put_thread(thread);
 	}
-	if (first && pthread_signal_takes(proc, first, signum))
-		return 0;
-	uk_pprocess_foreach_pthread(proc, thread, threadn) {
-		if (thread != first &&
-		    pthread_signal_takes(proc, thread, signum))
+	tid = 1;
+	while ((thread = next_thread(proc, &tid))) {
+		bool peer_took = thread->tid != proc->pid &&
+				 pthread_signal_takes(proc, thread, signum);
+
+		put_thread(thread);
+		if (peer_took)
 			break;
 	}
 
 	return 0;
+}
+
+static bool any_masked(struct posix_process *p, int signum, bool masked)
+{
+	unsigned long flags = uk_smp_lock(&tid_lock);
+	struct posix_thread *pt;
+	bool found = false;
+
+	uk_list_for_each_entry(pt, &p->threads, thread_list_entry) {
+		if (!!IS_MASKED(pt, signum) == masked) {
+			found = true;
+			break;
+		}
+	}
+	uk_smp_unlock(&tid_lock, flags);
+	return found;
 }
 
 /* Whether @signum, once delivered, ends @pproc: SIGKILL, or a signal whose
@@ -433,20 +509,14 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
  */
 static bool pprocess_signal_is_fatal(struct posix_process *pproc, int signum)
 {
-	struct posix_thread *thread, *threadn;
-
 	if (signum == SIGKILL)
 		return true;
-	if (KERN_SIGACTION(pproc, signum)->ks_handler != SIG_DFL)
+	if (pprocess_sigaction_get(pproc, signum, false).ks_handler != SIG_DFL)
 		return false;
 	if (signum < SIGRTMIN &&
 	    !(UK_BIT(signum) & (SIGACT_TERM_MASK | SIGACT_CORE_MASK)))
 		return false;
-	uk_pprocess_foreach_pthread(pproc, thread, threadn) {
-		if (!IS_MASKED(thread, signum))
-			return true;
-	}
-	return false;
+	return any_masked(pproc, signum, false);
 }
 
 /* Make the threads of @pproc, which a signal ends, leave the system
@@ -460,18 +530,19 @@ static bool pprocess_signal_is_fatal(struct posix_process *pproc, int signum)
  */
 void pprocess_signal_interrupt(struct posix_process *pproc)
 {
-	struct posix_thread *thread, *threadn;
+	struct posix_thread *thread;
 	struct uk_thread *t;
+	pid_t tid = 1;
 
-	uk_pprocess_foreach_pthread(pproc, thread, threadn) {
+	while ((thread = next_thread(pproc, &tid))) {
 		t = thread->thread;
 		if (!t || t == uk_thread_current() || uk_thread_is_exited(t))
-			continue;
+			goto next;
 		/* A vfork parent's stack is the running child's until the
 		 * child execs or exits, which wakes the parent.
 		 */
 		if (thread->state == POSIX_THREAD_BLOCKED_VFORK)
-			continue;
+			goto next;
 		uk_thread_set_interrupted(t);
 		if (thread->state == POSIX_THREAD_BLOCKED_WAIT)
 			uk_semaphore_up(&thread->wait_semaphore);
@@ -480,6 +551,8 @@ void pprocess_signal_interrupt(struct posix_process *pproc)
 			uk_semaphore_up(&thread->signal->deliver_semaphore);
 		else if (!uk_thread_is_runnable(t))
 			uk_thread_wake(t);
+next:
+		put_thread(thread);
 	}
 }
 
@@ -491,9 +564,11 @@ void pprocess_signal_interrupt(struct posix_process *pproc)
  */
 static void pprocess_signal_end(struct posix_process *pproc, int signum)
 {
-	if (pproc->term_signal)
+	int expected = 0;
+
+	if (!__atomic_compare_exchange_n(&pproc->term_signal, &expected,
+			signum, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 		return;
-	pproc->term_signal = signum;
 	pprocess_signal_interrupt(pproc);
 }
 
@@ -510,22 +585,14 @@ static void pprocess_signal_end(struct posix_process *pproc, int signum)
 static bool pprocess_signal_spares_init(struct posix_process *pproc,
 					int signum, bool group)
 {
-	struct posix_thread *thread, *threadn;
-
 	if (pproc->pid != UK_PID_INIT ||
-	    (!group && pproc == uk_pprocess_current()) ||
-	    KERN_SIGACTION(pproc, signum)->ks_handler != SIG_DFL ||
+	    (!group && uk_pthread_current() && pproc == uk_pprocess_current()) ||
+	    pprocess_sigaction_get(pproc, signum, false).ks_handler != SIG_DFL ||
 	    !(signum == SIGKILL || signum >= SIGRTMIN ||
 	      UK_BIT(signum) & (SIGACT_TERM_MASK | SIGACT_CORE_MASK)))
 		return false;
 
-	if (!group) {
-		uk_pprocess_foreach_pthread(pproc, thread, threadn) {
-			if (IS_MASKED(thread, signum))
-				return false;
-		}
-	}
-	return true;
+	return group || !any_masked(pproc, signum, true);
 }
 
 /* Send @signum to @pproc, unless it ignores it; @pproc is permitted */
@@ -558,28 +625,24 @@ static int pprocess_signal_process_one(struct posix_process *pproc,
 	return rc;
 }
 
-int pprocess_signal_notify_parent(struct posix_process *parent, int signum)
+int pprocess_signal_notify_parent(struct posix_process *parent, int signum,
+				 pid_t child_pid)
 {
-	struct posix_thread *thread, *threadn;
+	siginfo_t info = { .si_signo = signum, .si_code = SI_USER };
 	int rc;
 
 	/* Ignored, it is dropped, as kill() drops it, unless a thread
 	 * blocks it: then, as on Linux, it stays pending for that thread to
 	 * take with sigtimedwait()
 	 */
-	if (pprocess_signal_should_drop(parent, signum)) {
-		uk_pprocess_foreach_pthread(parent, thread, threadn) {
-			if (IS_MASKED(thread, signum))
-				goto send;
-		}
+	if (pprocess_signal_should_drop(parent, signum) &&
+	    !any_masked(parent, signum, true))
 		return 0;
-	}
-
-send:
 	if (pprocess_signal_spares_init(parent, signum, false))
 		return 0;
 
-	rc = pprocess_signal_send(parent, signum, NULL);
+	info.si_pid = child_pid;
+	rc = pprocess_signal_send(parent, signum, &info);
 	if (unlikely(rc))
 		return rc;
 
@@ -594,6 +657,7 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 	struct posix_process *pproc = NULL;
 	bool found = false, sent = false;
 	pid_t pgid = 0;
+	unsigned long flags;
 	int err = 0;
 	int rc;
 
@@ -613,29 +677,41 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 	 *              calling process has permissions to signal, except
 	 *              init and the caller, as Linux does.
 	 */
-	if (!pid)
+	if (!pid) {
+		flags = uk_smp_lock(&tid_lock);
 		pgid = this_process->pgid;
+		uk_smp_unlock(&tid_lock, flags);
+	} else if (pid == INT_MIN)
+		return -ESRCH;
 	else if (pid < -1)
 		pgid = -pid;
 
 	if (pgid || pid == -1) {
-		uk_pprocess_foreach(pproc) {
-			if (pgid ? pproc->pgid != pgid
+		for (pid_t id = 1; id < TIDMAP_SIZE; id++) {
+			flags = uk_smp_lock(&tid_lock);
+			pproc = pid2pprocess(id);
+			if (!pproc || !signal_check_perm(pproc) ||
+			    (pgid ? pproc->pgid != pgid
 				 : (pproc->pid == UK_PID_INIT ||
-				    pproc == this_process))
+				    pproc == this_process))) {
+				uk_smp_unlock(&tid_lock, flags);
 				continue;
-			if (!signal_check_perm(pproc))
-				continue;
+			}
 			found = true;
 			/* As on Linux, a zombie counts but takes nothing */
-			if (!signum || pproc->state != POSIX_PROCESS_RUNNING)
+			if (!signum || pproc->state != POSIX_PROCESS_RUNNING) {
+				uk_smp_unlock(&tid_lock, flags);
 				continue;
+			}
+			pprocess_get(pproc);
+			uk_smp_unlock(&tid_lock, flags);
 			/* One that refuses (a full queue of realtime signals)
 			 * spares none of the rest, as on Linux: the send
 			 * succeeds if any member took it.
 			 */
 			rc = pprocess_signal_process_one(pproc, signum,
 							 siginfo, true);
+			pprocess_put(pproc);
 			if (unlikely(rc))
 				err = rc;
 			else
@@ -647,37 +723,31 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 	}
 
 	/* Default: Send to process with pid */
+	flags = uk_smp_lock(&tid_lock);
 	pproc = pid2pprocess(pid);
-	if (unlikely(!pproc))
-		return -ESRCH;
-
-	if (unlikely(signal_check_perm(pproc) == false))
-		return -EPERM;
-
-	/* If signum == 0 do only pid exist & permissions check */
-	if (!signum)
-		return 0;
-
-	return pprocess_signal_process_one(pproc, signum, siginfo, false);
+	if (!pproc || !signal_check_perm(pproc) || !signum ||
+	    pproc->state != POSIX_PROCESS_RUNNING) {
+		rc = !pproc ? -ESRCH : !signal_check_perm(pproc) ? -EPERM : 0;
+		uk_smp_unlock(&tid_lock, flags);
+		return rc;
+	}
+	pprocess_get(pproc);
+	uk_smp_unlock(&tid_lock, flags);
+	rc = pprocess_signal_process_one(pproc, signum, siginfo, false);
+	pprocess_put(pproc);
+	return rc;
 }
 
-int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
+static int signal_thread(struct posix_thread *pthread, int signum,
+			 siginfo_t *siginfo)
 {
-	struct posix_thread *pthread;
-	struct posix_process *pproc;
+	struct posix_process *pproc = pthread->process;
 	struct uk_signal *sig;
 	int rc;
 
 	/* A number from userland, used as an index below */
 	if (unlikely(signum != 0 && !IS_VALID(signum)))
 		return -EINVAL;
-
-	pthread = tid2pthread(tid);
-	if (unlikely(!pthread))
-		return -EINVAL;
-
-	pproc = tid2pprocess(tid);
-	UK_ASSERT(pproc);
 
 	/* Signal 0 asks whether the thread exists: nothing is queued (it
 	 * has no queue)
@@ -750,6 +820,24 @@ queued:
 	return 0;
 }
 
+int pprocess_signal_thread_do(int tgid, int tid, int signum, siginfo_t *info)
+{
+	unsigned long flags = uk_smp_lock(&tid_lock);
+	struct posix_thread *pt = tid2pthread(tid);
+	int ret;
+
+	if (!pt || (tgid > 0 && pt->process->pid != tgid)) {
+		uk_smp_unlock(&tid_lock, flags);
+		return tgid > 0 ? -ESRCH : -EINVAL;
+	}
+	pthread_get(pt);
+	uk_thread_get(pt->thread);
+	uk_smp_unlock(&tid_lock, flags);
+	ret = signal_thread(pt, signum, info);
+	put_thread(pt);
+	return ret;
+}
+
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE
 /* execve(2): a handler is code of the image being replaced.  Caught
  * signals go back to their default, ignored ones stay ignored, and the
@@ -762,34 +850,31 @@ static int pprocess_signal_execve(void *data)
 	struct posix_process_execve_event_data *event_data = data;
 	struct posix_thread *pthread, *pthreadn;
 	struct posix_process *pproc;
-	struct uk_sigaction *shared;
+	struct uk_sigaction *shared, *table;
+	unsigned long flags;
 	int signum;
-	int rc;
 
 	pproc = pid2pprocess(event_data->pid);
 	UK_ASSERT(pproc);
 
 	/* A table shared with other processes (CLONE_SIGHAND) stays theirs */
+	table = sigaction_new(pproc->_a);
+	if (!table)
+		return -ENOMEM;
+	flags = uk_smp_lock(&sigaction_lock);
 	shared = pproc->signal->sigaction;
-	if (uk_refcount_read(&shared->refcnt) > 1) {
-		rc = pprocess_signal_sigaction_new(pproc->_a, pproc->signal);
-		if (unlikely(rc)) {
-			/* It cleared the pointer: the shared table is still ours */
-			pproc->signal->sigaction = shared;
-			return rc;
-		}
-		memcpy(pproc->signal->sigaction->ks, shared->ks,
-		       sizeof(shared->ks));
-		pprocess_signal_sigaction_release(shared);
-	}
-
 	pprocess_signal_foreach(signum) {
-		if (KERN_SIGACTION(pproc, signum)->ks_handler != SIG_IGN)
-			pprocess_signal_sigaction_clear(
-				KERN_SIGACTION(pproc, signum));
+		pprocess_signal_sigaction_clear(&table->ks[signum]);
+		if (shared->ks[signum].ks_handler == SIG_IGN)
+			table->ks[signum] = shared->ks[signum];
 	}
+	pproc->signal->sigaction = table;
+	uk_smp_unlock(&sigaction_lock, flags);
+	pprocess_signal_sigaction_release(shared);
+	flags = uk_smp_lock(&tid_lock);
 	uk_pprocess_foreach_pthread(pproc, pthread, pthreadn)
 		pthread->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
+	uk_smp_unlock(&tid_lock, flags);
 
 	return UK_EVENT_HANDLED_CONT;
 }
@@ -828,13 +913,13 @@ int pprocess_signal_pdesc_init(struct posix_process *process)
 {
 	struct uk_signal_pdesc *pd;
 	int signum;
-	int rc;
 
 	UK_ASSERT(process);
 	UK_ASSERT(process->signal);
 
 	pd = process->signal;
 
+	pd->queue_lock = (uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();
 	pd->queued_count = 0;
 	pd->queued_max = _POSIX_SIGQUEUE_MAX;
 
@@ -843,9 +928,9 @@ int pprocess_signal_pdesc_init(struct posix_process *process)
 	pprocess_signal_foreach(signum)
 		UK_INIT_LIST_HEAD(&pd->sigqueue.list_head[signum]);
 
-	rc = pprocess_signal_sigaction_new(process->_a, pd);
-	if (unlikely(rc))
-		return rc;
+	pd->sigaction = sigaction_new(process->_a);
+	if (!pd->sigaction)
+		return -ENOMEM;
 
 	pprocess_signal_foreach(signum)
 		pprocess_signal_sigaction_clear(KERN_SIGACTION(process, signum));
@@ -914,7 +999,8 @@ void pprocess_signal_tdesc_free(struct posix_thread *thread)
 	UK_ASSERT(thread);
 	UK_ASSERT(thread->signal);
 
-	pproc = tid2pprocess(thread->tid);
+	/* The descriptor can outlive its TID slot. It pins the process. */
+	pproc = thread->process;
 	UK_ASSERT(pproc);
 
 	pprocess_signal_foreach(signum)

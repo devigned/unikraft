@@ -13,6 +13,8 @@
 #include <uk/config.h>
 #include <uk/init.h>
 #include <uk/syscall.h>
+#include <uk/spinlock.h>
+#include <uk/lcpu.h>
 
 #include <uk/posix-fdtab.h>
 
@@ -43,6 +45,7 @@ UK_CTASSERT(UK_FDTAB_SIZE <= UK_FD_MAX);
 
 struct uk_fdtab {
 	struct uk_alloc *alloc;
+	uk_spinlock lock;
 	struct uk_fmap fmap;
 #if CONFIG_LIBPOSIX_FDTAB_MULTITAB
 	__atomic refcnt;
@@ -52,6 +55,7 @@ struct uk_fdtab {
 };
 
 static struct uk_fdtab init_fdtab = {
+	.lock = UK_SPINLOCK_INITIALIZER(),
 	.fmap = {
 		.bmap = {
 			.size = UK_FDTAB_SIZE,
@@ -148,6 +152,17 @@ static inline void file_rel(void *p, int flags __maybe_unused)
 		uk_ofile_release((struct uk_ofile *)p);
 }
 
+static int fdtab_put(struct uk_fdtab *tab, const void *entry, int min)
+{
+	unsigned long flags;
+	int fd;
+
+	uk_spin_lock_irqsave(&tab->lock, flags);
+	fd = uk_fmap_put(&tab->fmap, entry, min);
+	uk_spin_unlock_irqrestore(&tab->lock, flags);
+	return fd;
+}
+
 /* Ops */
 
 int uk_fdtab_open_desc(struct uk_ofile *of, unsigned int mode)
@@ -156,7 +171,7 @@ int uk_fdtab_open_desc(struct uk_ofile *of, unsigned int mode)
 	const void *entry = fdtab_encode(of,
 		(mode & O_CLOEXEC) ? UK_FDTAB_CLOEXEC : 0);
 
-	fd = uk_fmap_put(&active_fdtab->fmap, entry, 0);
+	fd = fdtab_put(active_fdtab, entry, 0);
 	if (unlikely(fd >= UK_FDTAB_SIZE))
 		return -ENFILE;
 	return fd;
@@ -198,30 +213,36 @@ int uk_fdtab_setflags(int fd, int flags)
 	void *p;
 	struct fdval v;
 	const void *newp;
+	unsigned long irqf;
 
 	if (flags & ~O_CLOEXEC)
 		return -EINVAL;
 
 	fmap = &active_fdtab->fmap;
 
-	p = uk_fmap_critical_take(fmap, fd);
-	if (!p)
-		return -EBADF;
-	v = fdtab_decode(p);
-	v.flags &= ~UK_FDTAB_CLOEXEC;
-	v.flags |= flags ? UK_FDTAB_CLOEXEC : 0;
-
-	newp = fdtab_encode(v.p, v.flags);
-	uk_fmap_critical_put(fmap, fd, newp);
-	return 0;
+	uk_spin_lock_irqsave(&active_fdtab->lock, irqf);
+	p = uk_fmap_lookup(fmap, fd);
+	if (p) {
+		v = fdtab_decode(p);
+		v.flags &= ~UK_FDTAB_CLOEXEC;
+		v.flags |= flags ? UK_FDTAB_CLOEXEC : 0;
+		newp = fdtab_encode(v.p, v.flags);
+		uk_fmap_set(fmap, fd, newp);
+	}
+	uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
+	return p ? 0 : -EBADF;
 }
 
 int uk_fdtab_getflags(int fd)
 {
-	void *p = uk_fmap_lookup(&active_fdtab->fmap, fd);
+	void *p;
+	unsigned long irqf;
 	struct fdval v;
 	int ret;
 
+	uk_spin_lock_irqsave(&active_fdtab->lock, irqf);
+	p = uk_fmap_lookup(&active_fdtab->fmap, fd);
+	uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 	if (!p)
 		return -EBADF;
 
@@ -241,7 +262,7 @@ int uk_fdtab_legacy_open(struct vfscore_file *vf)
 
 	fhold(vf);
 	entry = fdtab_encode(vf, UK_FDTAB_VFSCORE);
-	fd = uk_fmap_put(&active_fdtab->fmap, entry, 0);
+	fd = fdtab_put(active_fdtab, entry, 0);
 	if (fd >= UK_FDTAB_SIZE)
 		goto err_out;
 	vf->fd = fd;
@@ -255,8 +276,11 @@ struct vfscore_file *uk_fdtab_legacy_get(int fd)
 {
 	struct uk_fmap *fmap = &active_fdtab->fmap;
 	struct vfscore_file *vf = NULL;
-	void *p = uk_fmap_critical_take(fmap, fd);
+	unsigned long irqf;
+	void *p;
 
+	uk_spin_lock_irqsave(&active_fdtab->lock, irqf);
+	p = uk_fmap_lookup(fmap, fd);
 	if (p) {
 		struct fdval v = fdtab_decode(p);
 
@@ -264,8 +288,8 @@ struct vfscore_file *uk_fdtab_legacy_get(int fd)
 			vf = (struct vfscore_file *)v.p;
 			fhold(vf);
 		}
-		uk_fmap_critical_put(fmap, fd, p);
 	}
+	uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 	return vf;
 }
 #endif /* CONFIG_LIBVFSCORE */
@@ -274,13 +298,15 @@ int uk_fdtab_shim_get(int fd, union uk_shim_file *out)
 {
 	struct uk_fmap *fmap;
 	void *p;
+	unsigned long irqf;
 
 	if (fd < 0)
 		return -1;
 
 	fmap = &active_fdtab->fmap;
 
-	p = uk_fmap_critical_take(fmap, fd);
+	uk_spin_lock_irqsave(&active_fdtab->lock, irqf);
+	p = uk_fmap_lookup(fmap, fd);
 	if (p) {
 		struct fdval v = fdtab_decode(p);
 
@@ -289,7 +315,7 @@ int uk_fdtab_shim_get(int fd, union uk_shim_file *out)
 			struct vfscore_file *vf = (struct vfscore_file *)v.p;
 
 			fhold(vf);
-			uk_fmap_critical_put(fmap, fd, p);
+			uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 			out->vfile = vf;
 			return UK_SHIM_LEGACY;
 		} else
@@ -298,11 +324,12 @@ int uk_fdtab_shim_get(int fd, union uk_shim_file *out)
 			struct uk_ofile *of = (struct uk_ofile *)v.p;
 
 			uk_ofile_acquire(of);
-			uk_fmap_critical_put(fmap, fd, p);
+			uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 			out->ofile = of;
 			return UK_SHIM_OFILE;
 		}
 	}
+	uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 	return -1;
 }
 #endif /* CONFIG_LIBPOSIX_FDTAB_LEGACY_SHIM */
@@ -312,14 +339,12 @@ static struct fdval _fdtab_get(struct uk_fdtab *tab, int fd)
 	struct fdval ret = { NULL, 0 };
 
 	if (fd >= 0) {
-		/* Need to refcount atomically => critical take & put */
 		struct uk_fmap *fmap = &tab->fmap;
-		void *p = uk_fmap_critical_take(fmap, fd);
+		void *p = uk_fmap_lookup(fmap, fd);
 
 		if (p) {
 			ret = fdtab_decode(p);
 			file_acq(ret.p, ret.flags);
-			uk_fmap_critical_put(fmap, fd, p);
 		}
 	}
 	return ret;
@@ -327,7 +352,12 @@ static struct fdval _fdtab_get(struct uk_fdtab *tab, int fd)
 
 struct uk_ofile *uk_fdtab_get(int fd)
 {
-	struct fdval v = _fdtab_get(active_fdtab, fd);
+	struct fdval v;
+	unsigned long irqf;
+
+	uk_spin_lock_irqsave(&active_fdtab->lock, irqf);
+	v = _fdtab_get(active_fdtab, fd);
+	uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 
 #if CONFIG_LIBPOSIX_FDTAB_LEGACY_SHIM
 	/* Report legacy files as not present if called through new API */
@@ -344,18 +374,20 @@ static void fdtab_cleanup(struct uk_fdtab *tab, int all)
 	struct uk_fmap *fmap = &tab->fmap;
 
 	for (int i = 0; i < UK_FDTAB_SIZE; i++) {
-		void *p = uk_fmap_lookup(fmap, i);
+		void *p;
+		unsigned long flags;
 
+		uk_spin_lock_irqsave(&tab->lock, flags);
+		p = uk_fmap_lookup(fmap, i);
+		if (p && (all || (fdtab_decode(p).flags & UK_FDTAB_CLOEXEC)))
+			uk_fmap_set(fmap, i, NULL);
+		else
+			p = NULL;
+		uk_spin_unlock_irqrestore(&tab->lock, flags);
 		if (p) {
 			struct fdval v = fdtab_decode(p);
 
-			if (all || (v.flags & UK_FDTAB_CLOEXEC)) {
-				void **pp __maybe_unused;
-
-				pp = uk_fmap_take(fmap, i);
-				UK_ASSERT(p == pp);
-				file_rel(v.p, v.flags);
-			}
+			file_rel(v.p, v.flags);
 		}
 	}
 }
@@ -367,11 +399,21 @@ void uk_fdtab_cloexec(void)
 
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE
 #if CONFIG_LIBPOSIX_FDTAB_MULTITAB
+static struct uk_fdtab *fdtab_duplicate(struct uk_fdtab *tab);
+static void fdtab_free(struct uk_fdtab *tab);
+
 static int fdtab_handle_execve(void *data)
 {
 	struct posix_process_execve_event_data *edat = data;
-	struct uk_fdtab *tab = uk_thread_uktls_var(edat->thread, active_fdtab);
+	struct uk_fdtab **slot = &uk_thread_uktls_var(edat->thread, active_fdtab);
+	struct uk_fdtab *old = *slot;
+	struct uk_fdtab *tab = fdtab_duplicate(old);
 
+	if (!tab)
+		return -ENOMEM;
+	*slot = tab;
+	if (uk_refcount_release(&old->refcnt))
+		fdtab_free(old);
 	fdtab_cleanup(tab, 0);
 	return UK_EVENT_HANDLED_CONT;
 }
@@ -406,10 +448,6 @@ static void term_posix_fdtab(struct uk_term_ctx *tctx __unused)
 /**
  * Duplicate the current fdtab and return a pointer to the copy.
  *
- * NOTE: This is a basic implementation that does not guarantee atomicity of the
- * clone operation; we optimistically assume this will not break anything.
- * Please revisit if this turns out to be false.
- *
  * @param tab fdtab to duplicate
  *
  * @return
@@ -419,6 +457,7 @@ static void term_posix_fdtab(struct uk_term_ctx *tctx __unused)
 static struct uk_fdtab *fdtab_duplicate(struct uk_fdtab *tab)
 {
 	struct uk_fdtab *ret = uk_malloc(tab->alloc, sizeof(*ret));
+	unsigned long flags;
 
 	if (unlikely(!ret))
 		return NULL;
@@ -432,6 +471,9 @@ static struct uk_fdtab *fdtab_duplicate(struct uk_fdtab *tab)
 		.map = ret->_fdmap
 	};
 	uk_refcount_init(&ret->refcnt, 1);
+	uk_spin_init(&ret->lock);
+	uk_fmap_init(&ret->fmap);
+	uk_spin_lock_irqsave(&tab->lock, flags);
 	for (int i = 0; i < UK_FDTAB_SIZE; i++) {
 		struct fdval v = _fdtab_get(tab, i);
 		const void *entry = NULL;
@@ -440,6 +482,7 @@ static struct uk_fdtab *fdtab_duplicate(struct uk_fdtab *tab)
 			entry = fdtab_encode(v.p, v.flags);
 		uk_fmap_set(&ret->fmap, i, entry);
 	}
+	uk_spin_unlock_irqrestore(&tab->lock, flags);
 	return ret;
 }
 
@@ -540,8 +583,11 @@ int uk_sys_close(int fd)
 {
 	void *p;
 	struct fdval v;
+	unsigned long flags;
 
+	uk_spin_lock_irqsave(&active_fdtab->lock, flags);
 	p = uk_fmap_take(&active_fdtab->fmap, fd);
+	uk_spin_unlock_irqrestore(&active_fdtab->lock, flags);
 	if (!p)
 		return -EBADF;
 	v = fdtab_decode(p);
@@ -555,6 +601,7 @@ int uk_sys_dup3(int oldfd, int newfd, int flags)
 	struct fdval dup;
 	void *prevp;
 	const void *newent;
+	unsigned long irqf;
 
 	if (oldfd == newfd)
 		return -EINVAL;
@@ -564,15 +611,19 @@ int uk_sys_dup3(int oldfd, int newfd, int flags)
 	if (flags & ~O_CLOEXEC)
 		return -EINVAL;
 
+	uk_spin_lock_irqsave(&active_fdtab->lock, irqf);
 	dup = _fdtab_get(active_fdtab, oldfd);
-	if (!dup.p)
+	if (!dup.p) {
+		uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 		return -EBADF; /* oldfd not open */
+	}
 	dup.flags &= ~UK_FDTAB_CLOEXEC;
 	dup.flags |= flags ? UK_FDTAB_CLOEXEC : 0;
 
 	prevp = NULL;
 	newent = fdtab_encode(dup.p, dup.flags);
 	r = uk_fmap_xchg(&active_fdtab->fmap, newfd, newent, &prevp);
+	uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 	UK_ASSERT(!r); /* newfd should be in range */
 	if (prevp) {
 		struct fdval prevv = fdtab_decode(prevp);
@@ -585,7 +636,7 @@ int uk_sys_dup3(int oldfd, int newfd, int flags)
 int uk_sys_dup2(int oldfd, int newfd)
 {
 	if (oldfd == newfd)
-		if (uk_fmap_lookup(&active_fdtab->fmap, oldfd))
+		if (uk_fdtab_getflags(oldfd) >= 0)
 			return newfd;
 		else
 			return -EBADF;
@@ -598,20 +649,25 @@ int uk_sys_dup_min(int oldfd, int min, int flags)
 	struct fdval dup;
 	const void *newent;
 	int fd;
+	unsigned long irqf;
 
 	if (oldfd < 0)
 		return -EBADF;
 	if (flags & ~O_CLOEXEC)
 		return -EINVAL;
 
+	uk_spin_lock_irqsave(&active_fdtab->lock, irqf);
 	dup = _fdtab_get(active_fdtab, oldfd);
-	if (!dup.p)
+	if (!dup.p) {
+		uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 		return -EBADF;
+	}
 	dup.flags &= ~UK_FDTAB_CLOEXEC;
 	dup.flags |= flags ? UK_FDTAB_CLOEXEC : 0;
 
 	newent = fdtab_encode(dup.p, dup.flags);
 	fd = uk_fmap_put(&active_fdtab->fmap, newent, min);
+	uk_spin_unlock_irqrestore(&active_fdtab->lock, irqf);
 	if (fd >= UK_FDTAB_SIZE) {
 		file_rel(dup.p, dup.flags);
 		return -ENFILE;

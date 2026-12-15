@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include "environ.h"
 
-char *getenv(const char *name)
+char *env_get_locked(const char *name)
 {
 	size_t l = strchrnul(name, '=') - name;
 	if (l && !name[l] && __environ)
@@ -24,4 +24,14 @@ char *getenv(const char *name)
 			if (!strncmp(name, *e, l) && l[*e] == '=')
 				return *e + l+1;
 	return 0;
+}
+
+char *getenv(const char *name)
+{
+	char *value;
+
+	env_lock();
+	value = env_get_locked(name);
+	env_unlock();
+	return value;
 }

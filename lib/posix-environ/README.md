@@ -4,6 +4,11 @@ This library implements the POSIX environment variables related functions such a
 
 The environment variables are held into a 2D array named `__environ`, which keeps the name of the environment variable and its value.
 
+With scheduler mutexes enabled, the library serializes lookups and
+changes to the array. `getenv()` returns a borrowed pointer. Callers
+must exclude changes while using that pointer or walking `environ`
+directly. `putenv()` does not copy its argument.
+
 ## Configuring Applications to Use `posix-environ`
 
 An Unikraft application that uses the `posix-environ` library will use code snippets such as the one below:
