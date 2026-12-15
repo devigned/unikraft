@@ -705,6 +705,7 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 	/* Kernel threads stay with the boot CPU: drivers and the
 	 * platform's host interface run there.
 	 */
+	uk_thread_pin(t);
 	return uk_sched_thread_add_cpu(s, t, 0);
 }
 

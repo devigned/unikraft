@@ -202,7 +202,9 @@ static inline __u64 read_ttbr0_root(void)
  */
 static void ap_prefault_writable_image(void)
 {
-	__uptr p = ALIGN_DOWN((__uptr)_erodata, __PAGE_SIZE);
+	__uptr start = (__uptr)_tls_start != (__uptr)_etdata ?
+		       (__uptr)_tls_start : (__uptr)_data;
+	__uptr p = ALIGN_DOWN(start, __PAGE_SIZE);
 	__uptr end = ALIGN_UP((__uptr)_end, __PAGE_SIZE);
 
 	for (; p < end; p += __PAGE_SIZE) {

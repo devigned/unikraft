@@ -115,14 +115,16 @@ parked AP outside the lock.  External callers locking a thread's queue
 use `uk_sched_thread_lock()` to re-verify `t->cpu` after acquiring the
 lock.
 
-Kernel threads, idle threads, `vfork()` children while borrowing the
-parent's stack, and any thread entering a BSP-only host path (`stdin`,
-`/dev/hlcall`, async host-call batch) carry `UK_THREADF_PINNED` and are
-never stolen.  `execve()` clears `UK_THREADF_PINNED` once running on
-`stack_new` and yields after returning a `vfork()` stack so pipeline
-stages can spread across idle APs.  `uk_plat_native_sysctx_load()`
-rebases saved kernel per-CPU `GS_BASE` strides onto the current CPU
-after migration while preserving non-zero user `GS_BASE` values.
+Kernel threads, root threads added via `uk_sched_thread_add()`, idle
+threads, `vfork()` children while borrowing the parent's stack, and any
+thread entering a BSP-only host path (`stdin`, `/dev/hlcall`, async
+host-call batch) carry `UK_THREADF_PINNED` and are never stolen.
+`execve()` clears `UK_THREADF_PINNED` and yields when switching a
+`vfork()` child onto `stack_new` so pipeline stages can spread across
+idle APs, while keeping non-`vfork` pinned callers on CPU 0.
+`uk_plat_native_sysctx_load()` rebases saved kernel per-CPU `GS_BASE`
+strides onto the current CPU after migration while preserving non-zero
+user `GS_BASE` values.
 
 `uk_sched_ctx_switch_release()` clears `prev->oncpu` in assembly only
 after switching to `next`'s stack, so a remote terminator waiting on

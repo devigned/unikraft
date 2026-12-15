@@ -46,9 +46,13 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 
 #if CONFIG_UKPLAT_SMP_SYNC
 	from_vfork = uk_thread_is_pinned(this_thread) && !stack_old;
-#endif
+	/* Switched onto stack_new: release any vfork pin and borrowed stack. */
+	if (from_vfork)
+		uk_thread_unpin(this_thread);
+#else
 	/* Switched onto stack_new: release any vfork pin and borrowed stack. */
 	uk_thread_unpin(this_thread);
+#endif
 	pthread_return_vfork_stack(pthread);
 	if (stack_old)
 		uk_free(this_thread->_mem.stack_a, stack_old);
