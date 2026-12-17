@@ -135,14 +135,14 @@ static inline int uk_refcount_acquire_if_not_zero(__atomic *ref)
 {
 	__u32 old;
 
-	__refcnt_assert(ref != __NULL && ref->counter < __U32_MAX);
+	__refcnt_assert(ref != __NULL);
 
-	old = ref->counter;
+	old = uk_load_n(&ref->counter);
 	for (;;) {
 		if (old == 0)
 			return 0;
-		if (uk_compare_exchange_sync(&ref->counter, old, (old + 1))
-				== (old + 1))
+		__refcnt_assert(old < __U32_MAX);
+		if (uk_compare_exchange_n(&ref->counter, &old, old + 1))
 			return 1;
 	}
 }
@@ -166,8 +166,8 @@ static inline __u32 uk_refcount_read(const __atomic *ref)
  * @param ref
  *	Reference to the atomic counter.
  * @return
- *	0: Failed to acquire the counter.
- *	1: Success in acquiring the counter.
+ *	0: Failed to release the counter.
+ *	1: Success in releasing the counter.
  */
 static inline int uk_refcount_release_if_not_last(__atomic *ref)
 {
@@ -175,12 +175,11 @@ static inline int uk_refcount_release_if_not_last(__atomic *ref)
 
 	__refcnt_assert(ref != __NULL);
 
-	old = ref->counter;
+	old = uk_load_n(&ref->counter);
 	for (;;) {
-		if (old == 1)
+		if (old <= 1)
 			return 0;
-		if (uk_compare_exchange_sync(&ref->counter, old, (old - 1))
-				== (old - 1))
+		if (uk_compare_exchange_n(&ref->counter, &old, old - 1))
 			return 1;
 	}
 }
