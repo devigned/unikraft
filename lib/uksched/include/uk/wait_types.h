@@ -25,6 +25,8 @@ struct uk_waitq_ticket {
 	struct uk_waitq *wq;
 	/* Value & interpretation up to consumers of waitq */
 	__uptr cookie;
+	/* Non-zero once uk_waitq_wake_up_one() has claimed this ticket */
+	int woken_one;
 };
 
 #define UK_WAITQ_TICKET_INITIALIZER { .wq = __NULL }

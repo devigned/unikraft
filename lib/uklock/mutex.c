@@ -42,20 +42,20 @@ void _uk_mutex_lock_wait(struct uk_mutex *m, __uptr tid, __uptr v)
 
 	for (;;) {
 		if (v == _UK_MUTEX_UNOWNED) {
-			if (_uk_mutex_lock_fetch(m, &v, tid))
+			if (_uk_mutex_lock_fetch(m, &v,
+						 tid | _UK_MUTEX_CONTESTED))
 				break;
 			continue;
 		}
 
 		UK_ASSERT(v != _UK_MUTEX_UNOWNED);
 
-		if ((v & _UK_MUTEX_CONTESTED) == 0 &&
-		    !__atomic_compare_exchange_n(&m->lock, &v,
-						 v | _UK_MUTEX_CONTESTED,
-						 0,
-						 __ATOMIC_SEQ_CST,
-						 __ATOMIC_SEQ_CST)) {
-			continue;
+		if ((v & _UK_MUTEX_CONTESTED) == 0) {
+			if (!__atomic_compare_exchange_n(
+				    &m->lock, &v, v | _UK_MUTEX_CONTESTED, 0,
+				    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+				continue;
+			v |= _UK_MUTEX_CONTESTED;
 		}
 
 		/* From this point, we know that the other side will also go
@@ -64,7 +64,7 @@ void _uk_mutex_lock_wait(struct uk_mutex *m, __uptr tid, __uptr v)
 		 */
 		uk_waitq_wait_event(
 			&m->wait,
-			(tmp = __atomic_load_n(&m->lock, __ATOMIC_RELAXED)) !=
+			(tmp = __atomic_load_n(&m->lock, __ATOMIC_ACQUIRE)) !=
 			v);
 
 		v = tmp;
@@ -97,8 +97,8 @@ int _uk_mutex_trylock_wait(struct uk_mutex *m, __uptr tid, __uptr v)
 
 void _uk_mutex_unlock_wait(struct uk_mutex *m)
 {
-	__atomic_store_n(&m->lock, _UK_MUTEX_UNOWNED, __ATOMIC_RELEASE);
-	uk_waitq_wake_up(&m->wait);
+	__atomic_store_n(&m->lock, _UK_MUTEX_UNOWNED, __ATOMIC_SEQ_CST);
+	uk_waitq_wake_up_one(&m->wait);
 }
 
 #ifdef CONFIG_LIBUKLOCK_MUTEX_METRICS

@@ -57,6 +57,18 @@
 #define BFA_DIRECT_MAPPED		CONFIG_LIBUKPAGING_DIRECTMAP
 #endif /* !CONFIG_LIBUKFALLOCBUDDY_DEBUG */
 
+#if CONFIG_HAVE_SMP && !defined(CONFIG_LIBUKFALLOCBUDDY_DEBUG)
+#define BFA_USE_MAGAZINE		1
+#define BFA_MAG_CAP			32U
+#define BFA_MAG_BATCH			16U
+
+struct bfa_mag {
+	uk_smp_lock_t lock;
+	unsigned int count;
+	__paddr_t frames[BFA_MAG_CAP];
+} __align(64);
+#endif /* CONFIG_HAVE_SMP && !CONFIG_LIBUKFALLOCBUDDY_DEBUG */
+
 #define BFA_MAX_ALLOC_SHIFT		CONFIG_LIBUKFALLOCBUDDY_MAX_ALLOC_ORDER
 #if BFA_MAX_ALLOC_SHIFT < UK_PAGING_PAGE_SHIFT
 #error The max allocation size must be greater than or equal to the frame size
@@ -117,6 +129,13 @@ struct bfa_zone {
 
 	struct bfa_zone *next;
 
+#if BFA_USE_MAGAZINE
+	/* Append-only list link and per-frame magazine state bitmaps */
+	struct bfa_zone *all_next;
+	bfa_zbit_word_t *mag_owned;
+	bfa_zbit_word_t *mag_live;
+#endif /* BFA_USE_MAGAZINE */
+
 #ifdef CONFIG_LIBUKFALLOCBUDDY_STATS
 	unsigned long nr_allocs[BFA_LEVELS][BFA_LEVELS]; /* from -> to */
 	unsigned long nr_frees[BFA_LEVELS][BFA_LEVELS]; /* from -> to */
@@ -174,6 +193,16 @@ struct buddy_framealloc {
 	 * not wait on other CPUs, nor fault, while it holds it
 	 */
 	uk_smp_lock_t lock;
+
+#if BFA_USE_MAGAZINE
+	/* Append-only zone list for lockless address validation, and per-CPU
+	 * order-0 (4 KiB) frame magazines. Lock order is strictly
+	 * bfa->lock -> mag[cpu].lock; frames held here remain allocated in
+	 * zone bitmaps and counted in fa.free_memory until handed out.
+	 */
+	struct bfa_zone *zone_list;
+	struct bfa_mag mag[CONFIG_UKPLAT_CPU_MAXCOUNT];
+#endif /* BFA_USE_MAGAZINE */
 };
 
 /* Forward declarations */
@@ -486,6 +515,10 @@ static inline __sz bfa_zone_metadata_size(unsigned long frames)
 		size += BFA_Lx_ZBIT_WORDS(frames, lvl) *
 				sizeof(bfa_zbit_word_t);
 
+#if BFA_USE_MAGAZINE
+	size += 2 * BFA_Lx_ZBIT_WORDS(frames, 0) * sizeof(bfa_zbit_word_t);
+#endif /* BFA_USE_MAGAZINE */
+
 	return size;
 }
 
@@ -537,6 +570,18 @@ static struct bfa_zone *bfa_zone_init(void *buffer, __paddr_t start, __sz len,
 		zn->bitmap[lvl] = zn->bitmap[lvl - 1] + bm_words;
 	} while (1);
 
+#if BFA_USE_MAGAZINE
+	{
+		__sz l0_words = BFA_Lx_ZBIT_WORDS(frames, 0);
+
+		zn->all_next = __NULL;
+		zn->mag_owned = zn->bitmap[BFA_LEVELS - 1] + bm_words;
+		zn->mag_live = zn->mag_owned + l0_words;
+		memset_isr(zn->mag_owned, 0,
+			   2 * l0_words * sizeof(bfa_zbit_word_t));
+	}
+#endif /* BFA_USE_MAGAZINE */
+
 	return zn;
 }
 
@@ -558,6 +603,11 @@ static inline void bfa_zone_add(struct buddy_framealloc *bfa,
 		zone->next = zone;
 		bfa->zones = zone;
 	}
+
+#if BFA_USE_MAGAZINE
+	zone->all_next = bfa->zone_list;
+	__atomic_store_n(&bfa->zone_list, zone, __ATOMIC_RELEASE);
+#endif /* BFA_USE_MAGAZINE */
 }
 
 #ifdef BFA_DIRECT_MAPPED
@@ -642,6 +692,22 @@ static inline struct bfa_zone *bfa_paddr_to_zone(struct buddy_framealloc *bfa,
 	return __NULL;
 }
 
+static inline void bfa_memfree_add(struct buddy_framealloc *bfa, __sz bytes)
+{
+	__atomic_add_fetch(&bfa->fa.free_memory, bytes, __ATOMIC_RELAXED);
+	uk_falloc_stats_global_memfree_incr(bytes);
+}
+
+static inline void bfa_memfree_sub(struct buddy_framealloc *bfa, __sz bytes)
+{
+	__sz prev __maybe_unused;
+
+	prev = __atomic_fetch_sub(&bfa->fa.free_memory, bytes,
+				  __ATOMIC_RELAXED);
+	UK_ASSERT(prev >= bytes);
+	uk_falloc_stats_global_memfree_decr(bytes);
+}
+
 static inline void bfa_fl_add_tail(struct buddy_framealloc *bfa,
 				   struct bfa_memblock *mb)
 {
@@ -649,9 +715,7 @@ static inline void bfa_fl_add_tail(struct buddy_framealloc *bfa,
 	bfa->free_list_map |= (1 << mb->level);
 
 	UK_ASSERT(mb->level < BFA_LEVELS);
-	bfa->fa.free_memory += BFA_Lx_SIZE(mb->level);
-
-	uk_falloc_stats_global_memfree_incr(BFA_Lx_SIZE(mb->level));
+	bfa_memfree_add(bfa, BFA_Lx_SIZE(mb->level));
 }
 
 static inline void bfa_fl_add(struct buddy_framealloc *bfa,
@@ -661,9 +725,7 @@ static inline void bfa_fl_add(struct buddy_framealloc *bfa,
 	bfa->free_list_map |= (1 << mb->level);
 
 	UK_ASSERT(mb->level < BFA_LEVELS);
-	bfa->fa.free_memory += BFA_Lx_SIZE(mb->level);
-
-	uk_falloc_stats_global_memfree_incr(BFA_Lx_SIZE(mb->level));
+	bfa_memfree_add(bfa, BFA_Lx_SIZE(mb->level));
 }
 
 static inline void bfa_fl_del(struct buddy_framealloc *bfa,
@@ -674,10 +736,7 @@ static inline void bfa_fl_del(struct buddy_framealloc *bfa,
 		bfa->free_list_map ^= (1 << mb->level);
 
 	UK_ASSERT(mb->level < BFA_LEVELS);
-	UK_ASSERT(bfa->fa.free_memory >= BFA_Lx_SIZE(mb->level));
-	bfa->fa.free_memory -= BFA_Lx_SIZE(mb->level);
-
-	uk_falloc_stats_global_memfree_decr(BFA_Lx_SIZE(mb->level));
+	bfa_memfree_sub(bfa, BFA_Lx_SIZE(mb->level));
 
 #ifdef CONFIG_LIBUKFALLOCBUDDY_DEBUG
 	memset_isr(mb, 0xCD, sizeof(struct bfa_memblock));
@@ -1146,7 +1205,9 @@ static int bfa_do_alloc_any(struct buddy_framealloc *bfa, __paddr_t *paddr,
 	if (unlikely(!mb)) {
 		uk_pr_debug("%"__PRIuptr": Out of continuous physical memory"
 			    " (req: %"__PRIsz" free: %"__PRIsz")\n",
-			    (__uptr)bfa, len, bfa->fa.free_memory);
+			    (__uptr)bfa, len,
+			    __atomic_load_n(&bfa->fa.free_memory,
+					    __ATOMIC_RELAXED));
 
 		return -ENOMEM;
 	}
@@ -1208,6 +1269,324 @@ static int bfa_do_alloc_any(struct buddy_framealloc *bfa, __paddr_t *paddr,
 	return 0;
 }
 
+#if BFA_USE_MAGAZINE
+static inline struct bfa_zone *
+bfa_mag_find_zone(struct buddy_framealloc *bfa, __paddr_t paddr)
+{
+	struct bfa_zone *zn = __atomic_load_n(&bfa->zone_list,
+					      __ATOMIC_ACQUIRE);
+
+	while (zn) {
+		if (paddr >= zn->start && paddr < zn->end)
+			return zn;
+		zn = zn->all_next;
+	}
+	return __NULL;
+}
+
+static inline void bfa_mag_bit_addr(bfa_zbit_word_t *bm, struct bfa_zone *zn,
+				    __paddr_t paddr, bfa_zbit_word_t **word,
+				    bfa_zbit_word_t *mask)
+{
+	unsigned long idx = (paddr - zn->start) >> UK_PAGING_PAGE_SHIFT;
+
+	UK_ASSERT(idx < zn->nr_blocks);
+	*word = bm + (idx / BITS_PER_ZBIT_WORD);
+	*mask = 1UL << (idx & (BITS_PER_ZBIT_WORD - 1));
+}
+
+static inline void bfa_mag_set_owned_locked(struct bfa_zone *zn,
+					    __paddr_t paddr)
+{
+	bfa_zbit_word_t *word, mask;
+
+	bfa_mag_bit_addr(zn->mag_owned, zn, paddr, &word, &mask);
+	UK_ASSERT((*word & mask) == 0);
+	*word |= mask;
+}
+
+static inline void bfa_mag_clr_owned_locked(struct bfa_zone *zn,
+					    __paddr_t paddr)
+{
+	bfa_zbit_word_t *word, mask;
+
+	bfa_mag_bit_addr(zn->mag_owned, zn, paddr, &word, &mask);
+	UK_ASSERT((*word & mask) == mask);
+	*word &= ~mask;
+}
+
+static inline int bfa_mag_is_owned_locked(struct bfa_zone *zn,
+					  __paddr_t paddr)
+{
+	bfa_zbit_word_t *word, mask;
+
+	bfa_mag_bit_addr(zn->mag_owned, zn, paddr, &word, &mask);
+	return (*word & mask) != 0;
+}
+
+static inline void bfa_mag_set_live(struct bfa_zone *zn, __paddr_t paddr)
+{
+	bfa_zbit_word_t *word, mask, old __maybe_unused;
+
+	bfa_mag_bit_addr(zn->mag_live, zn, paddr, &word, &mask);
+	old = __atomic_fetch_or(word, mask, __ATOMIC_ACQ_REL);
+	UK_ASSERT((old & mask) == 0);
+}
+
+static inline int bfa_mag_try_clr_live(struct bfa_zone *zn, __paddr_t paddr)
+{
+	bfa_zbit_word_t *word, mask, old;
+
+	bfa_mag_bit_addr(zn->mag_live, zn, paddr, &word, &mask);
+	old = __atomic_fetch_and(word, ~mask, __ATOMIC_ACQ_REL);
+	return (old & mask) != 0;
+}
+
+static unsigned int bfa_mag_drain_all_locked(struct buddy_framealloc *bfa)
+{
+	unsigned int cpu, drained = 0;
+
+	for (cpu = 0; cpu < CONFIG_UKPLAT_CPU_MAXCOUNT; cpu++) {
+		struct bfa_mag *m = &bfa->mag[cpu];
+		__paddr_t local[BFA_MAG_CAP];
+		unsigned int n, i;
+		unsigned long mflags;
+
+		if (!__atomic_load_n(&m->count, __ATOMIC_RELAXED))
+			continue;
+
+		mflags = uk_smp_lock(&m->lock);
+		n = m->count;
+		for (i = 0; i < n; i++)
+			local[i] = m->frames[i];
+		__atomic_store_n(&m->count, 0, __ATOMIC_RELAXED);
+		if (n > 0)
+			bfa_memfree_sub(bfa, (__sz)n * UK_PAGING_PAGE_SIZE);
+		uk_smp_unlock(&m->lock, mflags);
+
+		for (i = 0; i < n; i++) {
+			struct bfa_zone *zn = bfa_mag_find_zone(bfa, local[i]);
+			int rc __maybe_unused;
+
+			UK_ASSERT(zn);
+			bfa_mag_clr_owned_locked(zn, local[i]);
+			rc = bfa_do_free(bfa, local[i], UK_PAGING_PAGE_SIZE);
+			UK_ASSERT(rc == 0);
+		}
+		drained += n;
+	}
+	return drained;
+}
+
+static int bfa_mag_alloc(struct buddy_framealloc *bfa, __paddr_t *paddr)
+{
+	__paddr_t batch[BFA_MAG_BATCH];
+	struct bfa_zone *zn;
+	unsigned int me = ukplat_smp_idx();
+	struct bfa_mag *m;
+	unsigned long irqf, mflags;
+	unsigned int n;
+	int rc;
+
+	if (unlikely(me >= CONFIG_UKPLAT_CPU_MAXCOUNT)) {
+		irqf = uk_smp_lock(&bfa->lock);
+		rc = bfa_do_alloc_any(bfa, paddr, UK_PAGING_PAGE_SIZE);
+		if (unlikely(rc == -ENOMEM) && bfa_mag_drain_all_locked(bfa))
+			rc = bfa_do_alloc_any(bfa, paddr, UK_PAGING_PAGE_SIZE);
+		uk_smp_unlock(&bfa->lock, irqf);
+		return rc;
+	}
+
+	m = &bfa->mag[me];
+	mflags = uk_smp_lock(&m->lock);
+	if (m->count > 0) {
+		unsigned int c = m->count - 1;
+		__paddr_t pa = m->frames[c];
+
+		__atomic_store_n(&m->count, c, __ATOMIC_RELAXED);
+		zn = bfa_mag_find_zone(bfa, pa);
+		UK_ASSERT(zn);
+		bfa_mag_set_live(zn, pa);
+		bfa_memfree_sub(bfa, UK_PAGING_PAGE_SIZE);
+		uk_smp_unlock(&m->lock, mflags);
+		*paddr = pa;
+		return 0;
+	}
+	uk_smp_unlock(&m->lock, mflags);
+
+	irqf = uk_smp_lock(&bfa->lock);
+	rc = bfa_do_alloc_any(bfa, &batch[0], UK_PAGING_PAGE_SIZE);
+	if (unlikely(rc == -ENOMEM) && bfa_mag_drain_all_locked(bfa) > 0)
+		rc = bfa_do_alloc_any(bfa, &batch[0], UK_PAGING_PAGE_SIZE);
+	if (unlikely(rc)) {
+		uk_smp_unlock(&bfa->lock, irqf);
+		return rc;
+	}
+
+	zn = bfa_mag_find_zone(bfa, batch[0]);
+	UK_ASSERT(zn);
+	bfa_mag_set_owned_locked(zn, batch[0]);
+	bfa_mag_set_live(zn, batch[0]);
+
+	n = 1;
+	while (n < BFA_MAG_BATCH && bfa->free_list_map != 0) {
+		if (bfa_do_alloc_any(bfa, &batch[n], UK_PAGING_PAGE_SIZE))
+			break;
+		n++;
+	}
+
+	if (n > 1) {
+		unsigned int extra = n - 1;
+		unsigned int room, take, i;
+
+		mflags = uk_smp_lock(&m->lock);
+		room = BFA_MAG_CAP - m->count;
+		take = MIN(extra, room);
+		for (i = 0; i < take; i++) {
+			struct bfa_zone *bzn =
+				bfa_mag_find_zone(bfa, batch[1 + i]);
+
+			UK_ASSERT(bzn);
+			bfa_mag_set_owned_locked(bzn, batch[1 + i]);
+			m->frames[m->count + i] = batch[1 + i];
+		}
+		__atomic_store_n(&m->count, m->count + take, __ATOMIC_RELAXED);
+		if (take > 0)
+			bfa_memfree_add(bfa, (__sz)take * UK_PAGING_PAGE_SIZE);
+		uk_smp_unlock(&m->lock, mflags);
+
+		for (i = take; i < extra; i++) {
+			int frc __maybe_unused;
+
+			frc = bfa_do_free(bfa, batch[1 + i],
+					  UK_PAGING_PAGE_SIZE);
+			UK_ASSERT(frc == 0);
+		}
+	}
+	uk_smp_unlock(&bfa->lock, irqf);
+
+	*paddr = batch[0];
+	return 0;
+}
+
+static int bfa_mag_free(struct buddy_framealloc *bfa, __paddr_t paddr)
+{
+	__paddr_t spill[BFA_MAG_BATCH];
+	struct bfa_zone *zn;
+	unsigned int me = ukplat_smp_idx();
+	struct bfa_mag *m;
+	unsigned long irqf, mflags;
+	unsigned int i, rem;
+	int was_live, rc = 0;
+
+	UK_ASSERT(BFA_Lx_ALIGNED(paddr, 0));
+#ifdef CONFIG_LIBUKPAGING
+	UK_ASSERT(uk_paging_paddr_range_isvalid(paddr, UK_PAGING_PAGE_SIZE));
+#endif /* CONFIG_LIBUKPAGING */
+
+	zn = bfa_mag_find_zone(bfa, paddr);
+	if (unlikely(!zn))
+		return -EFAULT;
+
+	was_live = bfa_mag_try_clr_live(zn, paddr);
+	if (unlikely(!was_live || me >= CONFIG_UKPLAT_CPU_MAXCOUNT)) {
+		irqf = uk_smp_lock(&bfa->lock);
+		if (bfa_mag_is_owned_locked(zn, paddr)) {
+			if (!was_live) {
+				uk_smp_unlock(&bfa->lock, irqf);
+				return -ENOMEM;
+			}
+			bfa_mag_clr_owned_locked(zn, paddr);
+		}
+		rc = bfa_do_free(bfa, paddr, UK_PAGING_PAGE_SIZE);
+		uk_smp_unlock(&bfa->lock, irqf);
+		return rc;
+	}
+
+	m = &bfa->mag[me];
+	mflags = uk_smp_lock(&m->lock);
+	if (m->count < BFA_MAG_CAP) {
+		m->frames[m->count] = paddr;
+		__atomic_store_n(&m->count, m->count + 1, __ATOMIC_RELAXED);
+		bfa_memfree_add(bfa, UK_PAGING_PAGE_SIZE);
+		uk_smp_unlock(&m->lock, mflags);
+		return 0;
+	}
+
+	for (i = 0; i < BFA_MAG_BATCH; i++)
+		spill[i] = m->frames[i];
+	rem = m->count - BFA_MAG_BATCH;
+	for (i = 0; i < rem; i++)
+		m->frames[i] = m->frames[BFA_MAG_BATCH + i];
+	m->frames[rem] = paddr;
+	__atomic_store_n(&m->count, rem + 1, __ATOMIC_RELAXED);
+	bfa_memfree_sub(bfa, (__sz)(BFA_MAG_BATCH - 1) * UK_PAGING_PAGE_SIZE);
+	uk_smp_unlock(&m->lock, mflags);
+
+	irqf = uk_smp_lock(&bfa->lock);
+	for (i = 0; i < BFA_MAG_BATCH; i++) {
+		struct bfa_zone *szn = bfa_mag_find_zone(bfa, spill[i]);
+		int frc;
+
+		UK_ASSERT(szn);
+		bfa_mag_clr_owned_locked(szn, spill[i]);
+		frc = bfa_do_free(bfa, spill[i], UK_PAGING_PAGE_SIZE);
+		UK_ASSERT(frc == 0);
+		if (unlikely(frc && !rc))
+			rc = frc;
+	}
+	uk_smp_unlock(&bfa->lock, irqf);
+	return rc;
+}
+
+static int bfa_mag_release_range_locked(struct buddy_framealloc *bfa,
+					__paddr_t paddr, unsigned long frames)
+{
+	unsigned long i, k;
+
+	for (i = 0; i < frames; i++) {
+		__paddr_t cur = paddr + (i << UK_PAGING_PAGE_SHIFT);
+		struct bfa_zone *zn = bfa_paddr_to_zone(bfa, cur);
+
+		if (unlikely(!zn))
+			goto undo_fault;
+		if (!bfa_mag_is_owned_locked(zn, cur))
+			continue;
+		if (unlikely(!bfa_mag_try_clr_live(zn, cur)))
+			goto undo_nomem;
+	}
+
+	for (i = 0; i < frames; i++) {
+		__paddr_t cur = paddr + (i << UK_PAGING_PAGE_SHIFT);
+		struct bfa_zone *zn = bfa_paddr_to_zone(bfa, cur);
+
+		if (bfa_mag_is_owned_locked(zn, cur))
+			bfa_mag_clr_owned_locked(zn, cur);
+	}
+	return 0;
+
+undo_nomem:
+	for (k = 0; k < i; k++) {
+		__paddr_t cur = paddr + (k << UK_PAGING_PAGE_SHIFT);
+		struct bfa_zone *zn = bfa_paddr_to_zone(bfa, cur);
+
+		if (bfa_mag_is_owned_locked(zn, cur))
+			bfa_mag_set_live(zn, cur);
+	}
+	return -ENOMEM;
+
+undo_fault:
+	for (k = 0; k < i; k++) {
+		__paddr_t cur = paddr + (k << UK_PAGING_PAGE_SHIFT);
+		struct bfa_zone *zn = bfa_paddr_to_zone(bfa, cur);
+
+		if (bfa_mag_is_owned_locked(zn, cur))
+			bfa_mag_set_live(zn, cur);
+	}
+	return -EFAULT;
+}
+#endif /* BFA_USE_MAGAZINE */
+
 static int bfa_alloc(struct uk_falloc *fa, __paddr_t *paddr,
 		     unsigned long frames, unsigned long flags __unused)
 {
@@ -1224,14 +1603,27 @@ static int bfa_alloc(struct uk_falloc *fa, __paddr_t *paddr,
 	/* There is only FALLOC_FLAG_ALIGNED which we implicitly fulfill */
 	UK_ASSERT((flags == 0) || (flags == FALLOC_FLAG_ALIGNED));
 
+#if BFA_USE_MAGAZINE
+	if (frames == 1 && *paddr == UK_PAGING_PADDR_ANY)
+		return bfa_mag_alloc(bfa, paddr);
+#endif /* BFA_USE_MAGAZINE */
+
 	irqf = uk_smp_lock(&bfa->lock);
 	/* If a physical address is given, the caller wants to allocate this
 	 * exact memory range. Otherwise, just take a free one from the list.
 	 */
-	if (*paddr == UK_PAGING_PADDR_ANY)
+	if (*paddr == UK_PAGING_PADDR_ANY) {
 		rc = bfa_do_alloc_any(bfa, paddr, len);
-	else
+#if BFA_USE_MAGAZINE
+		if (unlikely(rc == -ENOMEM) && bfa_mag_drain_all_locked(bfa))
+			rc = bfa_do_alloc_any(bfa, paddr, len);
+#endif /* BFA_USE_MAGAZINE */
+	} else {
+#if BFA_USE_MAGAZINE
+		(void)bfa_mag_drain_all_locked(bfa);
+#endif /* BFA_USE_MAGAZINE */
 		rc = bfa_do_alloc(bfa, *paddr, len);
+	}
 	uk_smp_unlock(&bfa->lock, irqf);
 	return rc;
 }
@@ -1310,6 +1702,10 @@ static int bfa_alloc_from_range(struct uk_falloc *fa, __paddr_t *paddr,
 
 	irqf = uk_smp_lock(&bfa->lock);
 	rc = bfa_do_alloc_any_in_range(bfa, paddr, len, min, max);
+#if BFA_USE_MAGAZINE
+	if (unlikely(rc == -ENOMEM) && bfa_mag_drain_all_locked(bfa) > 0)
+		rc = bfa_do_alloc_any_in_range(bfa, paddr, len, min, max);
+#endif /* BFA_USE_MAGAZINE */
 	uk_smp_unlock(&bfa->lock, irqf);
 	return rc;
 }
@@ -1454,9 +1850,25 @@ static int bfa_free(struct uk_falloc *fa, __paddr_t paddr,
 
 	UK_ASSERT(frames <= (__SZ_MAX / UK_PAGING_PAGE_SIZE));
 
+#if BFA_USE_MAGAZINE
+	if (frames == 1)
+		return bfa_mag_free(bfa, paddr);
+#endif /* BFA_USE_MAGAZINE */
+
 	len = frames * UK_PAGING_PAGE_SIZE;
 
 	irqf = uk_smp_lock(&bfa->lock);
+#if BFA_USE_MAGAZINE
+	if (!BFA_Lx_ALIGNED(paddr, 0) || paddr > (__PADDR_MAX - len)) {
+		uk_smp_unlock(&bfa->lock, irqf);
+		return -EINVAL;
+	}
+	rc = bfa_mag_release_range_locked(bfa, paddr, frames);
+	if (unlikely(rc)) {
+		uk_smp_unlock(&bfa->lock, irqf);
+		return rc;
+	}
+#endif /* BFA_USE_MAGAZINE */
 	rc = bfa_do_free(bfa, paddr, len);
 	uk_smp_unlock(&bfa->lock, irqf);
 	return rc;
@@ -1525,6 +1937,14 @@ int uk_fallocbuddy_init(struct uk_falloc *fa)
 
 	bfa->zones = __NULL;
 	bfa->lock = (uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();
+
+#if BFA_USE_MAGAZINE
+	bfa->zone_list = __NULL;
+	for (i = 0; i < CONFIG_UKPLAT_CPU_MAXCOUNT; i++) {
+		bfa->mag[i].lock = (uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();
+		bfa->mag[i].count = 0;
+	}
+#endif /* BFA_USE_MAGAZINE */
 
 	return rc;
 }

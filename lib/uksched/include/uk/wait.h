@@ -49,6 +49,7 @@ void _uk_waitq_add(struct uk_waitq *wq, struct uk_thread *thread)
 
 	UK_ASSERT(!t->wq);
 	t->wq = wq;
+	t->woken_one = 0;
 	uk_list_add_tail(&t->link, &wq->waiters);
 }
 
@@ -229,6 +230,10 @@ void uk_waitq_set_cookie(__uptr cookie)
 	uk_thread_current()->wait_ticket.cookie = cookie;
 }
 
+static inline
+void _uk_waitq_wake(struct uk_waitq *wq __maybe_unused,
+		    struct uk_waitq_ticket *t);
+
 /**
  * Forcefully cancel the wait ticket of `thread` and remove it from the queue.
  *
@@ -238,11 +243,23 @@ void uk_waitq_set_cookie(__uptr cookie)
 static inline
 void uk_waitq_cancel(struct uk_thread *thread)
 {
-	struct uk_waitq *wq = thread->wait_ticket.wq;
+	struct uk_waitq_ticket *t = &thread->wait_ticket;
+	struct uk_waitq *wq = t->wq;
 	unsigned long flags;
 
 	UK_ASSERT(wq);
 	_uk_waitq_lock(wq, flags);
+	if (t->woken_one) {
+		struct uk_waitq_ticket *next;
+
+		uk_list_for_each_entry(next, &wq->waiters, link) {
+			if (next != t && !next->woken_one) {
+				next->woken_one = 1;
+				_uk_waitq_wake(wq, next);
+				break;
+			}
+		}
+	}
 	_uk_waitq_remove(thread);
 	_uk_waitq_unlock(wq, flags);
 }
@@ -283,10 +300,13 @@ void uk_waitq_wake_up_one(struct uk_waitq *wq)
 	unsigned long flags;
 
 	_uk_waitq_lock(wq, flags);
-	t = uk_list_first_entry_or_null(&wq->waiters,
-					struct uk_waitq_ticket, link);
-	if (t)
-		_uk_waitq_wake(wq, t);
+	uk_list_for_each_entry(t, &wq->waiters, link) {
+		if (!t->woken_one) {
+			t->woken_one = 1;
+			_uk_waitq_wake(wq, t);
+			break;
+		}
+	}
 	_uk_waitq_unlock(wq, flags);
 }
 
