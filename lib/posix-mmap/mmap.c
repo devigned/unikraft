@@ -1032,10 +1032,23 @@ static int mmap_roshare_open(struct uk_vas *vas, int fd, off_t offset,
 	uk_ramfs_set_invalidate(mmap_roshare_invalidate);
 
 	if (npages <= MMAP_ROSHARE_MAX_PAGES) {
-		unsigned int free_slot = MMAP_ROSHARE_MAX_SLOTS;
+		struct mmap_roshare_slice *winner = __NULL;
+		unsigned int free_slot = MMAP_ROSHARE_MAX_SLOTS, k;
 
 		irqf = uk_smp_lock(&roshare_lock);
-		for (;;) {
+		for (k = 0; k < MMAP_ROSHARE_MAX_SLOTS; k++) {
+			struct mmap_roshare_slice *c = roshare_slots[k];
+
+			if (c && c->node == node && c->ver == ver &&
+			    c->offset == offset && c->npages == npages &&
+			    c->pt == pt) {
+				c->refs++;
+				c->lru_seq = ++roshare_lru_seq;
+				winner = c;
+				break;
+			}
+		}
+		while (!winner) {
 			unsigned int lru_idx = MMAP_ROSHARE_MAX_SLOTS, j;
 			uint64_t lru_min = UINT64_MAX;
 
@@ -1070,7 +1083,7 @@ static int mmap_roshare_open(struct uk_vas *vas, int fd, off_t offset,
 				reap = ev;
 			}
 		}
-		if (free_slot < MMAP_ROSHARE_MAX_SLOTS &&
+		if (!winner && free_slot < MMAP_ROSHARE_MAX_SLOTS &&
 		    roshare_cached_pages + npages <= MMAP_ROSHARE_MAX_PAGES) {
 			s->cached = 1;
 			s->lru_seq = ++roshare_lru_seq;
@@ -1079,6 +1092,11 @@ static int mmap_roshare_open(struct uk_vas *vas, int fd, off_t offset,
 		}
 		uk_smp_unlock(&roshare_lock, irqf);
 		roshare_free_list(reap);
+		if (winner) {
+			s->free_next = __NULL;
+			roshare_free_list(s);
+			s = winner;
+		}
 	}
 
 	uk_ramfs_unlock_file(sf.vfile);

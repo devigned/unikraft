@@ -34,7 +34,11 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <uk/config.h>
 #include <vfscore/file.h>
+#if CONFIG_LIBRAMFS
+#include <uk/ramfs.h>
+#endif /* CONFIG_LIBRAMFS */
 #include "vfs.h"
 
 #include <uk/assert.h>
@@ -76,6 +80,11 @@ int vfs_read(struct vfscore_file *fp, struct uio *uio, int flags)
 	ssize_t bytes;
 
 	bytes = uio->uio_resid;
+
+#if CONFIG_LIBRAMFS
+	if ((flags & FOF_OFFSET) && uk_ramfs_try_pread(fp, uio, &error))
+		return error;
+#endif /* CONFIG_LIBRAMFS */
 
 	vn_lock(vp);
 	if ((flags & FOF_OFFSET) == 0)

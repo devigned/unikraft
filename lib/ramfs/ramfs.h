@@ -34,6 +34,7 @@
 #define _RAMFS_H
 
 #include <vfscore/prex.h>
+#include <uk/rwlock.h>
 #include <stdbool.h>
 
 /**
@@ -82,6 +83,8 @@ struct ramfs_node {
 	/* Monotonic content/lifecycle version and open-writer count */
 	uint64_t rn_ver;
 	unsigned int rn_writers;
+	/* Leaf I/O rwlock (vp->v_lock -> rn_iolock) guarding rn_buf/rn_size */
+	struct uk_rwlock rn_iolock;
 };
 
 /**

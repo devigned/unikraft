@@ -253,7 +253,7 @@ static int hostfs_unmount(struct mount *mp, int flags)
 	 * reference on it, and vfscore would free the mount from under
 	 * them: refuse, unless forced.
 	 */
-	if (mp->m_root->d_refcnt > 1 && !(flags & MNT_FORCE))
+	if (uk_refcount_read(&mp->m_root->d_refcnt) > 1 && !(flags & MNT_FORCE))
 		return EBUSY;
 
 	hostfs_mnt_del(mp);
