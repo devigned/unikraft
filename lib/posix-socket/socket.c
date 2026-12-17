@@ -55,6 +55,20 @@
 #if CONFIG_LIBPOSIX_FDTAB
 #include <uk/posix-fdtab.h>
 #endif /* CONFIG_LIBPOSIX_FDTAB */
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBUKSCHED
+#include <uk/lcpu.h>
+#include <uk/sched.h>
+static inline void socket_maybe_yield(void)
+{
+	struct uk_thread *cur = uk_thread_current();
+
+	if (cur && cur->sched && !uk_lcpu_irqs_disabled() &&
+	    uk_sched_cpu_has_runnable(cur->sched, uk_sched_cpu_idx()))
+		uk_sched_yield();
+}
+#else
+static inline void socket_maybe_yield(void) {}
+#endif
 
 #include "events.h"
 
@@ -796,6 +810,8 @@ UK_SYSCALL_R_DEFINE(ssize_t, recvfrom, int, sock, void *, buf, size_t, len,
 		(void)uk_file_poll(of->file, UKFD_POLLIN);
 	}
 	uk_ofile_release(of);
+	if (ret >= 0)
+		socket_maybe_yield();
 
 out:
 	if (ret < 0 && ret != -EAGAIN)
@@ -851,6 +867,8 @@ UK_SYSCALL_R_DEFINE(ssize_t, recvmsg, int, sock, struct msghdr *, msg,
 		(void)uk_file_poll(of->file, UKFD_POLLIN);
 	}
 	uk_ofile_release(of);
+	if (ret >= 0)
+		socket_maybe_yield();
 
 out:
 	if (ret < 0 && ret != -EAGAIN)
@@ -899,6 +917,8 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendmsg, int, sock, const struct msghdr *, msg,
 		(void)uk_file_poll(of->file, UKFD_POLLOUT);
 	}
 	uk_ofile_release(of);
+	if (ret >= 0)
+		socket_maybe_yield();
 
 out:
 	if (ret < 0 && ret != -EAGAIN)
@@ -950,6 +970,8 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendto, int, sock, const void *, buf, size_t, len,
 		(void)uk_file_poll(of->file, UKFD_POLLOUT);
 	}
 	uk_ofile_release(of);
+	if (ret >= 0)
+		socket_maybe_yield();
 
 out:
 	if (ret < 0 && ret != -EAGAIN)

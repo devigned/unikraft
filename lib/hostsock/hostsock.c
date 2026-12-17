@@ -173,6 +173,23 @@ static void hostsock_wake_waiter(void)
 #endif
 }
 
+#if CONFIG_LIBDEVFS
+/* Wake the readiness worker only when it is neither scanning nor armed
+ * in net_wait_async, avoiding cancellations on steady-state transfers.
+ */
+static void hostsock_wake_if_unarmed(void)
+{
+	unsigned long flags = uk_smp_lock(&hs_worker_lock);
+
+	if (hostsock_waiter && !hostsock_waiting &&
+	    uk_thread_current() != hostsock_waiter) {
+		__atomic_add_fetch(&hostsock_generation, 1, __ATOMIC_RELEASE);
+		uk_thread_wake(hostsock_waiter);
+	}
+	uk_smp_unlock(&hs_worker_lock, flags);
+}
+#endif
+
 static inline struct hostsock *hs_of(posix_sock *sock)
 {
 	return (struct hostsock *)posix_sock_get_data(sock);
@@ -517,26 +534,29 @@ static void hostsock_refresh(posix_sock *sock, int events)
  * short count or EAGAIN, and that is what drops the bit and asks the
  * worker, so a writer never spins on a stale "writable".
  */
+#if CONFIG_LIBDEVFS
+static unsigned hostsock_publish_locked(posix_sock *sock, int revents,
+					int mask, int bump_gen);
+#endif
+
 static void hostsock_sent(posix_sock *sock, __s32 ret, size_t len)
 {
 #if CONFIG_LIBDEVFS
 	struct hostsock *hs = hs_of(sock);
 
 	if (ret >= 0 && (size_t)ret == len && !sock_dead(sock)) {
-		int keep;
+		int keep = 0;
 
 		uk_mutex_lock(&hs->ev_lock);
-		keep = (hs->type & 0xff) != SOCK_DGRAM &&
-		       (hs->revents & (POLLOUT | HOSTSOCK_ERR)) == POLLOUT;
+		if (!(hs->revents & HOSTSOCK_ERR)) {
+			if (!(hs->revents & POLLOUT))
+				hostsock_publish_locked(sock, POLLOUT, POLLOUT,
+							1);
+			keep = 1;
+		}
 		uk_mutex_unlock(&hs->ev_lock);
 		if (keep) {
-			/* Still let the worker look.  A reply to what was just
-			 * sent is what the caller is likely to wait for next,
-			 * and the worker's fresh look is what bounds how long
-			 * a kept POLLOUT can be stale: without this wake a
-			 * full buffer would go unnoticed until the next send.
-			 */
-			hostsock_wake_waiter();
+			hostsock_wake_if_unarmed();
 			return;
 		}
 	}
@@ -612,7 +632,8 @@ static int hc_addr_op(const char *op, int host_fd,
 				     p[2].str.len = strlen(addrbuf);
 	p[3].type = HL_PV_HLINT;    p[3].i32_val = port;
 #if CONFIG_LIBDEVFS
-	if (!hl_transport_barred() && !strcmp(op, "net_connect")) {
+	if (!hl_transport_barred() && !hl_smp_is_active() &&
+	    !strcmp(op, "net_connect")) {
 		int rc = hl_hcall_async_int("net_connect_async", p, 4, &ret);
 
 		if (rc < 0)
@@ -841,6 +862,10 @@ hostsock_connect(posix_sock *sock,
 	 */
 	if (err == -EINPROGRESS)
 		hostsock_refresh(sock, POLLIN | POLLOUT);
+	else {
+		hostsock_publish_events(sock, POLLOUT, POLLIN | POLLOUT);
+		hostsock_wake_waiter();
+	}
 	return err;
 }
 
@@ -915,7 +940,8 @@ hostsock_send_ready(posix_sock *sock, const void *buf, size_t len,
 
 #if CONFIG_LIBDEVFS
 		{
-			int rc = hl_transport_barred() ?
+			int rc = (hl_transport_barred() ||
+				  hl_smp_is_active()) ?
 				hl_hcall_net_int("net_sendto", p, 5, &ret) :
 				hl_hcall_async_int("net_sendto_async", p, 5, &ret);
 
@@ -940,7 +966,8 @@ hostsock_send_ready(posix_sock *sock, const void *buf, size_t len,
 
 #if CONFIG_LIBDEVFS
 		{
-			int rc = hl_transport_barred() ?
+			int rc = (hl_transport_barred() ||
+				  hl_smp_is_active()) ?
 				hl_hcall_net_int("net_send", p, 2, &ret) :
 				hl_hcall_async_int("net_send_async", p, 2, &ret);
 
@@ -971,43 +998,50 @@ hostsock_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 		  int flags __unused,
 		  struct sockaddr *from, socklen_t *restrict fromlen)
 {
+	struct hostsock *hs = hs_of(sock);
+	int was_ready_in;
+
 	/* The host end went away with the process that was checkpointed:
 	 * end of file, the same as a peer that closed.
 	 */
 	if (sock_dead(sock))
 		return 0;
 
-	/*
-	 * Check readiness — a blocking recv host call would freeze the
-	 * entire VM.  See the comment in hostsock_accept4.
+#if CONFIG_LIBDEVFS
+	/* With devfs readiness, try one non-blocking receive directly when
+	 * POLLIN is not cached: ready data returns in one VirtqNotify exit,
+	 * and EAGAIN refreshes readiness below before the caller parks.
 	 */
-	{
-		int ready = hostsock_ready(sock, POLLIN);
-
-		if (!(ready & HOSTSOCK_READY_IN))
-			return -EAGAIN;
-	}
+	was_ready_in = __atomic_load_n(&hs->revents, __ATOMIC_ACQUIRE) &
+		       HOSTSOCK_READY_IN;
+#else
+	was_ready_in = hostsock_ready(sock, POLLIN) & HOSTSOCK_READY_IN;
+	if (!was_ready_in)
+		return -EAGAIN;
+#endif
 
 	struct hl_param p[2];
+	struct hostsock_scratch *sc;
 	__sz rlen;
 	int rc = hostsock_bufs_init();
 
 	if (rc)
 		return rc;
+	sc = hs_scratch;
 	/* Ask for what a result carries beside its header. */
 	p[0].type = HL_PV_HLINT; p[0].i32_val = sock_fd(sock);
 	p[1].type = HL_PV_HLINT;
-	p[1].i32_val = MIN(len, hs_scratch->cap - HOSTSOCK_RECV_HDR - 1);
+	p[1].i32_val = MIN(len, sc->cap - HOSTSOCK_RECV_HDR - 1);
 
 	rc = hl_hcall_net_vecbytes("net_recvfrom", p, 2,
-				  hs_scratch->recv, hs_scratch->cap, &rlen);
+				   sc->recv, sc->cap, &rlen);
 	if (rc < 0)
 		return rc;
 
 	if (rlen < 4)
 		return -EIO;
 
-	__s32 nbytes = rd_i32(hs_scratch->recv, 0);
+	__s32 nbytes = rd_i32(sc->recv, 0);
 
 	/* Clear stale readiness and request a worker probe to rearm host
 	 * interests. Refresh never parks or touches g_recv_buf; copy the
@@ -1022,10 +1056,10 @@ hostsock_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 	size_t addr_consumed = 0;
 
 	if (rlen > 4 && from && fromlen)
-		addr_consumed = unpack_addr(hs_scratch->recv, rlen, 4, from, fromlen);
+		addr_consumed = unpack_addr(sc->recv, rlen, 4, from, fromlen);
 	else if (rlen > 4)
 		/* Skip the addr even if caller doesn't want it. */
-		addr_consumed = 7 + (rlen > 10 ? hs_scratch->recv[10] : 0);
+		addr_consumed = 7 + (rlen > 10 ? sc->recv[10] : 0);
 
 	/* Copy received data. */
 	size_t data_off = 4 + addr_consumed;
@@ -1033,9 +1067,21 @@ hostsock_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 	size_t copy = data_avail < len ? data_avail : len;
 
 	if (copy > 0)
-		memcpy(buf, hs_scratch->recv + data_off, copy);
+		memcpy(buf, sc->recv + data_off, copy);
 
+#if CONFIG_LIBDEVFS
+	if (was_ready_in ||
+	    (__atomic_load_n(&hs->revents, __ATOMIC_ACQUIRE) &
+	     HOSTSOCK_READY_IN) ||
+	    uk_file_poll_immediate(sock, UKFD_POLLIN) ||
+	    ((hs->type & 0xff) != SOCK_DGRAM && copy == 0 && len > 0))
+		hostsock_refresh(sock, POLLIN);
+	else
+		hostsock_wake_if_unarmed();
+#else
+	(void)hs;
 	hostsock_refresh(sock, POLLIN);
+#endif
 	return (ssize_t)copy;
 }
 
@@ -1043,28 +1089,30 @@ static ssize_t
 hostsock_send_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
 		  const struct sockaddr *addr, socklen_t addrlen)
 {
+	struct hostsock_scratch *sc;
 	size_t off = 0;
-	int err = hostsock_bufs_init();
+	int err = hostsock_can_send(sock);
 
 	if (err)
 		return err;
-	err = hostsock_can_send(sock);
+	err = hostsock_bufs_init();
 	if (err)
 		return err;
+	sc = hs_scratch;
 	for (size_t i = 0; i < iovcnt; i++) {
 		size_t chunk = iov[i].iov_len;
 
-		if (chunk > hs_scratch->cap - off) {
+		if (chunk > sc->cap - off) {
 			if ((hs_of(sock)->type & 0xff) == SOCK_DGRAM)
 				return -EMSGSIZE;
-			chunk = hs_scratch->cap - off;
+			chunk = sc->cap - off;
 		}
 		if (!chunk)
 			continue;
-		memcpy(hs_scratch->send + off, iov[i].iov_base, chunk);
+		memcpy(sc->send + off, iov[i].iov_base, chunk);
 		off += chunk;
 	}
-	return hostsock_send_ready(sock, hs_scratch->send, off, addr, addrlen);
+	return hostsock_send_ready(sock, sc->send, off, addr, addrlen);
 }
 
 static ssize_t
@@ -1352,6 +1400,13 @@ hostsock_poll_setup(posix_sock *sock)
 	uk_list_add_tail(&hs->list, &hostsock_all);
 	hs_list_len++;
 	uk_smp_unlock(&hs_list_lock, flags);
+#if CONFIG_LIBDEVFS
+	if ((hs->type & 0xff) == SOCK_DGRAM) {
+		hostsock_publish_events(sock, POLLOUT, POLLIN | POLLOUT);
+		hostsock_wake_waiter();
+		return;
+	}
+#endif
 	hostsock_refresh(sock, POLLIN | POLLOUT);
 }
 

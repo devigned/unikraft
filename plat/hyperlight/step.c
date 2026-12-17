@@ -1822,11 +1822,21 @@ static int hl_io_int(const char *name, const struct hl_param *params,
 	int error;
 
 	/* An AP never batches: the batch and its completions are the BSP's.
-	 * Every kind goes synchronously over the AP's own lane, which fails
-	 * (-EIO) when it has none.
+	 * Once SMP is active, socket calls on every vCPU (including vCPU 0)
+	 * use that vCPU's synchronous lane so worker threads stay unpinned.
 	 */
-	if (hl_transport_barred())
-		return hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
+	if (hl_transport_barred() || (socket == 1 && hl_smp_is_active())) {
+		int rc;
+#if CONFIG_LIBDEVFS
+		if (!hl_transport_barred() && hl_cancel_count &&
+		    !strcmp(name, "net_close"))
+			hl_async_flush();
+#endif
+		rc = hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
+		if (!rc && !hl_transport_barred())
+			hl_hcall_yield_at_exit();
+		return rc;
+	}
 	error = socket ?
 		hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes),
 				&len, socket) :
@@ -1850,9 +1860,14 @@ static int hl_io_vecbytes(const char *name, const struct hl_param *params,
 	int error;
 
 	/* As hl_io_int() */
-	if (hl_transport_barred())
-		return hl_hcall_vecbytes(name, params, nparams, out, cap, len) < 0 ?
-			-EIO : 0;
+	if (hl_transport_barred() || (socket == 1 && hl_smp_is_active())) {
+		int rc = hl_hcall_vecbytes(name, params, nparams, out, cap,
+					   len) < 0 ? -EIO : 0;
+
+		if (!rc && !hl_transport_barred())
+			hl_hcall_yield_at_exit();
+		return rc;
+	}
 	error = socket ?
 		hl_io_try_batch(name, params, nparams, out, cap, &completed,
 				socket) :

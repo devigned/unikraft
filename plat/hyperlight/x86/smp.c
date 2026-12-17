@@ -404,7 +404,7 @@ static void ap_kick_off(unsigned int id, volatile __u64 *blk, void *stack_top)
 	uk_pcpuvar_lval(id, uk_pcpuvar_cpu_id) = id;
 	uk_pcpuvar_lval(id, uk_lcpus).state = UK_LCPU_STATE_INIT;
 
-	__atomic_store_n(&hl_smp_aps_started, 1, __ATOMIC_RELAXED);
+	__atomic_store_n(&hl_smp_aps_started, 1, __ATOMIC_RELEASE);
 	blk[0] = (__u64)hl_smp_ap_entry;
 	blk[1] = (__u64)hl_smp_ap_resume;
 	blk[2] = (__u64)stack_top;

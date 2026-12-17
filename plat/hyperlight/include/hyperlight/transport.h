@@ -79,6 +79,22 @@ static inline int hl_transport_barred(void)
 #endif
 }
 
+#if CONFIG_HYPERLIGHT_SMP
+extern int hl_smp_aps_started;
+#endif
+
+/* Whether secondary vCPUs have started, enabling per-vCPU synchronous
+ * socket calls on all vCPUs without pinning BSP callers.
+ */
+static inline int hl_smp_is_active(void)
+{
+#if CONFIG_HYPERLIGHT_SMP
+	return __atomic_load_n(&hl_smp_aps_started, __ATOMIC_ACQUIRE) != 0;
+#else
+	return 0;
+#endif
+}
+
 /**
  * Mark the rings lost, as ring state the guest cannot account for does:
  * hl_transport_ready() is 0 from here, so the console reports through
