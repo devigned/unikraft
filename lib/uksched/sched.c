@@ -236,6 +236,14 @@ static void sched_nthr_sub(unsigned int cpu)
 		ukplat_smp_kick(0);
 }
 
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
+    CONFIG_LIBPOSIX_MMAP
+extern void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
+#define sched_note_thread_cpu(t, cpu)	uk_process_note_thread_cpu((t), (cpu))
+#else
+#define sched_note_thread_cpu(t, cpu)	do { (void)(t); (void)(cpu); } while (0)
+#endif
+
 void uk_sched_migrate_thread_cpu(struct uk_thread *t, unsigned int from_cpu,
 				 unsigned int to_cpu)
 {
@@ -248,6 +256,7 @@ void uk_sched_migrate_thread_cpu(struct uk_thread *t, unsigned int from_cpu,
 	 */
 	sched_nthr_add(to_cpu);
 	sched_nthr_sub(from_cpu);
+	sched_note_thread_cpu(t, to_cpu);
 	__atomic_store_n(&t->cpu, to_cpu, __ATOMIC_RELEASE);
 }
 
@@ -675,6 +684,7 @@ int uk_sched_thread_add_cpu(struct uk_sched *s, struct uk_thread *t,
 		  (1ULL << cpu));
 
 	__atomic_store_n(&t->cpu, cpu, __ATOMIC_RELEASE);
+	sched_note_thread_cpu(t, cpu);
 	t->oncpu = 0;
 	t->sched = s;
 	sched_list_add(s, t);

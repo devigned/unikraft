@@ -54,6 +54,13 @@ static void sq_del(struct schedcoop_cpu *q, struct uk_thread *t)
 }
 
 #if CONFIG_UKPLAT_SMP_SYNC
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+extern void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
+#define schedcoop_note_cpu(t, cpu)	uk_process_note_thread_cpu((t), (cpu))
+#else
+#define schedcoop_note_cpu(t, cpu)	do { (void)(t); (void)(cpu); } while (0)
+#endif
+
 static unsigned int ap_hold[UK_SCHED_NCPU];
 static unsigned int assist_rr;
 
@@ -277,6 +284,8 @@ static void schedcoop_schedule(struct uk_sched *s)
 				if (next != q->idle)
 					q->dispatch_seq++;
 				if (next != prev) {
+					if (next != q->idle)
+						schedcoop_note_cpu(next, cpu);
 					uk_pcpuvar_current_set(
 						__uk_sched_thread_current,
 						next);
@@ -311,6 +320,10 @@ static void schedcoop_schedule(struct uk_sched *s)
 	 * it from its queue only after it has left prev's stack.
 	 */
 	if (next != prev) {
+#if CONFIG_UKPLAT_SMP_SYNC
+		if (next != q->idle)
+			schedcoop_note_cpu(next, cpu);
+#endif
 		uk_pcpuvar_current_set(__uk_sched_thread_current, next);
 		next->oncpu = 1;
 	}

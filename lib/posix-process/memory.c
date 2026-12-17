@@ -13,15 +13,61 @@
 
 struct process_mmap_owner {
 	__atomic references;
+#if CONFIG_UKPLAT_SMP_SYNC
+	__u64 cpumask;
+#endif
 };
+
+#if CONFIG_UKPLAT_SMP_SYNC
+static inline void owner_note_cpu(struct process_mmap_owner *owner,
+				  unsigned int cpu)
+{
+	__u64 bit;
+
+	if (!owner || cpu >= 64)
+		return;
+	bit = 1ULL << cpu;
+	if ((__atomic_load_n(&owner->cpumask, __ATOMIC_RELAXED) & bit) != bit)
+		__atomic_fetch_or(&owner->cpumask, bit, __ATOMIC_SEQ_CST);
+}
+
+__u64 uk_process_mmap_owner_cpumask(const void *owner)
+{
+	const struct process_mmap_owner *o = owner;
+
+	if (!o)
+		return ~0ULL;
+	return __atomic_load_n(&o->cpumask, __ATOMIC_SEQ_CST);
+}
+
+void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu)
+{
+	struct posix_thread *pt;
+
+	if (!t || !(uk_thread_flags(t) & UK_THREADF_UKTLS) || !t->tlsp)
+		return;
+	pt = uk_thread_uktls_var(t, pthread_self);
+	if (!pt)
+		return;
+	owner_note_cpu(__atomic_load_n(&pt->mmap_exec_owner, __ATOMIC_ACQUIRE),
+		       cpu);
+	if (pt->process)
+		owner_note_cpu(__atomic_load_n(&pt->process->mmap_owner,
+					       __ATOMIC_ACQUIRE), cpu);
+}
+#endif
 
 static struct process_mmap_owner *owner_new(void)
 {
 	struct process_mmap_owner *owner;
 
 	owner = uk_malloc(uk_alloc_get_default(), sizeof(*owner));
-	if (owner)
+	if (owner) {
 		uk_refcount_init(&owner->references, 1);
+#if CONFIG_UKPLAT_SMP_SYNC
+		owner->cpumask = 1ULL << uk_sched_cpu_idx();
+#endif
+	}
 	return owner;
 }
 
@@ -65,6 +111,9 @@ static int memory_clone(void *arg)
 		process->mmap_owner = parent->process->mmap_owner;
 		UK_ASSERT(process->mmap_owner);
 		uk_refcount_acquire(&process->mmap_owner->references);
+#if CONFIG_UKPLAT_SMP_SYNC
+		owner_note_cpu(process->mmap_owner, uk_sched_cpu_idx());
+#endif
 	} else {
 		process->mmap_owner = owner_new();
 		if (!process->mmap_owner)
@@ -96,7 +145,7 @@ static void exec_owner_drop(struct posix_thread *thread)
 {
 	struct process_mmap_owner *owner = thread->mmap_exec_owner;
 
-	thread->mmap_exec_owner = __NULL;
+	__atomic_store_n(&thread->mmap_exec_owner, __NULL, __ATOMIC_RELEASE);
 	owner_put(owner);
 }
 
@@ -113,6 +162,11 @@ static void mmap_hold(struct uk_thread *t, struct posix_thread *thread)
 	release->owner = owner;
 }
 
+void pprocess_mmap_note_cpu(struct process_mmap_owner *owner, unsigned int cpu)
+{
+	owner_note_cpu(owner, cpu);
+}
+
 void pprocess_mmap_drop(struct process_mmap_owner *owner)
 {
 	owner_put(owner);
@@ -127,6 +181,7 @@ static int memory_thread_exit(void *arg)
 	thread = uk_thread_uktls_var(event->thread, pthread_self);
 #if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
     CONFIG_LIBPOSIX_MMAP
+	uk_process_note_thread_cpu(event->thread, uk_sched_cpu_idx());
 	mmap_hold(event->thread, thread);
 #endif
 	exec_owner_drop(thread);
@@ -138,10 +193,12 @@ POSIX_PROCESS_PTEXIT_HANDLER(memory_thread_exit);
 int uk_process_mmap_exec_begin(void)
 {
 	struct posix_thread *thread = uk_pthread_current();
+	struct process_mmap_owner *owner;
 
 	UK_ASSERT(thread && !thread->mmap_exec_owner);
-	thread->mmap_exec_owner = owner_new();
-	return thread->mmap_exec_owner ? 0 : -ENOMEM;
+	owner = owner_new();
+	__atomic_store_n(&thread->mmap_exec_owner, owner, __ATOMIC_RELEASE);
+	return owner ? 0 : -ENOMEM;
 }
 
 void uk_process_mmap_exec_commit(void)
@@ -149,10 +206,14 @@ void uk_process_mmap_exec_commit(void)
 	struct posix_thread *thread = uk_pthread_current();
 	struct posix_process *process = thread->process;
 	struct process_mmap_owner *old = process->mmap_owner;
+	struct process_mmap_owner *next = thread->mmap_exec_owner;
 
-	UK_ASSERT(thread->mmap_exec_owner);
-	process->mmap_owner = thread->mmap_exec_owner;
-	thread->mmap_exec_owner = __NULL;
+	UK_ASSERT(next);
+#if CONFIG_UKPLAT_SMP_SYNC
+	owner_note_cpu(next, uk_sched_cpu_idx());
+#endif
+	__atomic_store_n(&process->mmap_owner, next, __ATOMIC_RELEASE);
+	__atomic_store_n(&thread->mmap_exec_owner, __NULL, __ATOMIC_RELEASE);
 	owner_put(old);
 }
 

@@ -243,6 +243,7 @@ struct clone_release {
 };
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
 struct clone_release *pprocess_clone_release(const struct uk_thread *t);
+void pprocess_mmap_note_cpu(struct process_mmap_owner *owner, unsigned int cpu);
 void pprocess_mmap_drop(struct process_mmap_owner *owner);
 #endif
 #endif

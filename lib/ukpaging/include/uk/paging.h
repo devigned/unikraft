@@ -336,6 +336,8 @@ struct uk_pagetable {
 		unsigned int depth;
 		unsigned long irqf;
 		int stale;		/* other TLBs may hold dropped PTEs */
+		const void *local_owner;
+		const void *stale_owner;
 		unsigned int nr_defer;
 		struct {
 			__paddr_t paddr;
@@ -507,9 +509,17 @@ int uk_paging_pt_set_active(struct uk_pagetable *pt);
  */
 void uk_paging_pt_lock(struct uk_pagetable *pt);
 void uk_paging_pt_unlock(struct uk_pagetable *pt);
+const void *uk_paging_pt_scope_owner(struct uk_pagetable *pt,
+				     const void *owner);
 #else /* !CONFIG_UKPLAT_SMP_SYNC */
 static inline void uk_paging_pt_lock(struct uk_pagetable *pt __unused) {}
 static inline void uk_paging_pt_unlock(struct uk_pagetable *pt __unused) {}
+static inline const void *
+uk_paging_pt_scope_owner(struct uk_pagetable *pt __unused,
+			 const void *owner __unused)
+{
+	return __NULL;
+}
 #endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
 /* Release @frames physical frames starting at @paddr back to @pt->fa,

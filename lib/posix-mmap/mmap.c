@@ -163,11 +163,12 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	if (flags & MAP_ANONYMOUS) {
 		if ((flags & MAP_SHARED) ||
 		    (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE) {
-			/* MAP_SHARED(_VALIDATE): Note, we ignore it for
-			 * anonymous memory since we only have a single
-			 * process. There is no one to share the mapping with.
-			 * It is thus fine to create a private mapping.
+			/* Shared anonymous mappings may be touched across
+			 * processes with distinct mmap_owners, so mark the
+			 * VMA shared to prevent single-owner shootdown elision
+			 * and cross-type merging.
 			 */
+			vflags |= UK_VMA_MAP_SHARED;
 		} else if (unlikely(!(flags & MAP_PRIVATE)))
 			return -EINVAL;
 
@@ -210,7 +211,7 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 
 		if ((flags & MAP_SHARED) ||
 		    (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE)
-			vflags |= UK_VMA_FILE_SHARED;
+			vflags |= UK_VMA_FILE_SHARED | UK_VMA_MAP_SHARED;
 		else if (unlikely(!(flags & MAP_PRIVATE)))
 			return -EINVAL;
 
@@ -452,6 +453,8 @@ static int do_mremap_locked(struct uk_vas *vas, void *addr, size_t old_len,
 	vflags = vma->flags & (UK_VMA_MAP_EXTF_MASK << UK_VMA_MAP_EXTF_SHIFT);
 	if (vma->flags & UK_VMA_FLAG_UNINITIALIZED)
 		vflags |= UK_VMA_MAP_UNINITIALIZED;
+	if (vma->flags & UK_VMA_FLAG_SHARED)
+		vflags |= UK_VMA_MAP_SHARED;
 	if (vma->page_lvl >= 0)
 		vflags |= UK_VMA_MAP_SIZE(UK_PAGING_PAGE_Lx_SHIFT(vma->page_lvl));
 	rc = uk_vma_map_owned(vas, &extension, new_len - old_len, vma->attr,

@@ -155,6 +155,7 @@ struct uk_vma {
 
 	/** VMA flags - high word bits are from mapping flags */
 #define UK_VMA_FLAG_UNINITIALIZED	0x1 /* Do not initialize memory */
+#define UK_VMA_FLAG_SHARED		0x2 /* Shared across processes */
 	unsigned long flags;
 
 	/** Desired page level (-1 = no preference) */
@@ -559,6 +560,7 @@ static inline const struct uk_vma *uk_vma_next(const struct uk_vma *vma)
 #define UK_VMA_MAP_POPULATE		0x01 /* Prefault memory */
 #define UK_VMA_MAP_UNINITIALIZED	0x02 /* Do not zero anonymous memory */
 #define UK_VMA_MAP_REPLACE		0x04 /* Replace existing VMAs */
+#define UK_VMA_MAP_SHARED		0x08 /* Shared across processes */
 
 #define UK_VMA_MAP_SIZE_SHIFT		5
 #define UK_VMA_MAP_SIZE_BITS		6

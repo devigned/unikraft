@@ -75,6 +75,28 @@ struct uk_pagetable *uk_paging_pt_get_active(void)
 }
 
 #ifdef CONFIG_UKPLAT_SMP_SYNC
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+extern __u64 uk_process_mmap_owner_cpumask(const void *owner);
+
+static inline int pg_owner_is_local(const void *owner)
+{
+	unsigned int me = ukplat_smp_idx();
+	__u64 mask;
+
+	if (me >= 64)
+		return 0;
+	/* Order prior PTE writes before reading owner->cpumask */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	mask = uk_process_mmap_owner_cpumask(owner);
+	return mask != 0 && (mask & ~(1ULL << me)) == 0;
+}
+#else
+static inline int pg_owner_is_local(const void *owner __unused)
+{
+	return 0;
+}
+#endif
+
 static void pg_ffree_now(struct uk_pagetable *pt, __paddr_t paddr,
 			 unsigned long frames);
 
@@ -84,8 +106,12 @@ static void pg_sync_drain(struct uk_pagetable *pt)
 	unsigned int i;
 
 	if (pt->sync.stale) {
+		const void *owner = pt->sync.stale_owner;
+
 		pt->sync.stale = 0;
-		ukplat_smp_sync();
+		pt->sync.stale_owner = __NULL;
+		if (!owner || pt != pg_active_pt || !pg_owner_is_local(owner))
+			ukplat_smp_sync();
 	}
 	for (i = 0; i < pt->sync.nr_defer; i++)
 		pg_ffree_now(pt, pt->sync.defer[i].paddr,
@@ -106,6 +132,7 @@ void uk_paging_pt_lock(struct uk_pagetable *pt)
 	irqf = uk_smp_lock(&pt->sync.lock);
 	__atomic_store_n(&pt->sync.owner, me, __ATOMIC_RELAXED);
 	pt->sync.depth = 1;
+	pt->sync.local_owner = __NULL;
 	pt->sync.irqf = irqf;
 }
 
@@ -121,6 +148,7 @@ void uk_paging_pt_unlock(struct uk_pagetable *pt)
 
 	/* Other CPUs spinning on this lock poll, so they acknowledge */
 	pg_sync_drain(pt);
+	pt->sync.local_owner = __NULL;
 	irqf = pt->sync.irqf;
 	__atomic_store_n(&pt->sync.owner, 0, __ATOMIC_RELAXED);
 	uk_smp_unlock(&pt->sync.lock, irqf);
@@ -132,9 +160,39 @@ static inline int pg_locked(struct uk_pagetable *pt)
 	       ukplat_smp_idx() + 1;
 }
 
-#define pg_mark_stale(pt)	((pt)->sync.stale = 1)
+const void *uk_paging_pt_scope_owner(struct uk_pagetable *pt,
+				     const void *owner)
+{
+	const void *prev;
+
+	if (!pg_locked(pt))
+		return __NULL;
+	prev = pt->sync.local_owner;
+	pt->sync.local_owner = owner;
+	return prev;
+}
+
+static inline void pg_mark_stale(struct uk_pagetable *pt)
+{
+	if (!pt->sync.stale) {
+		pt->sync.stale = 1;
+		pt->sync.stale_owner = pt->sync.local_owner;
+	} else if (pt->sync.stale_owner != pt->sync.local_owner) {
+		pt->sync.stale_owner = __NULL;
+	}
+}
+
+/* Shared non-leaf page-table pages may sit in remote paging-structure
+ * caches across owners: always require a full cross-CPU shootdown.
+ */
+static inline void pg_mark_stale_global(struct uk_pagetable *pt)
+{
+	pt->sync.stale = 1;
+	pt->sync.stale_owner = __NULL;
+}
 #else /* !CONFIG_UKPLAT_SMP_SYNC */
-#define pg_mark_stale(pt)	do { } while (0)
+#define pg_mark_stale(pt)		do { } while (0)
+#define pg_mark_stale_global(pt)	do { } while (0)
 #endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
 int uk_paging_pt_set_active(struct uk_pagetable *pt)
@@ -681,6 +739,10 @@ static inline void pg_pt_free(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	pt_paddr = pgarch_pt_unmap(pt, pt_vaddr, level);
 	UK_ASSERT(pt_paddr != UK_PAL_PADDR_INV);
 
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+	if (pg_locked(pt))
+		pg_mark_stale_global(pt);
+#endif
 	pg_ffree(pt, pt_paddr, UK_PAL_PAGE_LEVEL);
 
 #ifdef CONFIG_LIBUKPAGING_STATS
@@ -1384,7 +1446,7 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			if (unlikely(rc))
 				return rc;
 
-			pg_mark_stale(pt);
+			pg_mark_stale_global(pt);
 			if (vaddr != UK_PAL_VADDR_INV && pt == pg_active_pt)
 				uk_pal_tlb_flush_entry(vaddr);
 
@@ -1550,13 +1612,17 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			new_pte = uk_pal_pte_create(UK_PAL_PT_Lx_PTE_PADDR(pte, lvl),
 						    new_attr, lvl, pte, lvl);
 
-			rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx, new_pte);
-			if (unlikely(rc))
-				return rc;
+			if (new_pte != pte) {
+				rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx,
+						      new_pte);
+				if (unlikely(rc))
+					return rc;
 
-			pg_mark_stale(pt);
-			if (vaddr != UK_PAL_VADDR_INV && pt == pg_active_pt)
-				uk_pal_tlb_flush_entry(vaddr);
+				pg_mark_stale(pt);
+				if (vaddr != UK_PAL_VADDR_INV &&
+				    pt == pg_active_pt)
+					uk_pal_tlb_flush_entry(vaddr);
+			}
 		}
 
 		step = pg_step(vaddr, page_size);

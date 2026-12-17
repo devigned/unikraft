@@ -74,6 +74,11 @@ pid_t uk_sys_getpid(void);
  * uk_vma_map_owned(): NULL outside a process, for the kernel's mappings.
  */
 const void *uk_process_mmap_owner(void);
+#if CONFIG_UKPLAT_SMP_SYNC
+struct uk_thread;
+__u64 uk_process_mmap_owner_cpumask(const void *owner);
+void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
+#endif
 #endif
 
 /* pause() and rt_sigsuspend(), for another library's system call to wait

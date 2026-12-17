@@ -578,6 +578,13 @@ int uk_vma_op_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 				    len / UK_PAGING_PAGE_SIZE, 0);
 }
 
+#ifdef CONFIG_LIBUKPAGING
+static inline const void *vmem_vma_sync_owner(const struct uk_vma *vma)
+{
+	return (vma->flags & UK_VMA_FLAG_SHARED) ? __NULL : vma->owner;
+}
+#endif
+
 static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 {
 	int rc;
@@ -593,7 +600,17 @@ static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 						     UK_PAGING_PAGE_LEVEL)));
 	UK_ASSERT(len > 0);
 
+#ifdef CONFIG_LIBUKPAGING
+	{
+		const void *prev = uk_paging_pt_scope_owner(
+			vma->vas->pt, vmem_vma_sync_owner(vma));
+
+		rc = VMA_UNMAP(vma, vaddr, len);
+		(void)uk_paging_pt_scope_owner(vma->vas->pt, prev);
+	}
+#else
 	rc = VMA_UNMAP(vma, vaddr, len);
+#endif
 	if (unlikely(rc)) {
 		/* We consider a failure to unmap an address range as fatal
 		 * to simplify error handling.
@@ -1014,6 +1031,8 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 
 	if (flags & UK_VMA_MAP_UNINITIALIZED)
 		vma->flags |= UK_VMA_FLAG_UNINITIALIZED;
+	if (flags & UK_VMA_MAP_SHARED)
+		vma->flags |= UK_VMA_FLAG_SHARED;
 
 	if (flags & UK_VMA_MAP_POPULATE) {
 		UK_ASSERT(vma->ops->fault);
@@ -1128,7 +1147,17 @@ static int vmem_vma_set_attr(struct uk_vma *vma, unsigned long attr)
 	if (!vma->ops->set_attr)
 		return 0;
 
+#ifdef CONFIG_LIBUKPAGING
+	{
+		const void *prev = uk_paging_pt_scope_owner(
+			vma->vas->pt, vmem_vma_sync_owner(vma));
+
+		rc = VMA_SETATTR(vma, attr);
+		(void)uk_paging_pt_scope_owner(vma->vas->pt, prev);
+	}
+#else
 	rc = VMA_SETATTR(vma, attr);
+#endif
 	if (unlikely(rc))
 		return rc;
 
@@ -1278,7 +1307,18 @@ static int vmem_vma_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(len, MAX(vma->page_lvl,
 						     UK_PAGING_PAGE_LEVEL)));
 
+#ifdef CONFIG_LIBUKPAGING
+	{
+		const void *prev = uk_paging_pt_scope_owner(
+			vma->vas->pt, vmem_vma_sync_owner(vma));
+		int rc = VMA_ADVISE(vma, vaddr, len, advice);
+
+		(void)uk_paging_pt_scope_owner(vma->vas->pt, prev);
+		return rc;
+	}
+#else
 	return VMA_ADVISE(vma, vaddr, len, advice);
+#endif
 }
 
 static int vmem_do_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,

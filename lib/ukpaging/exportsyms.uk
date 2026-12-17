@@ -12,6 +12,7 @@ uk_paging_pt_free_frames
 uk_paging_pt_get_active
 uk_paging_pt_init
 uk_paging_pt_lock
+uk_paging_pt_scope_owner
 uk_paging_pt_set_active
 uk_paging_pt_unlock
 uk_paging_pt_walk
