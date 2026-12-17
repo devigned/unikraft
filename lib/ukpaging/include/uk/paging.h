@@ -512,6 +512,12 @@ static inline void uk_paging_pt_lock(struct uk_pagetable *pt __unused) {}
 static inline void uk_paging_pt_unlock(struct uk_pagetable *pt __unused) {}
 #endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
+/* Release @frames physical frames starting at @paddr back to @pt->fa,
+ * deferring until TLB synchronisation completes if @pt is locked.
+ */
+void uk_paging_pt_free_frames(struct uk_pagetable *pt, __paddr_t paddr,
+			      unsigned long frames);
+
 /**
  * Initializes a new page table from the currently configured page table
  * in hardware and assigns the given physical address range to be available

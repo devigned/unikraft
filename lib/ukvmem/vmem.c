@@ -653,7 +653,8 @@ static void vmem_vma_unmap_detached_unlock(struct uk_vas *vas,
 	struct uk_vma *vma;
 
 	uk_list_for_each_entry(vma, list, vma_list) {
-		if (vma->ops->unmap == uk_vma_op_unmap) {
+		if (vma->ops->unmap == uk_vma_op_unmap ||
+		    vma->ops->unmap_batch) {
 			if (!pt_locked) {
 				uk_paging_pt_lock(vas->pt);
 				pt_locked = 1;
@@ -1114,47 +1115,42 @@ int uk_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
 	return uk_paging_page_set_attr(vma->vas->pt, vma->start, pgs, attr, 0);
 }
 
-static void vmem_vma_set_attr(struct uk_vma *vma, unsigned long attr)
+static int vmem_vma_set_attr(struct uk_vma *vma, unsigned long attr)
 {
 	int rc;
 
 	UK_ASSERT(vma);
 
 	if (vma->attr == attr)
-		return;
+		return 0;
 
 	/* Do not change attributes if there is no VMA handler for this */
 	if (!vma->ops->set_attr)
-		return;
+		return 0;
 
 	rc = VMA_SETATTR(vma, attr);
-	if (unlikely(rc)) {
-		/* We consider a failure to set attributes in an address range
-		 * as fatal to simplify error handling. In contrast to unmap(),
-		 * this can be changed if necessary.
-		 */
-		UK_CRASH("Failed to set attributes in address range "
-			 "0x%" __PRIvaddr "-0x%" __PRIvaddr " to 0x%lx: %d",
-			 vma->start, vma->end, attr, rc);
-	}
+	if (unlikely(rc))
+		return rc;
 
 	vma->attr = attr;
+	return 0;
 }
 
-static void vmem_vma_set_attr_vmas(struct uk_vma *start, struct uk_vma *end,
-				   unsigned long attr)
+static int vmem_vma_set_attr_vmas(struct uk_vma *start, struct uk_vma *end,
+				  unsigned long attr)
 {
 	struct uk_vma *vma = start;
+	int rc = 0;
 
 	UK_ASSERT(start);
 	UK_ASSERT(end);
 
-	while (vma != end) {
-		vmem_vma_set_attr(vma, attr);
+	for (;;) {
+		rc = vmem_vma_set_attr(vma, attr);
+		if (unlikely(rc) || vma == end)
+			break;
 		vma = uk_list_next_entry(vma, vma_list);
 	}
-
-	vmem_vma_set_attr(end, attr);
 
 	/* Do a second pass and try to merge VMAs */
 	vma = vmem_vma_try_merge_with_next(end);
@@ -1167,6 +1163,7 @@ static void vmem_vma_set_attr_vmas(struct uk_vma *start, struct uk_vma *end,
 	}
 
 	vmem_vma_try_merge_with_prev(end);
+	return rc;
 }
 
 static int vmem_do_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
@@ -1188,9 +1185,7 @@ static int vmem_do_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		return rc;
 	}
 
-	vmem_vma_set_attr_vmas(vma_start, vma_end, attr);
-
-	return 0;
+	return vmem_vma_set_attr_vmas(vma_start, vma_end, attr);
 }
 
 int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,

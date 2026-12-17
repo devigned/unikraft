@@ -539,13 +539,9 @@ static inline int pg_falloc(struct uk_pagetable *pt, __paddr_t *paddr,
 }
 
 #ifdef CONFIG_UKPLAT_SMP_SYNC
-static inline void pg_ffree(struct uk_pagetable *pt, __paddr_t paddr,
-			    unsigned int level)
+static inline void pg_ffree_frames(struct uk_pagetable *pt, __paddr_t paddr,
+				   unsigned long pages)
 {
-	unsigned long pages = PG_Lx_L0_PAGES(level);
-
-	UK_ASSERT(level < UK_PAL_PT_LEVELS);
-
 	/* An unlocked table is private to its builder (clone, init) */
 	if (!pg_locked(pt)) {
 		pg_ffree_now(pt, paddr, pages);
@@ -576,18 +572,48 @@ static inline void pg_ffree(struct uk_pagetable *pt, __paddr_t paddr,
 	pt->sync.nr_defer++;
 }
 
+static inline void pg_ffree(struct uk_pagetable *pt, __paddr_t paddr,
+			    unsigned int level)
+{
+	UK_ASSERT(level < UK_PAL_PT_LEVELS);
+	pg_ffree_frames(pt, paddr, PG_Lx_L0_PAGES(level));
+}
+
+void uk_paging_pt_free_frames(struct uk_pagetable *pt, __paddr_t paddr,
+			      unsigned long frames)
+{
+	if (!frames)
+		return;
+	pg_ffree_frames(pt, paddr, frames);
+}
+
 static void pg_ffree_now(struct uk_pagetable *pt, __paddr_t paddr,
 			 unsigned long pages)
 {
 	int rc __maybe_unused;
 #else /* !CONFIG_UKPLAT_SMP_SYNC */
+static void pg_ffree_now(struct uk_pagetable *pt, __paddr_t paddr,
+			 unsigned long pages);
+
 static inline void pg_ffree(struct uk_pagetable *pt, __paddr_t paddr,
 			    unsigned int level)
 {
-	unsigned long pages = PG_Lx_L0_PAGES(level);
-	int rc __maybe_unused;
-
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
+	pg_ffree_now(pt, paddr, PG_Lx_L0_PAGES(level));
+}
+
+void uk_paging_pt_free_frames(struct uk_pagetable *pt, __paddr_t paddr,
+			      unsigned long frames)
+{
+	if (!frames)
+		return;
+	pg_ffree_now(pt, paddr, frames);
+}
+
+static void pg_ffree_now(struct uk_pagetable *pt, __paddr_t paddr,
+			 unsigned long pages)
+{
+	int rc __maybe_unused;
 #endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
 	UK_ASSERT(pt->fa->ffree);

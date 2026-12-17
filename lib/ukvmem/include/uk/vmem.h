@@ -427,6 +427,9 @@ struct uk_vma_ops {
 	 */
 	int (*advise)(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 		      unsigned long advice);
+
+	/* Non-zero when unmap() never sleeps and may run under vas->pt's lock */
+	int unmap_batch;
 };
 
 /**

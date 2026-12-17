@@ -79,6 +79,9 @@ struct ramfs_node {
 	int rn_mode;
 	/* Whether the rn_buf was allocated in this ramfs_node */
 	bool rn_owns_buf;
+	/* Monotonic content/lifecycle version and open-writer count */
+	uint64_t rn_ver;
+	unsigned int rn_writers;
 };
 
 /**

@@ -1,1 +1,3 @@
-# No public symbols
+uk_ramfs_set_invalidate
+uk_ramfs_lock_ro_file
+uk_ramfs_unlock_file

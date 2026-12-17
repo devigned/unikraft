@@ -86,6 +86,10 @@ static inline unsigned long prot_to_attr(int prot)
 #include <vfscore/fs.h>
 #include <vfscore/syscalls.h>
 #include <vfscore/vnode.h>
+#if CONFIG_LIBRAMFS
+#include <uk/ramfs.h>
+#define MMAP_ROSHARE	1
+#endif /* CONFIG_LIBRAMFS */
 #endif /* CONFIG_LIBVFSCORE */
 
 /* Pages the host or boot code mapped have no VMA, so a map there succeeds,
@@ -103,6 +107,9 @@ extern __vaddr_t hyperlight_mmap_vaddr_top(void);
 static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				int fd, off_t offset);
 #endif /* MMAP_PRIVATE_COPY */
+#ifndef MMAP_ROSHARE
+#define MMAP_ROSHARE	0
+#endif
 
 static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 		   off_t offset)
@@ -477,6 +484,11 @@ UK_LLSYSCALL_R_DEFINE(void *, mremap, void *, addr, size_t, old_len,
 	return rc ? (void *)(long)rc : addr;
 }
 
+#if MMAP_ROSHARE
+static void mmap_roshare_reclaim(struct uk_pagetable *pt,
+				 unsigned long want_pages);
+#endif /* MMAP_ROSHARE */
+
 UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 {
 	struct uk_vas *vas = uk_vas_get_active();
@@ -489,6 +501,12 @@ UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 	if (unlikely((prot & ~VALID_PROT_MASK) ||
 		     mmap_align_len(vaddr, len, &alen)))
 		return -EINVAL;
+
+#if MMAP_ROSHARE
+	if ((prot & PROT_WRITE) &&
+	    vas->pt->fa->free_memory < alen + (256UL << UK_PAGING_PAGE_SHIFT))
+		mmap_roshare_reclaim(vas->pt, UK_PAGING_PAGE_COUNT(alen));
+#endif /* MMAP_ROSHARE */
 
 	uk_vas_lock(vas);
 	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
@@ -736,7 +754,611 @@ static const struct uk_vma_ops mmap_copy_ops = {
 	.merge		= __NULL,
 	.set_attr	= uk_vma_op_set_attr,
 	.advise		= uk_vma_op_advise,
+	.unmap_batch	= 1,
 };
+
+#if MMAP_ROSHARE
+#define MMAP_ROSHARE_MAX_SLOTS	32
+#define MMAP_ROSHARE_MAX_PAGES	((64UL << 20) >> UK_PAGING_PAGE_SHIFT)
+#ifdef CONFIG_LIBUKVMEM_RESERVE_PAGES
+#define MMAP_ROSHARE_RESERVE	((unsigned long)CONFIG_LIBUKVMEM_RESERVE_PAGES)
+#else
+#define MMAP_ROSHARE_RESERVE	0UL
+#endif
+
+struct mmap_roshare_slice {
+	struct ramfs_node *node;
+	uint64_t ver;
+	off_t offset;
+	unsigned long npages;
+	unsigned long refs;
+	uint64_t lru_seq;
+	struct uk_pagetable *pt;
+	struct mmap_roshare_slice *free_next;
+	unsigned char cached;
+	__paddr_t frames[];
+};
+
+struct mmap_roshare_vma {
+	struct uk_vma base;
+	struct mmap_roshare_slice *slice;
+	unsigned long page_off;
+};
+
+struct mmap_roshare_args {
+	struct mmap_roshare_slice *slice;
+	unsigned long page_off;
+};
+
+static uk_smp_lock_t roshare_lock = UK_SMP_LOCK_INITIALIZER();
+static struct mmap_roshare_slice *roshare_slots[MMAP_ROSHARE_MAX_SLOTS];
+static unsigned long roshare_cached_pages;
+static uint64_t roshare_lru_seq;
+
+static void roshare_free_slice(struct mmap_roshare_slice *s)
+{
+	unsigned long i;
+
+	uk_paging_pt_lock(s->pt);
+	for (i = 0; i < s->npages; i++)
+		uk_paging_pt_free_frames(s->pt, s->frames[i], 1);
+	uk_paging_pt_unlock(s->pt);
+	uk_free(uk_alloc_get_default(), s);
+}
+
+static void roshare_free_list(struct mmap_roshare_slice *head)
+{
+	struct mmap_roshare_slice *next;
+
+	while (head) {
+		next = head->free_next;
+		head->free_next = __NULL;
+		roshare_free_slice(head);
+		head = next;
+	}
+}
+
+static void roshare_slice_get(struct mmap_roshare_slice *s)
+{
+	unsigned long irqf = uk_smp_lock(&roshare_lock);
+
+	UK_ASSERT(s->refs > 0);
+	s->refs++;
+	uk_smp_unlock(&roshare_lock, irqf);
+}
+
+static void roshare_slice_put(struct mmap_roshare_slice *s)
+{
+	unsigned long irqf = uk_smp_lock(&roshare_lock);
+	int do_free;
+
+	UK_ASSERT(s->refs > 0);
+	s->refs--;
+	do_free = (s->refs == 0 && !s->cached);
+	uk_smp_unlock(&roshare_lock, irqf);
+	if (do_free)
+		roshare_free_slice(s);
+}
+
+/* Evict unreferenced cached slices in LRU order until @want_pages frames
+ * have been queued for release or no unreferenced slice remains.
+ */
+static void mmap_roshare_reclaim(struct uk_pagetable *pt,
+				 unsigned long want_pages)
+{
+	struct mmap_roshare_slice *reap = __NULL;
+	unsigned long freed = 0;
+	unsigned long irqf;
+
+	if (!want_pages)
+		return;
+
+	irqf = uk_smp_lock(&roshare_lock);
+	while (freed < want_pages) {
+		unsigned int best = MMAP_ROSHARE_MAX_SLOTS, i;
+		uint64_t best_seq = UINT64_MAX;
+		struct mmap_roshare_slice *s;
+
+		for (i = 0; i < MMAP_ROSHARE_MAX_SLOTS; i++) {
+			s = roshare_slots[i];
+			if (!s || s->refs != 0 || (pt && s->pt != pt))
+				continue;
+			if (s->lru_seq < best_seq) {
+				best_seq = s->lru_seq;
+				best = i;
+			}
+		}
+		if (best == MMAP_ROSHARE_MAX_SLOTS)
+			break;
+		s = roshare_slots[best];
+		roshare_slots[best] = __NULL;
+		s->cached = 0;
+		UK_ASSERT(roshare_cached_pages >= s->npages);
+		roshare_cached_pages -= s->npages;
+		freed += s->npages;
+		s->free_next = reap;
+		reap = s;
+	}
+	uk_smp_unlock(&roshare_lock, irqf);
+	roshare_free_list(reap);
+}
+
+static void mmap_roshare_invalidate(struct ramfs_node *np)
+{
+	struct mmap_roshare_slice *reap = __NULL;
+	unsigned long irqf = uk_smp_lock(&roshare_lock);
+	unsigned int i;
+
+	for (i = 0; i < MMAP_ROSHARE_MAX_SLOTS; i++) {
+		struct mmap_roshare_slice *s = roshare_slots[i];
+
+		if (!s || s->node != np)
+			continue;
+		roshare_slots[i] = __NULL;
+		s->cached = 0;
+		UK_ASSERT(roshare_cached_pages >= s->npages);
+		roshare_cached_pages -= s->npages;
+		if (s->refs == 0) {
+			s->free_next = reap;
+			reap = s;
+		}
+	}
+	uk_smp_unlock(&roshare_lock, irqf);
+	roshare_free_list(reap);
+}
+
+/* Look up or populate a read-only slice for @fd[@offset, @offset + @len).
+ * Returns 0 with *@out holding one caller reference, 1 when @fd is not an
+ * eligible ramfs file (caller falls back to mmap_copy_read()), or < 0.
+ */
+static int mmap_roshare_open(struct uk_vas *vas, int fd, off_t offset,
+			     size_t len, struct mmap_roshare_slice **out)
+{
+	struct uk_alloc *a = uk_alloc_get_default();
+	struct uk_pagetable *pt = vas->pt;
+	unsigned long npages = len >> UK_PAGING_PAGE_SHIFT;
+	unsigned long reserve = MMAP_ROSHARE_RESERVE +
+				UK_PAGING_PT_PAGES(npages) + 16;
+	struct mmap_roshare_slice *s = __NULL, *reap = __NULL;
+	struct ramfs_node *node;
+	const char *rn_buf;
+	size_t rn_size;
+	uint64_t ver;
+	union uk_shim_file sf;
+	unsigned long irqf, i;
+	int rc;
+
+	switch (uk_fdtab_shim_get(fd, &sf)) {
+	case UK_SHIM_OFILE:
+		uk_ofile_release(sf.ofile);
+		return 1;
+	case UK_SHIM_LEGACY:
+		break;
+	default:
+		return -EBADF;
+	}
+
+	if (uk_ramfs_lock_ro_file(sf.vfile, &node, &ver, &rn_buf, &rn_size)) {
+		fdrop(sf.vfile);
+		return 1;
+	}
+
+	irqf = uk_smp_lock(&roshare_lock);
+	for (i = 0; i < MMAP_ROSHARE_MAX_SLOTS; i++) {
+		struct mmap_roshare_slice *cand = roshare_slots[i];
+
+		if (cand && cand->node == node && cand->ver == ver &&
+		    cand->offset == offset && cand->npages == npages &&
+		    cand->pt == pt) {
+			cand->refs++;
+			cand->lru_seq = ++roshare_lru_seq;
+			uk_smp_unlock(&roshare_lock, irqf);
+			uk_ramfs_unlock_file(sf.vfile);
+			fdrop(sf.vfile);
+			if (pt->fa->free_memory <
+			    (reserve << UK_PAGING_PAGE_SHIFT))
+				mmap_roshare_reclaim(pt, reserve);
+			*out = cand;
+			return 0;
+		}
+	}
+	uk_smp_unlock(&roshare_lock, irqf);
+
+	{
+		unsigned long cur_pages = __atomic_load_n(&roshare_cached_pages,
+							  __ATOMIC_RELAXED);
+
+		if (npages <= MMAP_ROSHARE_MAX_PAGES &&
+		    cur_pages + npages > MMAP_ROSHARE_MAX_PAGES)
+			mmap_roshare_reclaim(pt, (cur_pages + npages) -
+						 MMAP_ROSHARE_MAX_PAGES);
+	}
+	if (pt->fa->free_memory < len + (reserve << UK_PAGING_PAGE_SHIFT))
+		mmap_roshare_reclaim(pt, npages + reserve);
+
+	s = uk_malloc(a, sizeof(*s) + npages * sizeof(__paddr_t));
+	if (unlikely(!s)) {
+		mmap_roshare_reclaim(pt, 64);
+		s = uk_malloc(a, sizeof(*s) + npages * sizeof(__paddr_t));
+		if (unlikely(!s)) {
+			rc = -ENOMEM;
+			goto out_unlock;
+		}
+	}
+
+	for (i = 0; i < npages; i++) {
+		__paddr_t pa = UK_PAGING_PADDR_ANY;
+		__vaddr_t kva;
+		size_t foff, cp = 0;
+
+		rc = pt->fa->falloc(pt->fa, &pa, 1, FALLOC_FLAG_ALIGNED);
+		if (unlikely(rc)) {
+			mmap_roshare_reclaim(pt, npages - i);
+			rc = pt->fa->falloc(pt->fa, &pa, 1,
+					    FALLOC_FLAG_ALIGNED);
+			if (unlikely(rc))
+				goto err_frames;
+		}
+		kva = uk_paging_page_kmap(pt, pa, 1, 0);
+		if (unlikely(kva == UK_PAGING_VADDR_INV)) {
+			pt->fa->ffree(pt->fa, pa, 1);
+			rc = -ENOMEM;
+			goto err_frames;
+		}
+		foff = (size_t)offset + (i << UK_PAGING_PAGE_SHIFT);
+		if (rn_buf && foff < rn_size)
+			cp = MIN(rn_size - foff, (size_t)UK_PAGING_PAGE_SIZE);
+		if (cp)
+			memcpy((void *)kva, rn_buf + foff, cp);
+		if (cp < UK_PAGING_PAGE_SIZE)
+			memset((char *)kva + cp, 0, UK_PAGING_PAGE_SIZE - cp);
+		uk_paging_page_kunmap(pt, kva, 1, 0);
+		s->frames[i] = pa;
+	}
+
+	s->node = node;
+	s->ver = ver;
+	s->offset = offset;
+	s->npages = npages;
+	s->refs = 1;
+	s->lru_seq = 0;
+	s->pt = pt;
+	s->free_next = __NULL;
+	s->cached = 0;
+
+	uk_ramfs_set_invalidate(mmap_roshare_invalidate);
+
+	if (npages <= MMAP_ROSHARE_MAX_PAGES) {
+		unsigned int free_slot = MMAP_ROSHARE_MAX_SLOTS;
+
+		irqf = uk_smp_lock(&roshare_lock);
+		for (;;) {
+			unsigned int lru_idx = MMAP_ROSHARE_MAX_SLOTS, j;
+			uint64_t lru_min = UINT64_MAX;
+
+			free_slot = MMAP_ROSHARE_MAX_SLOTS;
+			for (j = 0; j < MMAP_ROSHARE_MAX_SLOTS; j++) {
+				struct mmap_roshare_slice *c = roshare_slots[j];
+
+				if (!c) {
+					if (free_slot == MMAP_ROSHARE_MAX_SLOTS)
+						free_slot = j;
+					continue;
+				}
+				if (c->refs == 0 && c->lru_seq < lru_min) {
+					lru_min = c->lru_seq;
+					lru_idx = j;
+				}
+			}
+			if (free_slot < MMAP_ROSHARE_MAX_SLOTS &&
+			    roshare_cached_pages + npages <=
+			    MMAP_ROSHARE_MAX_PAGES)
+				break;
+			if (lru_idx == MMAP_ROSHARE_MAX_SLOTS)
+				break;
+			{
+				struct mmap_roshare_slice *ev =
+					roshare_slots[lru_idx];
+
+				roshare_slots[lru_idx] = __NULL;
+				ev->cached = 0;
+				roshare_cached_pages -= ev->npages;
+				ev->free_next = reap;
+				reap = ev;
+			}
+		}
+		if (free_slot < MMAP_ROSHARE_MAX_SLOTS &&
+		    roshare_cached_pages + npages <= MMAP_ROSHARE_MAX_PAGES) {
+			s->cached = 1;
+			s->lru_seq = ++roshare_lru_seq;
+			roshare_slots[free_slot] = s;
+			roshare_cached_pages += npages;
+		}
+		uk_smp_unlock(&roshare_lock, irqf);
+		roshare_free_list(reap);
+	}
+
+	uk_ramfs_unlock_file(sf.vfile);
+	fdrop(sf.vfile);
+	*out = s;
+	return 0;
+
+err_frames:
+	while (i > 0)
+		pt->fa->ffree(pt->fa, s->frames[--i], 1);
+	uk_free(a, s);
+out_unlock:
+	uk_ramfs_unlock_file(sf.vfile);
+	fdrop(sf.vfile);
+	return rc;
+}
+
+static int mmap_roshare_new(struct uk_vas *vas, __vaddr_t vaddr __unused,
+			    __sz len __unused, void *data,
+			    unsigned long attr __unused,
+			    unsigned long *flags __unused,
+			    struct uk_vma **vma)
+{
+	struct mmap_roshare_args *args = data;
+	struct mmap_roshare_vma *rvma;
+
+	UK_ASSERT(args && args->slice);
+	rvma = uk_malloc(vas->a, sizeof(*rvma));
+	if (unlikely(!rvma))
+		return -ENOMEM;
+
+	roshare_slice_get(args->slice);
+	rvma->base.name = __NULL;
+	rvma->slice = args->slice;
+	rvma->page_off = args->page_off;
+	*vma = &rvma->base;
+	return 0;
+}
+
+static void mmap_roshare_destroy(struct uk_vma *vma)
+{
+	struct mmap_roshare_vma *rvma =
+		__containerof(vma, struct mmap_roshare_vma, base);
+
+	if (rvma->slice) {
+		roshare_slice_put(rvma->slice);
+		rvma->slice = __NULL;
+	}
+}
+
+static int mmap_roshare_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
+{
+	struct mmap_roshare_vma *rvma =
+		__containerof(vma, struct mmap_roshare_vma, base);
+	unsigned long idx;
+
+	if (!rvma->slice)
+		return uk_vma_anon_ops.fault(vma, fault);
+
+	UK_ASSERT(fault->len == UK_PAGING_PAGE_SIZE);
+	UK_ASSERT(fault->type & UK_VMA_FAULT_NONPRESENT);
+	idx = rvma->page_off +
+	      ((fault->vbase - vma->start) >> UK_PAGING_PAGE_SHIFT);
+	UK_ASSERT(idx < rvma->slice->npages);
+	fault->paddr = rvma->slice->frames[idx];
+	return 0;
+}
+
+static int mmap_roshare_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
+{
+	struct mmap_roshare_vma *rvma =
+		__containerof(vma, struct mmap_roshare_vma, base);
+
+	if (!rvma->slice)
+		return uk_vma_op_unmap(vma, vaddr, len);
+
+	UK_ASSERT(vaddr >= vma->start && vaddr + len <= vma->end);
+	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(len));
+	return uk_paging_page_unmap(vma->vas->pt, vaddr,
+				    len >> UK_PAGING_PAGE_SHIFT,
+				    UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+}
+
+static int mmap_roshare_split(struct uk_vma *vma, __vaddr_t vaddr,
+			      struct uk_vma **new_vma)
+{
+	struct mmap_roshare_vma *rvma =
+		__containerof(vma, struct mmap_roshare_vma, base);
+	struct mmap_roshare_vma *nvma;
+
+	nvma = uk_malloc(vma->vas->a, sizeof(*nvma));
+	if (unlikely(!nvma))
+		return -ENOMEM;
+
+	nvma->base.name = vma->name;
+	nvma->slice = rvma->slice;
+	if (rvma->slice) {
+		nvma->page_off = rvma->page_off +
+				 ((vaddr - vma->start) >> UK_PAGING_PAGE_SHIFT);
+		roshare_slice_get(rvma->slice);
+	} else {
+		nvma->page_off = 0;
+	}
+	*new_vma = &nvma->base;
+	return 0;
+}
+
+static int mmap_roshare_merge(struct uk_vma *vma, struct uk_vma *next)
+{
+	struct mmap_roshare_vma *rvma =
+		__containerof(vma, struct mmap_roshare_vma, base);
+	struct mmap_roshare_vma *rnext =
+		__containerof(next, struct mmap_roshare_vma, base);
+
+	if (!rvma->slice && !rnext->slice)
+		return 0;
+	if (rvma->slice && rvma->slice == rnext->slice &&
+	    rvma->page_off + (uk_vma_len(vma) >> UK_PAGING_PAGE_SHIFT) ==
+	    rnext->page_off)
+		return 0;
+	return -EPERM;
+}
+
+/* Copy kept pages of @rvma into private frames and drop its shared slice;
+ * pages in [@drop_start, @drop_end) stay unmapped and fault in zeroed.
+ */
+static int roshare_privatize(struct mmap_roshare_vma *rvma, unsigned long attr,
+			     __vaddr_t drop_start, __vaddr_t drop_end)
+{
+	struct uk_vma *vma = &rvma->base;
+	struct uk_pagetable *pt = vma->vas->pt;
+	struct mmap_roshare_slice *slice = rvma->slice;
+	unsigned long total = uk_vma_len(vma) >> UK_PAGING_PAGE_SHIFT;
+	unsigned long dropped = (drop_end > drop_start) ?
+		((drop_end - drop_start) >> UK_PAGING_PAGE_SHIFT) : 0;
+	unsigned long need = total - dropped;
+	unsigned long i, k = 0;
+	__paddr_t *paddrs = __NULL;
+	int rc;
+
+	UK_ASSERT(slice);
+	UK_ASSERT(rvma->page_off + total <= slice->npages);
+
+	if (need == 0) {
+		rc = uk_paging_page_unmap(pt, vma->start, total,
+					  UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+		if (unlikely(rc))
+			return rc;
+		roshare_slice_put(slice);
+		rvma->slice = __NULL;
+		rvma->page_off = 0;
+		return 0;
+	}
+
+	paddrs = uk_malloc(vma->vas->a, need * sizeof(*paddrs));
+	if (unlikely(!paddrs))
+		return -ENOMEM;
+
+	for (i = 0; i < total; i++) {
+		__vaddr_t va = vma->start + (i << UK_PAGING_PAGE_SHIFT);
+		__paddr_t pa = UK_PAGING_PADDR_ANY;
+		__vaddr_t src_kva, dst_kva;
+
+		if (va >= drop_start && va < drop_end)
+			continue;
+
+		rc = pt->fa->falloc(pt->fa, &pa, 1, FALLOC_FLAG_ALIGNED);
+		if (unlikely(rc))
+			goto err_free;
+
+		src_kva = uk_paging_page_kmap(
+			pt, slice->frames[rvma->page_off + i], 1, 0);
+		if (unlikely(src_kva == UK_PAGING_VADDR_INV)) {
+			pt->fa->ffree(pt->fa, pa, 1);
+			rc = -ENOMEM;
+			goto err_free;
+		}
+		dst_kva = uk_paging_page_kmap(pt, pa, 1, 0);
+		if (unlikely(dst_kva == UK_PAGING_VADDR_INV)) {
+			uk_paging_page_kunmap(pt, src_kva, 1, 0);
+			pt->fa->ffree(pt->fa, pa, 1);
+			rc = -ENOMEM;
+			goto err_free;
+		}
+		memcpy((void *)dst_kva, (const void *)src_kva,
+		       UK_PAGING_PAGE_SIZE);
+		uk_paging_page_kunmap(pt, dst_kva, 1, 0);
+		uk_paging_page_kunmap(pt, src_kva, 1, 0);
+		paddrs[k++] = pa;
+	}
+
+	if (dropped) {
+		if (drop_start > vma->start) {
+			rc = uk_paging_page_unmap(
+				pt, vma->start,
+				(drop_start - vma->start) >>
+				UK_PAGING_PAGE_SHIFT,
+				UK_PAGING_PAGE_FLAG_KEEP_PTES |
+				UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+			UK_ASSERT(rc == 0);
+		}
+		rc = uk_paging_page_unmap(pt, drop_start, dropped,
+					  UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+		UK_ASSERT(rc == 0);
+		if (drop_end < vma->end) {
+			rc = uk_paging_page_unmap(
+				pt, drop_end,
+				(vma->end - drop_end) >> UK_PAGING_PAGE_SHIFT,
+				UK_PAGING_PAGE_FLAG_KEEP_PTES |
+				UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+			UK_ASSERT(rc == 0);
+		}
+	} else {
+		rc = uk_paging_page_unmap(pt, vma->start, total,
+					  UK_PAGING_PAGE_FLAG_KEEP_PTES |
+					  UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+		UK_ASSERT(rc == 0);
+	}
+
+	k = 0;
+	for (i = 0; i < total; i++) {
+		__vaddr_t va = vma->start + (i << UK_PAGING_PAGE_SHIFT);
+
+		if (va >= drop_start && va < drop_end)
+			continue;
+		rc = uk_paging_page_mapx(
+			pt, va, paddrs[k++], 1, attr,
+			UK_PAGING_PAGE_FLAG_SIZE(UK_PAGING_PAGE_LEVEL) |
+			UK_PAGING_PAGE_FLAG_FORCE_SIZE, __NULL);
+		UK_ASSERT(rc == 0);
+	}
+
+	uk_free(vma->vas->a, paddrs);
+	roshare_slice_put(slice);
+	rvma->slice = __NULL;
+	rvma->page_off = 0;
+	return 0;
+
+err_free:
+	while (k > 0)
+		pt->fa->ffree(pt->fa, paddrs[--k], 1);
+	uk_free(vma->vas->a, paddrs);
+	return rc;
+}
+
+static int mmap_roshare_set_attr(struct uk_vma *vma, unsigned long attr)
+{
+	struct mmap_roshare_vma *rvma =
+		__containerof(vma, struct mmap_roshare_vma, base);
+
+	if (!rvma->slice || !(attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))
+		return uk_vma_op_set_attr(vma, attr);
+	return roshare_privatize(rvma, attr, 0, 0);
+}
+
+static int mmap_roshare_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
+			       unsigned long advice)
+{
+	struct mmap_roshare_vma *rvma =
+		__containerof(vma, struct mmap_roshare_vma, base);
+
+	if (!rvma->slice)
+		return uk_vma_op_advise(vma, vaddr, len, advice);
+	if (advice & UK_VMA_ADV_WILLNEED)
+		return 0;
+	if (advice & UK_VMA_ADV_DONTNEED)
+		return roshare_privatize(rvma, vma->attr, vaddr, vaddr + len);
+	return 0;
+}
+
+static const struct uk_vma_ops mmap_roshare_ops = {
+	.get_base	= __NULL,
+	.new		= mmap_roshare_new,
+	.destroy	= mmap_roshare_destroy,
+	.fault		= mmap_roshare_fault,
+	.unmap		= mmap_roshare_unmap,
+	.split		= mmap_roshare_split,
+	.merge		= mmap_roshare_merge,
+	.set_attr	= mmap_roshare_set_attr,
+	.advise		= mmap_roshare_advise,
+	.unmap_batch	= 1,
+};
+#endif /* MMAP_ROSHARE */
 
 /* A private file mapping, made as a copy: the file is read into a kernel
  * buffer first (reading may sleep, so no VMA lock is held).  Then, with the
@@ -790,7 +1412,70 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 		exact = 0;
 	}
 
+#if MMAP_ROSHARE
+	if (!(prot & PROT_WRITE)) {
+		struct mmap_roshare_slice *slice = __NULL;
+
+		rc = mmap_roshare_open(vas, fd, offset, len, &slice);
+		if (unlikely(rc < 0))
+			return rc;
+		if (rc == 0) {
+			struct mmap_roshare_args rargs = {
+				.slice = slice,
+				.page_off = 0,
+			};
+
+			uk_vas_lock(vas);
+			owner = MMAP_OWNER();
+			if (unlikely(len > vas->pt->fa->total_memory)) {
+				rc = -ENOMEM;
+				goto out_roshare;
+			}
+			if (replace) {
+				rc = uk_vma_check_owner(vas, vaddr, len, owner);
+				if (unlikely(rc))
+					goto out_roshare;
+				rc = uk_vma_unmap(vas, vaddr, len, 0);
+				if (unlikely(rc && rc != -ENOENT))
+					goto out_roshare;
+			}
+			rc = uk_vma_map_owned(
+				vas, &vaddr, len, attr,
+				UK_VMA_MAP_POPULATE |
+				UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT),
+				__NULL, &mmap_roshare_ops, &rargs, owner);
+			if (unlikely(rc && !exact &&
+				     vaddr != UK_PAGING_VADDR_ANY)) {
+				vaddr = UK_PAGING_VADDR_ANY;
+				rc = uk_vma_map_owned(
+					vas, &vaddr, len, attr,
+					UK_VMA_MAP_POPULATE |
+					UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT),
+					__NULL, &mmap_roshare_ops, &rargs,
+					owner);
+			}
+			if (likely(!rc))
+				*addr = (void *)vaddr;
+out_roshare:
+			uk_vas_unlock(vas);
+			roshare_slice_put(slice);
+			return rc;
+		}
+	}
+#endif /* MMAP_ROSHARE */
+
 	n = mmap_copy_read(fd, offset, len, &buf);
+#if MMAP_ROSHARE
+	if (unlikely(n == -ENOMEM)) {
+		mmap_roshare_reclaim(vas->pt, UK_PAGING_PAGE_COUNT(len));
+		n = mmap_copy_read(fd, offset, len, &buf);
+	}
+	if (n >= 0 && vas->pt->fa->free_memory <
+	    len + (MMAP_ROSHARE_RESERVE << UK_PAGING_PAGE_SHIFT))
+		mmap_roshare_reclaim(vas->pt,
+				     UK_PAGING_PAGE_COUNT(len) +
+				     MMAP_ROSHARE_RESERVE);
+#endif /* MMAP_ROSHARE */
 	if (unlikely(n < 0))
 		return (int)n;
 

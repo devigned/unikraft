@@ -55,11 +55,14 @@
 #include <vfscore/file.h>
 
 #include "ramfs.h"
+#include <uk/ramfs.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <vfscore/fs.h>
 
 #include <uk/posix-time.h>
+
+extern struct vnops ramfs_vnops;
 
 /* 16 bits are enough for file mode as defined by POSIX, the rest we can use */
 #define RAMFS_MODEMASK 0xffff
@@ -69,6 +72,61 @@
 
 static struct uk_mutex ramfs_lock = UK_MUTEX_INITIALIZER(ramfs_lock);
 static uint64_t inode_count = 1; /* inode 0 is reserved to root */
+static uint64_t ramfs_ver_seq;
+static uk_ramfs_invalidate_fn ramfs_invalidate_cb;
+
+void
+uk_ramfs_set_invalidate(uk_ramfs_invalidate_fn fn)
+{
+	__atomic_store_n(&ramfs_invalidate_cb, fn, __ATOMIC_RELEASE);
+}
+
+static void
+ramfs_touch_ver(struct ramfs_node *np)
+{
+	uk_ramfs_invalidate_fn fn;
+
+	np->rn_ver = __atomic_add_fetch(&ramfs_ver_seq, 1, __ATOMIC_RELAXED);
+	fn = __atomic_load_n(&ramfs_invalidate_cb, __ATOMIC_ACQUIRE);
+	if (fn)
+		fn(np);
+}
+
+int
+uk_ramfs_lock_ro_file(struct vfscore_file *fp,
+		      struct ramfs_node **npp, uint64_t *verp,
+		      const char **bufp, size_t *sizep)
+{
+	struct vnode *vp;
+	struct ramfs_node *np;
+
+	if (!fp || !fp->f_dentry || !(vp = fp->f_dentry->d_vnode))
+		return -1;
+	if (vp->v_op != &ramfs_vnops || vp->v_type != VREG)
+		return -1;
+	if ((fp->f_flags & (O_PATH | UK_FWRITE)) || !(fp->f_flags & UK_FREAD))
+		return -1;
+
+	vn_lock(vp);
+	np = vp->v_data;
+	if (!np || vp->v_type != VREG || RAMFS_IS_DELETED(np) ||
+	    np->rn_writers != 0 || (fp->f_flags & UK_FWRITE)) {
+		vn_unlock(vp);
+		return -1;
+	}
+
+	*npp = np;
+	*verp = np->rn_ver;
+	*bufp = np->rn_buf;
+	*sizep = np->rn_size;
+	return 0;
+}
+
+void
+uk_ramfs_unlock_file(struct vfscore_file *fp)
+{
+	vn_unlock(fp->f_dentry->d_vnode);
+}
 
 static void
 set_times_to_now(struct timespec *time1, struct timespec *time2,
@@ -126,6 +184,7 @@ ramfs_allocate_node(const char *name, int type, mode_t mode)
 
 	set_times_to_now(&(np->rn_ctime), &(np->rn_atime), &(np->rn_mtime));
 	np->rn_owns_buf = true;
+	np->rn_ver = __atomic_add_fetch(&ramfs_ver_seq, 1, __ATOMIC_RELAXED);
 
 	return np;
 }
@@ -152,6 +211,7 @@ ramfs_release_buf(struct ramfs_node *np)
 void
 ramfs_free_node(struct ramfs_node *np)
 {
+	ramfs_touch_ver(np);
 	ramfs_release_buf(np);
 	free(np->rn_name);
 	free(np);
@@ -213,6 +273,7 @@ ramfs_remove_node(struct ramfs_node *dnp, struct ramfs_node *np)
 	set_times_to_now(&(dnp->rn_mtime), &(dnp->rn_ctime), NULL);
 
 	uk_mutex_unlock(&ramfs_lock);
+	ramfs_touch_ver(np);
 	return 0;
 }
 
@@ -562,6 +623,7 @@ ramfs_truncate(struct vnode *vp, off_t length)
 	if (vp->v_type != VREG || length < 0)
 		return EINVAL;
 	np = vp->v_data;
+	ramfs_touch_ver(np);
 
 	if (length == 0) {
 		ramfs_release_buf(np);
@@ -652,6 +714,7 @@ ramfs_set_file_data(struct vnode *vp, const void *data, size_t size)
 	np->rn_size = size;
 	vp->v_size = size;
 	np->rn_owns_buf = false;
+	ramfs_touch_ver(np);
 
 	return 0;
 }
@@ -675,6 +738,7 @@ ramfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 		return EFBIG;
 	if (uio->uio_resid == 0)
 		return 0;
+	ramfs_touch_ver(np);
 	/* As on Linux, a write is cut short where an offset ends, and to what
 	 * vfscore_uiomove() takes, which counts in int. The request is left
 	 * as it is: what vfscore reports written is what the copy took.
@@ -859,7 +923,8 @@ ramfs_setattr(struct vnode *vnode, struct vattr *attr)
 	}
 
 	if (attr->va_mask & AT_MODE)
-		np->rn_mode = attr->va_mode & RAMFS_MODEMASK;
+		np->rn_mode = (np->rn_mode & RAMFS_DELMODE) |
+			      (attr->va_mode & RAMFS_MODEMASK);
 
 	return 0;
 }
@@ -907,8 +972,31 @@ static int ramfs_ioctl(struct vnode *dvp,
 	return ENOTSUP;
 }
 
-#define ramfs_open      ((vnop_open_t)vfscore_vop_nullop)
-#define ramfs_close     ((vnop_close_t)vfscore_vop_nullop)
+static int
+ramfs_open(struct vfscore_file *fp)
+{
+	struct vnode *vp = fp->f_dentry->d_vnode;
+	struct ramfs_node *np = vp->v_data;
+
+	if (vp->v_type == VREG && (fp->f_flags & UK_FWRITE)) {
+		np->rn_writers++;
+		ramfs_touch_ver(np);
+	}
+	return 0;
+}
+
+static int
+ramfs_close(struct vnode *vp, struct vfscore_file *fp)
+{
+	struct ramfs_node *np = vp->v_data;
+
+	if (vp->v_type == VREG && (fp->f_flags & UK_FWRITE)) {
+		UK_ASSERT(np->rn_writers > 0);
+		np->rn_writers--;
+	}
+	return 0;
+}
+
 #define ramfs_seek      ((vnop_seek_t)vfscore_vop_nullop)
 #define ramfs_fsync     ((vnop_fsync_t)vfscore_vop_nullop)
 #define ramfs_link      ((vnop_link_t)vfscore_vop_eperm)
