@@ -499,14 +499,11 @@ void ramfs_node_free(struct ramfs_node *n)
 static
 void ramfs_live_release(struct ramfs_node *n)
 {
-	int r;
-
-	r = uk_swrefcount_release(&n->refcnt);
-	if (r & UK_SWREFCOUNT_LAST_STRONG) {
-		ramfs_node_free(n);
-		if (r & UK_SWREFCOUNT_LAST_REF)
-			ramfs_obj_free(n);
-	}
+	if (!uk_swrefcount_release_strong(&n->refcnt))
+		return;
+	ramfs_node_free(n);
+	if (uk_swrefcount_release_weak(&n->refcnt))
+		ramfs_obj_free(n);
 }
 
 static

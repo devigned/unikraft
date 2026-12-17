@@ -313,6 +313,7 @@ typedef struct uk_file_finref uk_file_refcnt;
 #define uk_file_refcnt_acquire		uk_file_finref_acquire
 #define uk_file_refcnt_acquire_weak	uk_file_finref_acquire_weak
 #define uk_file_refcnt_try_acquire	uk_file_finref_try_acquire
+#define uk_file_refcnt_release_strong	uk_file_finref_release_strong
 #define uk_file_refcnt_release		uk_file_finref_release
 #define uk_file_refcnt_release_weak	uk_file_finref_release_weak
 
@@ -327,6 +328,7 @@ typedef struct uk_swrefcount uk_file_refcnt;
 #define uk_file_refcnt_acquire		uk_swrefcount_acquire
 #define uk_file_refcnt_acquire_weak	uk_swrefcount_acquire_weak
 #define uk_file_refcnt_try_acquire	uk_swrefcount_try_acquire
+#define uk_file_refcnt_release_strong	uk_swrefcount_release_strong
 #define uk_file_refcnt_release		uk_swrefcount_release
 #define uk_file_refcnt_release_weak	uk_swrefcount_release_weak
 
@@ -432,21 +434,14 @@ int uk_file_try_acquire(const struct uk_file *f)
 static inline
 void uk_file_release(const struct uk_file *f)
 {
-	int r = uk_file_refcnt_release(f->refcnt);
+	if (!uk_file_refcnt_release_strong(f->refcnt))
+		return;
+	f->_release(f, UK_FILE_RELEASE_RES);
 #if CONFIG_LIBUKFILE_FINALIZERS
-	/* The finalizers run once the last strong reference is gone. Read
-	 * before _release(), which frees the file when no weak one is left
-	 * either; run after, as they drop the weak references they hold.
-	 */
-	struct uk_file_finalize_cb *fins =
-		(r & UK_SWREFCOUNT_LAST_STRONG) ? f->refcnt->fins : NULL;
+	uk_file_finref_finish(f->refcnt);
 #endif /* CONFIG_LIBUKFILE_FINALIZERS */
-
-	if (r)
-		f->_release(f, r);
-#if CONFIG_LIBUKFILE_FINALIZERS
-	uk_file_finref_run(fins);
-#endif /* CONFIG_LIBUKFILE_FINALIZERS */
+	if (uk_file_refcnt_release_weak(f->refcnt))
+		f->_release(f, UK_FILE_RELEASE_OBJ);
 }
 
 static inline
@@ -467,10 +462,10 @@ void uk_file_finalizer_register(const struct uk_file *f,
 }
 
 static inline
-void uk_file_finalizer_unregister(const struct uk_file *f,
-				  struct uk_file_finalize_cb *cb)
+int uk_file_finalizer_unregister(const struct uk_file *f,
+				 struct uk_file_finalize_cb *cb)
 {
-	uk_file_finref_unregister(f->refcnt, cb);
+	return uk_file_finref_unregister(f->refcnt, cb);
 }
 #endif /* CONFIG_LIBUKFILE_FINALIZERS */
 

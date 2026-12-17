@@ -13,8 +13,8 @@
 #include <uk/assert.h>
 
 struct uk_swrefcount {
-	__atomic refcount; /* Total number of references */
-	__atomic strong; /* Number of strong references; <= .refcount */
+	__atomic refcount; /* Weak references + 1 while strong > 0 */
+	__atomic strong; /* Number of strong references */
 };
 
 /*
@@ -23,7 +23,7 @@ struct uk_swrefcount {
  * latter is meant for assigning to variables or as anonymous data structures.
  */
 #define UK_SWREFCOUNT_INITIALIZER(r, s) { \
-	.refcount = UK_REFCOUNT_INITIALIZER((r)), \
+	.refcount = UK_REFCOUNT_INITIALIZER(((r) - (s)) + ((s) ? 1U : 0U)), \
 	.strong = UK_REFCOUNT_INITIALIZER((s)), \
 }
 #define UK_SWREFCOUNT_INIT_VALUE(r, s) \
@@ -36,7 +36,7 @@ static inline
 void uk_swrefcount_init(struct uk_swrefcount *sw, __u32 ref, __u32 strong)
 {
 	UK_ASSERT(ref >= strong);
-	uk_refcount_init(&sw->refcount, ref);
+	uk_refcount_init(&sw->refcount, (ref - strong) + (strong ? 1U : 0U));
 	uk_refcount_init(&sw->strong, strong);
 }
 
@@ -55,7 +55,7 @@ void uk_swrefcount_acquire_weak(struct uk_swrefcount *sw)
 static inline
 void uk_swrefcount_acquire(struct uk_swrefcount *sw)
 {
-	uk_swrefcount_acquire_weak(sw);
+	UK_ASSERT(uk_refcount_read(&sw->strong) > 0);
 	uk_refcount_acquire(&sw->strong);
 }
 
@@ -86,12 +86,24 @@ int uk_swrefcount_release_weak(struct uk_swrefcount *sw)
 static inline
 int uk_swrefcount_try_acquire(struct uk_swrefcount *sw)
 {
-	uk_swrefcount_acquire_weak(sw);
-	if (!uk_refcount_acquire_if_not_zero(&sw->strong)) {
-		uk_swrefcount_release_weak(sw);
-		return 0;
-	}
-	return 1;
+	return uk_refcount_acquire_if_not_zero(&sw->strong);
+}
+
+/**
+ * Release a strong reference without releasing the collective weak token.
+ *
+ * When this returns non-zero, the caller owns the collective weak reference in
+ * `sw->refcount` and must release it with `uk_swrefcount_release_weak(sw)`
+ * after strong-reference teardown completes.
+ *
+ * @return
+ *   0 if strong references remain, non-zero if the last strong reference was
+ *   released.
+ */
+static inline
+int uk_swrefcount_release_strong(struct uk_swrefcount *sw)
+{
+	return uk_refcount_release(&sw->strong);
 }
 
 /**
@@ -105,15 +117,9 @@ int uk_swrefcount_try_acquire(struct uk_swrefcount *sw)
 static inline
 int uk_swrefcount_release(struct uk_swrefcount *sw)
 {
-	int ret = 0;
-
-	if (uk_refcount_release(&sw->strong))
-		ret |= UK_SWREFCOUNT_LAST_STRONG;
-	if (uk_swrefcount_release_weak(sw)) {
-		UK_ASSERT(ret); /* There cannot be more strong than total ref */
-		ret |= UK_SWREFCOUNT_LAST_REF;
-	}
-	return ret;
+	if (!uk_swrefcount_release_strong(sw))
+		return 0;
+	return UK_SWREFCOUNT_LAST_STRONG | uk_swrefcount_release_weak(sw);
 }
 
 #endif /* __UK_WEAK_REFCOUNT_H__ */
