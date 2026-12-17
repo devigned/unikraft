@@ -439,6 +439,23 @@ int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
 	return rc;
 }
 
+#ifdef CONFIG_LIBUKPAGING
+static inline const void *vmem_vma_sync_owner(const struct uk_vma *vma)
+{
+	return (vma->flags & UK_VMA_FLAG_SHARED) ? __NULL : vma->owner;
+}
+#endif
+
+/* Argument list is empty to accept (and ignore) any number of args.
+ *
+ * Do not convert to `uk_vma_op_deny(void)` no matter how much your static code
+ * checker screams at you.
+ */
+int uk_vma_op_deny()
+{
+	return -EPERM;
+}
+
 static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 			  struct uk_vma **new_vma)
 {
@@ -454,6 +471,21 @@ static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(vma->end - vaddr,
 					    MAX(vma->page_lvl,
 						UK_PAGING_PAGE_LEVEL)));
+
+	if ((const void *)vma->ops->split == (const void *)uk_vma_op_deny)
+		return -EPERM;
+
+#ifdef CONFIG_LIBUKPAGING
+	if (vma->page_lvl < 0 && vma->vas && vma->vas->pt) {
+		const void *prev = uk_paging_pt_scope_owner(
+			vma->vas->pt, vmem_vma_sync_owner(vma));
+
+		rc = uk_paging_page_split(vma->vas->pt, vaddr);
+		(void)uk_paging_pt_scope_owner(vma->vas->pt, prev);
+		if (unlikely(rc))
+			return rc;
+	}
+#endif
 
 	rc = VMA_SPLIT(vma, vaddr, &v);
 	if (unlikely(rc))
@@ -558,16 +590,6 @@ static int vmem_vma_split_vmas(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	return 0;
 }
 
-/* Argument list is empty to accept (and ignore) any number of args.
- *
- * Do not convert to `uk_vma_op_deny(void)` no matter how much your static code
- * checker screams at you.
- */
-int uk_vma_op_deny()
-{
-	return -EPERM;
-}
-
 int uk_vma_op_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 {
 	UK_ASSERT(vaddr >= vma->start);
@@ -577,13 +599,6 @@ int uk_vma_op_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 	return uk_paging_page_unmap(vma->vas->pt, vaddr,
 				    len / UK_PAGING_PAGE_SIZE, 0);
 }
-
-#ifdef CONFIG_LIBUKPAGING
-static inline const void *vmem_vma_sync_owner(const struct uk_vma *vma)
-{
-	return (vma->flags & UK_VMA_FLAG_SHARED) ? __NULL : vma->owner;
-}
-#endif
 
 static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 {
@@ -820,16 +835,30 @@ static int vmem_fault_in_kernel(struct uk_lcpu_regs *regs)
  * program's fails instead, which ends it; a populate request (no @regs)
  * leaves the page to be faulted in when touched.
  */
+static unsigned long vmem_vma_reserve_pages(struct uk_vma *vma,
+					    struct uk_lcpu_regs *regs)
+{
+#if CONFIG_LIBUKVMEM_RESERVE_PAGES
+	if (vma->owner && (!regs || !vmem_fault_in_kernel(regs)))
+		return (unsigned long)CONFIG_LIBUKVMEM_RESERVE_PAGES;
+#else /* !CONFIG_LIBUKVMEM_RESERVE_PAGES */
+	(void)vma;
+	(void)regs;
+#endif /* !CONFIG_LIBUKVMEM_RESERVE_PAGES */
+	return 0;
+}
+
 static int vmem_vma_reserved(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
 #if CONFIG_LIBUKVMEM_RESERVE_PAGES
 	struct uk_falloc *fa = vma->vas->pt->fa;
 
-	return vma->owner &&
-	       fa->free_memory < fault->len +
-	       ((__sz)CONFIG_LIBUKVMEM_RESERVE_PAGES << UK_PAGING_PAGE_SHIFT) &&
-	       (!fault->regs || !vmem_fault_in_kernel(fault->regs));
+	return fault->reserve_pages &&
+	       __atomic_load_n(&fa->free_memory, __ATOMIC_RELAXED) <
+	       fault->len + (fault->reserve_pages << UK_PAGING_PAGE_SHIFT);
 #else /* !CONFIG_LIBUKVMEM_RESERVE_PAGES */
+	(void)vma;
+	(void)fault;
 	return 0;
 #endif /* !CONFIG_LIBUKVMEM_RESERVE_PAGES */
 }
@@ -851,6 +880,7 @@ static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 		.pte   = *pte,
 		.level = level,
 		.regs  = __NULL,
+		.reserve_pages = vmem_vma_reserve_pages(vma, __NULL),
 	};
 	int rc;
 
@@ -874,8 +904,16 @@ static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 
 	rc = vma->ops->fault(vma, &fault);
 	if (unlikely(rc)) {
-		if (rc == -ENOMEM)
+		if (rc == -ENOMEM) {
+			if ((level > UK_PAGING_PAGE_LEVEL &&
+			     vma->page_lvl < 0) ||
+			    vma->ops != &uk_vma_anon_ops)
+				return UK_PAGING_PAGE_MAPX_ETOOBIG;
+			if (fault.reserve_pages &&
+			    vmem_vma_reserved(vma, &fault))
+				return VMEM_POPULATE_STOP;
 			return UK_PAGING_PAGE_MAPX_ETOOBIG;
+		}
 
 		return rc;
 	}
@@ -1434,6 +1472,7 @@ static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
 		.pte   = *pte,
 		.level = level,
 		.regs  = ctx->regs,
+		.reserve_pages = vmem_vma_reserve_pages(ctx->vma, ctx->regs),
 	};
 	int rc;
 

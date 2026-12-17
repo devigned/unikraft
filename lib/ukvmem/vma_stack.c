@@ -77,7 +77,7 @@ static int vma_op_stack_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 		return -EFAULT;
 	}
 
-	rc = pt->fa->falloc(pt->fa, &paddr, 1, 0);
+	rc = uk_falloc_reserve(pt->fa, &paddr, 1, 0, fault->reserve_pages);
 	if (unlikely(rc))
 		return rc;
 

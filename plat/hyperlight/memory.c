@@ -328,6 +328,8 @@ static int hl_fa_grow(unsigned long frames)
 
 	while (size < (__sz)frames * __PAGE_SIZE * 2)
 		size <<= 1;
+	if (frames > 1 && size > HL_FA_CHUNK)
+		return -ENOMEM;
 	bump = *(volatile __u64 *)HL_SCRATCH_ALLOC_GVA;
 
 	/* Copy-on-write faults take from the same scratch: the budget, and

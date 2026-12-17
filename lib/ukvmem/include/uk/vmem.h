@@ -230,6 +230,9 @@ struct uk_vm_fault {
 
 	/** Trap frame */
 	struct uk_lcpu_regs *regs;
+
+	/** Free frames to keep in reserve on owned faults */
+	unsigned long reserve_pages;
 #endif /* CONFIG_LIBUKPAGING */
 };
 

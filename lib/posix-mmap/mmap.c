@@ -603,192 +603,118 @@ UK_SYSCALL_R_DEFINE(int, mlock, const void*, addr, size_t, len)
 }
 
 #if MMAP_PRIVATE_COPY
-/* Reads at most @len bytes of the regular file behind @fd from @offset into
- * a kernel buffer.  One reference to the open file is held throughout, so a
- * concurrent close or dup2() cannot redirect the reads.  Returns the number
- * of bytes read (short only at the end of the file) and sets *@bufp (NULL
- * when nothing is read), or a negative errno.
+#define MMAP_COPY_INLINE_PAGES	128UL
+
+#ifdef CONFIG_LIBUKVMEM_RESERVE_PAGES
+#define MMAP_ROSHARE_RESERVE	((unsigned long)CONFIG_LIBUKVMEM_RESERVE_PAGES)
+#else
+#define MMAP_ROSHARE_RESERVE	0UL
+#endif
+
+#if MMAP_ROSHARE
+static void mmap_roshare_reclaim(struct uk_pagetable *pt,
+				 unsigned long want_pages);
+#endif
+
+/* Allocate @frames physical pages while preserving @reserve_after free pages
+ * when @owned is non-zero, sharing fa->reserve_lock with vmem faults.
  */
-static ssize_t mmap_copy_read(int fd, off_t offset, size_t len, void **bufp)
+static int mmap_alloc_owned_frames(struct uk_pagetable *pt, __paddr_t *pa,
+				   unsigned long frames,
+				   unsigned long reserve_after,
+				   int owned, int allow_reclaim)
 {
-	struct uk_alloc *a = uk_alloc_get_default();
-	union uk_shim_file sf;
-	struct stat st;
-	size_t want, done = 0;
-	char *buf = NULL;
-	ssize_t n;
-	off_t size;
-#if CONFIG_LIBVFSCORE
-	int legacy = 0;
-#endif /* CONFIG_LIBVFSCORE */
-
-	switch (uk_fdtab_shim_get(fd, &sf)) {
-	case UK_SHIM_OFILE:
-		n = uk_sys_fstat(sf.ofile, &st);
-		if (unlikely(n))
-			goto out;
-		if (!S_ISREG(st.st_mode)) {
-			n = -ENODEV;
-			goto out;
-		}
-		if ((sf.ofile->mode & O_PATH) ||
-		    (sf.ofile->mode & O_ACCMODE) == O_WRONLY) {
-			n = -EACCES;
-			goto out;
-		}
-		size = st.st_size;
-		break;
-#if CONFIG_LIBVFSCORE
-	case UK_SHIM_LEGACY:
-		legacy = 1;
-		if (!sf.vfile->f_dentry ||
-		    sf.vfile->f_dentry->d_vnode->v_type != VREG) {
-			n = -ENODEV;
-			goto out;
-		}
-		if ((sf.vfile->f_flags & O_PATH) ||
-		    !(sf.vfile->f_flags & UK_FREAD)) {
-			n = -EACCES;
-			goto out;
-		}
-		/* The file's current size: a cached v_size may be stale */
-		n = vfscore_fstat(sf.vfile, &st);
-		if (unlikely(n)) {
-			n = (n > 0) ? -n : n;
-			goto out;
-		}
-		size = st.st_size;
-		break;
-#endif /* CONFIG_LIBVFSCORE */
-	default:
-		return -EBADF;
-	}
-
-	/* What lies past the end of the file reads as zeros */
-	want = (size > offset) ? MIN(len, (size_t)(size - offset)) : 0;
-	if (want) {
-		buf = uk_malloc(a, want);
-		if (unlikely(!buf)) {
-			n = -ENOMEM;
-			goto out;
-		}
-	}
-
-	while (done < want) {
-		/* vfscore refuses a single read past INT_MAX bytes */
-		size_t chunk = MIN(want - done, (size_t)INT_MAX);
-
-#if CONFIG_LIBVFSCORE
-		if (legacy)
-			n = vfscore_pread64(sf.vfile, buf + done, chunk,
-					    offset + done);
-		else
-#endif /* CONFIG_LIBVFSCORE */
-			n = uk_sys_pread(sf.ofile, buf + done, chunk,
-					 offset + done);
-		if (unlikely(n < 0))
-			goto out;
-		if (n == 0)
-			break;
-		done += n;
-	}
-	n = done;
-
-out:
-#if CONFIG_LIBVFSCORE
-	if (legacy)
-		fdrop(sf.vfile);
-	else
-#endif /* CONFIG_LIBVFSCORE */
-		uk_ofile_release(sf.ofile);
-	if (n < 0 || done == 0) {
-		uk_free(a, buf);
-		buf = NULL;
-	}
-	*bufp = buf;
-	return n;
-}
-
-/* Names a copy's VMA until it is complete.  No other VMA has this name,
- * so the new VMA merges with no neighbor: unmapping it after a failure
- * needs no split, and so cannot fail.
- */
-static const char mmap_copy_staging[] = "mmap private copy";
-
-/* The copy being populated.  Only set while the space is locked, which the
- * page fault handler takes as well, so no fault sees it half set.
- */
-static struct {
-	__vaddr_t start;
-	const char *buf;
-	size_t n;
-} mmap_copy_src;
-
-/* Supplies a frame for the copy's VMA, filled from the buffer (the rest
- * zeroed) through a kernel alias before the populate installs the PTE, so
- * no page of the mapping is ever visible unfilled, nor with any protection
- * but its own.
- */
-static int mmap_copy_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
-{
-	struct uk_pagetable * const pt = vma->vas->pt;
-	unsigned long pages = fault->len / UK_PAGING_PAGE_SIZE;
-	__paddr_t paddr = UK_PAGING_PADDR_ANY;
-	size_t off, cp = 0;
-	__vaddr_t kva;
+	unsigned long min_free = owned ? reserve_after : 0;
 	int rc;
 
-	UK_ASSERT(vma->name == mmap_copy_staging);
-	UK_ASSERT(mmap_copy_src.start == vma->start);
-	UK_ASSERT(fault->vbase >= vma->start &&
-		  fault->len <= vma->end - fault->vbase);
-	UK_ASSERT(fault->type & UK_VMA_FAULT_NONPRESENT);
+	*pa = UK_PAGING_PADDR_ANY;
+	rc = uk_falloc_reserve(pt->fa, pa, frames, FALLOC_FLAG_ALIGNED,
+			       min_free);
+	if (likely(!rc))
+		return 0;
 
-	rc = pt->fa->falloc(pt->fa, &paddr, pages, FALLOC_FLAG_ALIGNED);
-	if (unlikely(rc))
+#if MMAP_ROSHARE
+	if (!allow_reclaim)
 		return rc;
+	mmap_roshare_reclaim(pt, frames + min_free);
+	*pa = UK_PAGING_PADDR_ANY;
+	rc = uk_falloc_reserve(pt->fa, pa, frames, FALLOC_FLAG_ALIGNED,
+			       min_free);
+#else
+	(void)allow_reclaim;
+#endif
+	return rc;
+}
 
-	kva = uk_paging_page_kmap(pt, paddr, pages, 0);
-	if (unlikely(kva == UK_PAGING_VADDR_INV)) {
-		pt->fa->ffree(pt->fa, paddr, pages);
-		return -ENOMEM;
-	}
-	off = fault->vbase - vma->start;
-	if (off < mmap_copy_src.n)
-		cp = MIN(mmap_copy_src.n - off, fault->len);
-	if (cp)
-		memcpy((void *)kva, mmap_copy_src.buf + off, cp);
-	memset((char *)kva + cp, 0, fault->len - cp);
-	uk_paging_page_kunmap(pt, kva, pages, 0);
+struct mmap_copy_mapx_ctx {
+	__vaddr_t start;
+	const __paddr_t *frames;
+	unsigned long npages;
+	unsigned long mapped;
+};
 
-	fault->paddr = paddr;
+static int mmap_copy_mapx(struct uk_pagetable *pt __unused, __vaddr_t vaddr,
+			  __vaddr_t pt_vaddr __unused, unsigned int level,
+			  __pte_t *pte, void *user)
+{
+	struct mmap_copy_mapx_ctx *c = user;
+	unsigned long idx = (vaddr - c->start) >> UK_PAGING_PAGE_SHIFT;
+
+	UK_ASSERT(level == UK_PAGING_PAGE_LEVEL);
+	UK_ASSERT(idx == c->mapped && idx < c->npages);
+	*pte = UK_PAGING_PT_Lx_PTE_SET_PADDR(*pte, level, c->frames[idx]);
+	c->mapped = idx + 1;
 	return 0;
 }
 
-/* The anonymous operations, but for the fault: only the populate faults
- * on this type, as the space stays locked until the VMA is retyped
- * anonymous.  No get_base: the copy is placed from the VMEM base.
- */
-static const struct uk_vma_ops mmap_copy_ops = {
-	.get_base	= __NULL,
-	.new		= __NULL,
+static __vaddr_t mmap_copy_staging_get_base(struct uk_vas *vas, void *data,
+					    unsigned long flags)
+{
+	if (uk_vma_anon_ops.get_base)
+		return uk_vma_anon_ops.get_base(vas, data, flags);
+	return vas->vma_base;
+}
+
+static int mmap_copy_staging_new(struct uk_vas *vas, __vaddr_t vaddr __unused,
+				 __sz len __unused, void *data,
+				 unsigned long attr __unused,
+				 unsigned long *flags __unused,
+				 struct uk_vma **vma)
+{
+	struct uk_vma *v;
+
+	UK_ASSERT(data);
+	v = uk_malloc(vas->a, sizeof(*v));
+	if (unlikely(!v))
+		return -ENOMEM;
+
+	v->name = __NULL;
+	*vma = v;
+	*(struct uk_vma **)data = v;
+	return 0;
+}
+
+static const struct uk_vma_ops mmap_copy_staging_ops = {
+	.get_base	= mmap_copy_staging_get_base,
+	.new		= mmap_copy_staging_new,
 	.destroy	= __NULL,
-	.fault		= mmap_copy_fault,
+	.fault		= uk_vma_op_deny,
 	.unmap		= uk_vma_op_unmap,
-	.split		= __NULL,
-	.merge		= __NULL,
+	.split		= uk_vma_op_deny,
+	.merge		= uk_vma_op_deny,
 	.set_attr	= uk_vma_op_set_attr,
 	.advise		= uk_vma_op_advise,
-	.unmap_batch	= 1,
 };
 
 #if MMAP_ROSHARE
 #define MMAP_ROSHARE_MAX_SLOTS	32
 #define MMAP_ROSHARE_MAX_PAGES	((64UL << 20) >> UK_PAGING_PAGE_SHIFT)
-#ifdef CONFIG_LIBUKVMEM_RESERVE_PAGES
-#define MMAP_ROSHARE_RESERVE	((unsigned long)CONFIG_LIBUKVMEM_RESERVE_PAGES)
-#else
-#define MMAP_ROSHARE_RESERVE	0UL
+
+#if defined(UK_PAGING_PAGE_LARGE_SHIFT) && CONFIG_HYPERLIGHT_SMP
+#define MMAP_ROSHARE_LARGE_SHIFT UK_PAGING_PAGE_LARGE_SHIFT
+#define MMAP_ROSHARE_LARGE_SIZE	 (1UL << MMAP_ROSHARE_LARGE_SHIFT)
+#define MMAP_ROSHARE_LARGE_PAGES \
+	(1UL << (MMAP_ROSHARE_LARGE_SHIFT - UK_PAGING_PAGE_SHIFT))
 #endif
 
 struct mmap_roshare_slice {
@@ -822,11 +748,20 @@ static uint64_t roshare_lru_seq;
 
 static void roshare_free_slice(struct mmap_roshare_slice *s)
 {
-	unsigned long i;
+	unsigned long i = 0;
 
 	uk_paging_pt_lock(s->pt);
-	for (i = 0; i < s->npages; i++)
-		uk_paging_pt_free_frames(s->pt, s->frames[i], 1);
+	while (i < s->npages) {
+		__paddr_t base = s->frames[i];
+		unsigned long run = 1;
+
+		while (i + run < s->npages &&
+		       s->frames[i + run] ==
+		       base + (run << UK_PAGING_PAGE_SHIFT))
+			run++;
+		uk_paging_pt_free_frames(s->pt, base, run);
+		i += run;
+	}
 	uk_paging_pt_unlock(s->pt);
 	uk_free(uk_alloc_get_default(), s);
 }
@@ -1011,26 +946,58 @@ static int mmap_roshare_open(struct uk_vas *vas, int fd, off_t offset,
 		}
 	}
 
-	for (i = 0; i < npages; i++) {
+	for (i = 0; i < npages; ) {
 		__paddr_t pa = UK_PAGING_PADDR_ANY;
 		__vaddr_t kva;
-		size_t foff, cp = 0;
+		size_t foff = (size_t)offset + (i << UK_PAGING_PAGE_SHIFT);
+		size_t cp = 0;
 
-		rc = pt->fa->falloc(pt->fa, &pa, 1, FALLOC_FLAG_ALIGNED);
-		if (unlikely(rc)) {
-			mmap_roshare_reclaim(pt, npages - i);
-			rc = pt->fa->falloc(pt->fa, &pa, 1,
-					    FALLOC_FLAG_ALIGNED);
-			if (unlikely(rc))
+#ifdef MMAP_ROSHARE_LARGE_PAGES
+		if ((foff & (MMAP_ROSHARE_LARGE_SIZE - 1)) == 0 &&
+		    npages - i >= MMAP_ROSHARE_LARGE_PAGES &&
+		    mmap_alloc_owned_frames(
+			pt, &pa, MMAP_ROSHARE_LARGE_PAGES,
+			(npages - i - MMAP_ROSHARE_LARGE_PAGES) + reserve,
+			1, 0) == 0) {
+			unsigned long k;
+
+			UK_ASSERT(IS_ALIGNED(pa, MMAP_ROSHARE_LARGE_SIZE));
+			kva = uk_paging_page_kmap(pt, pa,
+						  MMAP_ROSHARE_LARGE_PAGES, 0);
+			if (unlikely(kva == UK_PAGING_VADDR_INV)) {
+				pt->fa->ffree(pt->fa, pa,
+					      MMAP_ROSHARE_LARGE_PAGES);
+				rc = -ENOMEM;
 				goto err_frames;
+			}
+			if (rn_buf && foff < rn_size)
+				cp = MIN(rn_size - foff,
+					 (size_t)MMAP_ROSHARE_LARGE_SIZE);
+			if (cp)
+				memcpy((void *)kva, rn_buf + foff, cp);
+			if (cp < MMAP_ROSHARE_LARGE_SIZE)
+				memset((char *)kva + cp, 0,
+				       MMAP_ROSHARE_LARGE_SIZE - cp);
+			uk_paging_page_kunmap(pt, kva,
+					      MMAP_ROSHARE_LARGE_PAGES, 0);
+			for (k = 0; k < MMAP_ROSHARE_LARGE_PAGES; k++)
+				s->frames[i + k] = pa +
+					(k << UK_PAGING_PAGE_SHIFT);
+			i += MMAP_ROSHARE_LARGE_PAGES;
+			continue;
 		}
+#endif /* MMAP_ROSHARE_LARGE_PAGES */
+
+		rc = mmap_alloc_owned_frames(pt, &pa, 1,
+					     (npages - i - 1) + reserve, 1, 1);
+		if (unlikely(rc))
+			goto err_frames;
 		kva = uk_paging_page_kmap(pt, pa, 1, 0);
 		if (unlikely(kva == UK_PAGING_VADDR_INV)) {
 			pt->fa->ffree(pt->fa, pa, 1);
 			rc = -ENOMEM;
 			goto err_frames;
 		}
-		foff = (size_t)offset + (i << UK_PAGING_PAGE_SHIFT);
 		if (rn_buf && foff < rn_size)
 			cp = MIN(rn_size - foff, (size_t)UK_PAGING_PAGE_SIZE);
 		if (cp)
@@ -1038,7 +1005,7 @@ static int mmap_roshare_open(struct uk_vas *vas, int fd, off_t offset,
 		if (cp < UK_PAGING_PAGE_SIZE)
 			memset((char *)kva + cp, 0, UK_PAGING_PAGE_SIZE - cp);
 		uk_paging_page_kunmap(pt, kva, 1, 0);
-		s->frames[i] = pa;
+		s->frames[i++] = pa;
 	}
 
 	s->node = node;
@@ -1127,8 +1094,21 @@ static int mmap_roshare_open(struct uk_vas *vas, int fd, off_t offset,
 	return 0;
 
 err_frames:
-	while (i > 0)
-		pt->fa->ffree(pt->fa, s->frames[--i], 1);
+	{
+		unsigned long j = 0;
+
+		while (j < i) {
+			__paddr_t base = s->frames[j];
+			unsigned long run = 1;
+
+			while (j + run < i &&
+			       s->frames[j + run] ==
+			       base + (run << UK_PAGING_PAGE_SHIFT))
+				run++;
+			pt->fa->ffree(pt->fa, base, run);
+			j += run;
+		}
+	}
 	uk_free(a, s);
 out_unlock:
 	uk_ramfs_unlock_file(sf.vfile);
@@ -1173,17 +1153,34 @@ static int mmap_roshare_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
 	struct mmap_roshare_vma *rvma =
 		__containerof(vma, struct mmap_roshare_vma, base);
+	unsigned long npages = fault->len >> UK_PAGING_PAGE_SHIFT;
 	unsigned long idx;
+	__paddr_t base_pa;
 
 	if (!rvma->slice)
 		return uk_vma_anon_ops.fault(vma, fault);
 
-	UK_ASSERT(fault->len == UK_PAGING_PAGE_SIZE);
+	UK_ASSERT(fault->len == UK_PAGING_PAGE_Lx_SIZE(fault->level));
 	UK_ASSERT(fault->type & UK_VMA_FAULT_NONPRESENT);
 	idx = rvma->page_off +
 	      ((fault->vbase - vma->start) >> UK_PAGING_PAGE_SHIFT);
-	UK_ASSERT(idx < rvma->slice->npages);
-	fault->paddr = rvma->slice->frames[idx];
+	if (unlikely(idx + npages > rvma->slice->npages))
+		return -ENOMEM;
+
+	base_pa = rvma->slice->frames[idx];
+	if (npages > 1) {
+		unsigned long k;
+
+		if (!UK_PAGING_PAGE_Lx_ALIGNED(base_pa, fault->level))
+			return -ENOMEM;
+		for (k = 1; k < npages; k++) {
+			if (rvma->slice->frames[idx + k] !=
+			    base_pa + (k << UK_PAGING_PAGE_SHIFT))
+				return -ENOMEM;
+		}
+	}
+
+	fault->paddr = base_pa;
 	return 0;
 }
 
@@ -1255,6 +1252,9 @@ static int roshare_privatize(struct mmap_roshare_vma *rvma, unsigned long attr,
 	unsigned long dropped = (drop_end > drop_start) ?
 		((drop_end - drop_start) >> UK_PAGING_PAGE_SHIFT) : 0;
 	unsigned long need = total - dropped;
+	int owned = (vma->owner != __NULL);
+	unsigned long pt_reserve = owned ?
+		(MMAP_ROSHARE_RESERVE + UK_PAGING_PT_PAGES(total) + 4) : 0;
 	unsigned long i, k = 0;
 	__paddr_t *paddrs = __NULL;
 	int rc;
@@ -1265,6 +1265,7 @@ static int roshare_privatize(struct mmap_roshare_vma *rvma, unsigned long attr,
 	if (need == 0) {
 		rc = uk_paging_page_unmap(pt, vma->start, total,
 					  UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+		uk_paging_pt_flush(pt);
 		if (unlikely(rc))
 			return rc;
 		roshare_slice_put(slice);
@@ -1285,7 +1286,9 @@ static int roshare_privatize(struct mmap_roshare_vma *rvma, unsigned long attr,
 		if (va >= drop_start && va < drop_end)
 			continue;
 
-		rc = pt->fa->falloc(pt->fa, &pa, 1, FALLOC_FLAG_ALIGNED);
+		rc = mmap_alloc_owned_frames(pt, &pa, 1,
+					     (need - k - 1) + pt_reserve,
+					     owned, 1);
 		if (unlikely(rc))
 			goto err_free;
 
@@ -1310,33 +1313,11 @@ static int roshare_privatize(struct mmap_roshare_vma *rvma, unsigned long attr,
 		paddrs[k++] = pa;
 	}
 
-	if (dropped) {
-		if (drop_start > vma->start) {
-			rc = uk_paging_page_unmap(
-				pt, vma->start,
-				(drop_start - vma->start) >>
-				UK_PAGING_PAGE_SHIFT,
-				UK_PAGING_PAGE_FLAG_KEEP_PTES |
-				UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
-			UK_ASSERT(rc == 0);
-		}
-		rc = uk_paging_page_unmap(pt, drop_start, dropped,
-					  UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
-		UK_ASSERT(rc == 0);
-		if (drop_end < vma->end) {
-			rc = uk_paging_page_unmap(
-				pt, drop_end,
-				(vma->end - drop_end) >> UK_PAGING_PAGE_SHIFT,
-				UK_PAGING_PAGE_FLAG_KEEP_PTES |
-				UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
-			UK_ASSERT(rc == 0);
-		}
-	} else {
-		rc = uk_paging_page_unmap(pt, vma->start, total,
-					  UK_PAGING_PAGE_FLAG_KEEP_PTES |
-					  UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
-		UK_ASSERT(rc == 0);
-	}
+	rc = uk_paging_page_unmap(pt, vma->start, total,
+				  UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+	uk_paging_pt_flush(pt);
+	if (unlikely(rc))
+		goto err_free;
 
 	k = 0;
 	for (i = 0; i < total; i++) {
@@ -1345,10 +1326,21 @@ static int roshare_privatize(struct mmap_roshare_vma *rvma, unsigned long attr,
 		if (va >= drop_start && va < drop_end)
 			continue;
 		rc = uk_paging_page_mapx(
-			pt, va, paddrs[k++], 1, attr,
+			pt, va, paddrs[k], 1, attr,
 			UK_PAGING_PAGE_FLAG_SIZE(UK_PAGING_PAGE_LEVEL) |
 			UK_PAGING_PAGE_FLAG_FORCE_SIZE, __NULL);
-		UK_ASSERT(rc == 0);
+		if (unlikely(rc)) {
+			if (i > 0) {
+				(void)uk_paging_page_unmap(pt, vma->start, i,
+							   0);
+				uk_paging_pt_flush(pt);
+			}
+			while (k < need)
+				pt->fa->ffree(pt->fa, paddrs[k++], 1);
+			uk_free(vma->vas->a, paddrs);
+			return rc;
+		}
+		k++;
 	}
 
 	uk_free(vma->vas->a, paddrs);
@@ -1403,20 +1395,154 @@ static const struct uk_vma_ops mmap_roshare_ops = {
 };
 #endif /* MMAP_ROSHARE */
 
-/* A private file mapping, made as a copy: the file is read into a kernel
- * buffer first (reading may sleep, so no VMA lock is held).  Then, with the
- * space locked, a VMA with the protection asked for is mapped and backed in
- * full, each frame filled from the buffer before its page is mapped, and
- * the VMA becomes anonymous memory.  The file is read once, so later
- * changes to it are not seen (POSIX leaves that unspecified for
- * MAP_PRIVATE); whole pages past its end read as zeros instead of raising
- * SIGBUS; and the memory is anonymous, so MADV_DONTNEED zeros it instead
- * of reloading the file.  Shared mappings are refused.
+static int mmap_copy_frames_read(struct uk_vas *vas, int fd, off_t offset,
+				 size_t len, __paddr_t *frames, int owned)
+{
+	struct uk_pagetable *pt = vas->pt;
+	unsigned long npages = len >> UK_PAGING_PAGE_SHIFT;
+	unsigned long reserve = owned ?
+		(MMAP_ROSHARE_RESERVE + UK_PAGING_PT_PAGES(npages) + 2) : 0;
+	union uk_shim_file sf;
+	struct stat st;
+	size_t want;
+	off_t size;
+	unsigned long i = 0;
+	int eof = 0;
+	int rc;
+#if CONFIG_LIBVFSCORE
+	int legacy = 0;
+#endif /* CONFIG_LIBVFSCORE */
+
+	switch (uk_fdtab_shim_get(fd, &sf)) {
+	case UK_SHIM_OFILE:
+		rc = (int)uk_sys_fstat(sf.ofile, &st);
+		if (unlikely(rc))
+			goto out_file;
+		if (!S_ISREG(st.st_mode)) {
+			rc = -ENODEV;
+			goto out_file;
+		}
+		if ((sf.ofile->mode & O_PATH) ||
+		    (sf.ofile->mode & O_ACCMODE) == O_WRONLY) {
+			rc = -EACCES;
+			goto out_file;
+		}
+		size = st.st_size;
+		break;
+#if CONFIG_LIBVFSCORE
+	case UK_SHIM_LEGACY:
+		legacy = 1;
+		if (!sf.vfile->f_dentry ||
+		    sf.vfile->f_dentry->d_vnode->v_type != VREG) {
+			rc = -ENODEV;
+			goto out_file;
+		}
+		if ((sf.vfile->f_flags & O_PATH) ||
+		    !(sf.vfile->f_flags & UK_FREAD)) {
+			rc = -EACCES;
+			goto out_file;
+		}
+		rc = vfscore_fstat(sf.vfile, &st);
+		if (unlikely(rc)) {
+			rc = (rc > 0) ? -rc : rc;
+			goto out_file;
+		}
+		size = st.st_size;
+		break;
+#endif /* CONFIG_LIBVFSCORE */
+	default:
+		return -EBADF;
+	}
+
+	want = (size > offset) ? MIN(len, (size_t)(size - offset)) : 0;
+
+	for (i = 0; i < npages; i++) {
+		__paddr_t pa = UK_PAGING_PADDR_ANY;
+		__vaddr_t kva;
+		size_t foff = (size_t)i << UK_PAGING_PAGE_SHIFT;
+		size_t got = 0;
+
+		rc = mmap_alloc_owned_frames(pt, &pa, 1,
+					     (npages - i - 1) + reserve,
+					     owned, 1);
+		if (unlikely(rc))
+			goto err_frames;
+
+		kva = uk_paging_page_kmap(pt, pa, 1, 0);
+		if (unlikely(kva == UK_PAGING_VADDR_INV)) {
+			pt->fa->ffree(pt->fa, pa, 1);
+			rc = -ENOMEM;
+			goto err_frames;
+		}
+
+		if (!eof && foff < want) {
+			size_t need = MIN(want - foff,
+					  (size_t)UK_PAGING_PAGE_SIZE);
+
+			while (got < need) {
+				ssize_t n;
+
+#if CONFIG_LIBVFSCORE
+				if (legacy)
+					n = vfscore_pread64(
+						sf.vfile, (char *)kva + got,
+						need - got,
+						offset + (off_t)(foff + got));
+				else
+#endif /* CONFIG_LIBVFSCORE */
+					n = uk_sys_pread(
+						sf.ofile, (char *)kva + got,
+						need - got,
+						offset + (off_t)(foff + got));
+				if (n == -EINTR)
+					continue;
+				if (unlikely(n < 0)) {
+					uk_paging_page_kunmap(pt, kva, 1, 0);
+					pt->fa->ffree(pt->fa, pa, 1);
+					rc = (int)n;
+					goto err_frames;
+				}
+				if (n == 0) {
+					eof = 1;
+					break;
+				}
+				got += (size_t)n;
+			}
+		}
+
+		if (got < UK_PAGING_PAGE_SIZE)
+			memset((char *)kva + got, 0,
+			       UK_PAGING_PAGE_SIZE - got);
+		uk_paging_page_kunmap(pt, kva, 1, 0);
+		frames[i] = pa;
+	}
+
+	rc = 0;
+	goto out_file;
+
+err_frames:
+	while (i > 0)
+		pt->fa->ffree(pt->fa, frames[--i], 1);
+out_file:
+#if CONFIG_LIBVFSCORE
+	if (legacy)
+		fdrop(sf.vfile);
+	else
+#endif /* CONFIG_LIBVFSCORE */
+		uk_ofile_release(sf.ofile);
+	return rc;
+}
+
+/* A private file mapping, made by pre-allocating physical frames and reading
+ * the file directly into them with no VAS lock held, then installing PTEs
+ * under uk_vas_lock().  The file is read once, whole pages past EOF read as
+ * zeros, and MADV_DONTNEED zeros pages instead of reloading the file.
  */
 static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				int fd, off_t offset)
 {
 	struct uk_vas *vas = uk_vas_get_active();
+	struct uk_alloc *a = uk_alloc_get_default();
 	unsigned long attr = prot_to_attr(prot);
 	unsigned int align_order = ((unsigned int)flags & MAP_ALIGNMENT_MASK) >>
 				   MAP_ALIGNMENT_SHIFT;
@@ -1425,9 +1551,11 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 	int exact = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
 	int replace = (flags & MAP_FIXED) && !(flags & MAP_FIXED_NOREPLACE);
 	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
-	const void *owner;
-	void *buf;
-	ssize_t n;
+	__paddr_t inline_frames[MMAP_COPY_INLINE_PAGES];
+	__paddr_t *frames = inline_frames;
+	struct mmap_copy_mapx_ctx mctx;
+	unsigned long npages, i;
+	const void *owner, *prev_owner;
 	int rc;
 
 	if (unlikely(prot & ~VALID_PROT_MASK))
@@ -1440,6 +1568,7 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 
 	/* do_mmap() checked len and offset; the page rounding cannot wrap */
 	len = UK_PAGING_PAGE_ALIGN_UP(len);
+	npages = len >> UK_PAGING_PAGE_SHIFT;
 
 	if (*addr) {
 		vaddr = (__vaddr_t)*addr;
@@ -1471,7 +1600,15 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				.slice = slice,
 				.page_off = 0,
 			};
+			unsigned long rflags = UK_VMA_MAP_POPULATE | align_flag;
 
+#ifdef MMAP_ROSHARE_LARGE_SIZE
+			if (!align_flag && vaddr == UK_PAGING_VADDR_ANY &&
+			    len >= MMAP_ROSHARE_LARGE_SIZE &&
+			    (offset & (MMAP_ROSHARE_LARGE_SIZE - 1)) == 0)
+				rflags |= UK_VMA_MAP_ALIGN(
+					MMAP_ROSHARE_LARGE_SHIFT);
+#endif
 			uk_vas_lock(vas);
 			owner = MMAP_OWNER();
 			if (unlikely(len > vas->pt->fa->total_memory)) {
@@ -1486,22 +1623,16 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				if (unlikely(rc && rc != -ENOENT))
 					goto out_roshare;
 			}
-			rc = uk_vma_map_owned(
-				vas, &vaddr, len, attr,
-				UK_VMA_MAP_POPULATE |
-				UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT) |
-				align_flag,
-				__NULL, &mmap_roshare_ops, &rargs, owner);
+			rc = uk_vma_map_owned(vas, &vaddr, len, attr, rflags,
+					      __NULL, &mmap_roshare_ops,
+					      &rargs, owner);
 			if (unlikely(rc && !exact &&
 				     vaddr != UK_PAGING_VADDR_ANY)) {
 				vaddr = UK_PAGING_VADDR_ANY;
-				rc = uk_vma_map_owned(
-					vas, &vaddr, len, attr,
-					UK_VMA_MAP_POPULATE |
-					UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT) |
-					align_flag,
-					__NULL, &mmap_roshare_ops, &rargs,
-					owner);
+				rc = uk_vma_map_owned(vas, &vaddr, len, attr,
+						      rflags, __NULL,
+						      &mmap_roshare_ops,
+						      &rargs, owner);
 			}
 			if (likely(!rc))
 				*addr = (void *)vaddr;
@@ -1513,78 +1644,95 @@ out_roshare:
 	}
 #endif /* MMAP_ROSHARE */
 
-	n = mmap_copy_read(fd, offset, len, &buf);
-#if MMAP_ROSHARE
-	if (unlikely(n == -ENOMEM)) {
-		mmap_roshare_reclaim(vas->pt, UK_PAGING_PAGE_COUNT(len));
-		n = mmap_copy_read(fd, offset, len, &buf);
+	if (npages > MMAP_COPY_INLINE_PAGES) {
+		frames = uk_malloc(a, npages * sizeof(*frames));
+		if (unlikely(!frames))
+			return -ENOMEM;
 	}
-	if (n >= 0 && vas->pt->fa->free_memory <
-	    len + (MMAP_ROSHARE_RESERVE << UK_PAGING_PAGE_SHIFT))
-		mmap_roshare_reclaim(vas->pt,
-				     UK_PAGING_PAGE_COUNT(len) +
-				     MMAP_ROSHARE_RESERVE);
-#endif /* MMAP_ROSHARE */
-	if (unlikely(n < 0))
-		return (int)n;
+
+	rc = mmap_copy_frames_read(vas, fd, offset, len, frames,
+				   MMAP_OWNER() != __NULL);
+	if (unlikely(rc)) {
+		if (frames != inline_frames)
+			uk_free(a, frames);
+		return rc;
+	}
 
 	uk_vas_lock(vas);
 	owner = MMAP_OWNER();
-	/* More than could ever be backed: fail before replacing anything */
 	if (unlikely(len > vas->pt->fa->total_memory)) {
 		rc = -ENOMEM;
-		goto out;
+		goto err_free_all;
 	}
-	/* Unmap what a MAP_FIXED replaces first: the new VMA must cover all
-	 * of [vaddr, vaddr + len), holes included.
-	 */
 	if (replace) {
 		rc = uk_vma_check_owner(vas, vaddr, len, owner);
 		if (unlikely(rc))
-			goto out;
+			goto err_free_all;
 		rc = uk_vma_unmap(vas, vaddr, len, 0);
 		if (unlikely(rc && rc != -ENOENT))
-			goto out;
+			goto err_free_all;
 	}
-	rc = uk_vma_map_owned(vas, &vaddr, len, attr, align_flag,
-			      mmap_copy_staging, &mmap_copy_ops, NULL, owner);
-	/* A hint may land anywhere; MAP_FIXED(_NOREPLACE) may not */
-	if (unlikely(rc && !exact && vaddr != UK_PAGING_VADDR_ANY)) {
-		vaddr = UK_PAGING_VADDR_ANY;
+	{
+		struct uk_vma *staging_vma = __NULL;
+
 		rc = uk_vma_map_owned(vas, &vaddr, len, attr, align_flag,
-				      mmap_copy_staging, &mmap_copy_ops,
-				      NULL, owner);
+				      __NULL, &mmap_copy_staging_ops,
+				      &staging_vma, owner);
+		if (unlikely(rc && !exact && vaddr != UK_PAGING_VADDR_ANY)) {
+			vaddr = UK_PAGING_VADDR_ANY;
+			rc = uk_vma_map_owned(vas, &vaddr, len, attr,
+					      align_flag, __NULL,
+					      &mmap_copy_staging_ops,
+					      &staging_vma, owner);
+		}
+		if (unlikely(rc))
+			goto err_free_all;
+
+		mctx = (struct mmap_copy_mapx_ctx){
+			.start = vaddr,
+			.frames = frames,
+			.npages = npages,
+			.mapped = 0,
+		};
+		prev_owner = uk_paging_pt_scope_owner(vas->pt, owner);
+		rc = uk_paging_page_mapx(
+			vas->pt, vaddr, 0, npages, attr,
+			UK_PAGING_PAGE_FLAG_SIZE(UK_PAGING_PAGE_LEVEL) |
+			UK_PAGING_PAGE_FLAG_FORCE_SIZE,
+			&(struct uk_paging_page_mapx){
+				.map = mmap_copy_mapx,
+				.ctx = &mctx,
+			});
+		uk_paging_pt_scope_owner(vas->pt, prev_owner);
+		if (unlikely(rc)) {
+			int urc __maybe_unused;
+
+			urc = uk_vma_unmap(vas, vaddr, len, 0);
+			UK_ASSERT(urc == 0);
+			uk_vas_unlock(vas);
+			for (i = mctx.mapped; i < npages; i++)
+				vas->pt->fa->ffree(vas->pt->fa, frames[i], 1);
+			if (frames != inline_frames)
+				uk_free(a, frames);
+			return rc;
+		}
+
+		UK_ASSERT(staging_vma);
+		staging_vma->ops = &uk_vma_anon_ops;
 	}
-	if (unlikely(rc))
-		goto out;
 
-	/* Back every page now or fail (unlike MAP_POPULATE, not best effort),
-	 * each filled by mmap_copy_fault() before it is mapped
-	 */
-	mmap_copy_src.start = vaddr;
-	mmap_copy_src.buf = buf;
-	mmap_copy_src.n = n;
-	rc = uk_vma_advise(vas, vaddr, len, UK_VMA_ADV_WILLNEED,
-			   UK_VMA_FLAG_STRICT_VMA_CHECK);
-	mmap_copy_src.start = 0;
-	mmap_copy_src.buf = NULL;
-	mmap_copy_src.n = 0;
-	if (unlikely(rc))
-		goto err_unmap;
-
-	rc = uk_vma_retype(vas, vaddr, &uk_vma_anon_ops, NULL);
-	UK_ASSERT(rc == 0);
 	*addr = (void *)vaddr;
-	goto out;
-
-err_unmap:
-	/* The whole, unmerged VMA: no split, so this cannot fail.  It frees
-	 * the frames the populate mapped.
-	 */
-	uk_vma_unmap(vas, vaddr, len, 0);
-out:
 	uk_vas_unlock(vas);
-	uk_free(uk_alloc_get_default(), buf);
+	if (frames != inline_frames)
+		uk_free(a, frames);
+	return 0;
+
+err_free_all:
+	uk_vas_unlock(vas);
+	for (i = 0; i < npages; i++)
+		vas->pt->fa->ffree(vas->pt->fa, frames[i], 1);
+	if (frames != inline_frames)
+		uk_free(a, frames);
 	return rc;
 }
 #endif /* MMAP_PRIVATE_COPY */

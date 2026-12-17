@@ -244,16 +244,19 @@ arm64 SMP (`svc #0` via `VBAR_EL1`), `MAP_PRIVATE` file `mmap()` is
 satisfied by `do_mmap_private_copy()`.  Non-writable mappings of regular
 `ramfs` files without open writers share physical frames through a
 bounded (`32` slices, `64 MiB`), reference-counted slice cache
-(`mmap_roshare_ops`): cold misses populate frames directly from `rn_buf`
-under the vnode lock without a bounce buffer, hits install read-only or
-executable PTEs with zero frame allocations or copies, `ramfs`
+(`mmap_roshare_ops`), using `2 MiB` L2 leaves where aligned and `4 KiB`
+frames elsewhere: cold misses populate frames directly from `rn_buf`
+under shared `rn_iolock` without a bounce buffer, hits install read-only
+or executable PTEs with zero frame allocations or copies, `ramfs`
 invalidates cached slices on write-open, write, truncate, unlink, or
 free while retaining slices still mapped by live VMAs, and
 `mprotect(PROT_WRITE)` or `MADV_DONTNEED` copies kept pages into fresh
-private frames before granting write permission or zeroing.  Writable or
-non-`ramfs` private mappings read into a transient kernel buffer with no
-VAS lock held, populate anonymous frames through `uk_paging_page_kmap()`,
-and retype the VMA to anonymous memory.  Caller-supplied addresses must lie within
+private frames (using break-before-make invalidation and TLB flush on
+any split `2 MiB` entry) before granting write permission or zeroing.
+Writable or non-`ramfs` private mappings pre-allocate `4 KiB` frames and
+`pread()` directly into them via `uk_paging_page_kmap()` with no VAS
+lock held before installing anonymous PTEs under `uk_vas_lock()`.
+Caller-supplied addresses must lie within
 `[CONFIG_LIBUKVMEM_DEFAULT_BASE, 0x800000000000)` on x86-64 and
 `[CONFIG_LIBUKVMEM_DEFAULT_BASE, hl_scratch_base_gva())` on arm64 so
 copies cannot overwrite identity-mapped boot/initrd pages or the scratch
@@ -265,11 +268,12 @@ in-flight `execve()` tags its user mappings with a distinct
 `munmap()`, `mprotect()`, `madvise()` and `mremap()` shrinkage call
 `uk_vma_check_owner()` and fail with `EPERM` if any overlapping VMA
 belongs to another owner or to the kernel (`owner == NULL`), before
-splitting or unmapping anything.  `app-elfloader` reserves an `ET_DYN`
-PIE's `[vabase, vabase + valen)` span with `PROT_NONE`, trims only
-alignment padding, and replaces each `PT_LOAD` segment and `.bss` tail
-in place with `MAP_FIXED` so concurrent `mmap(NULL)` and sibling
-`execve()` calls cannot claim holes inside the image.
+splitting or unmapping anything.  `app-elfloader` parses VFS ELF headers
+with bounded `pread()`, reserves an `ET_DYN` PIE's `[vabase, vabase +
+valen)` span with `PROT_NONE` and `MAP_ALIGNED`, and replaces each
+`PT_LOAD` segment and `.bss` tail in place with `MAP_FIXED` so
+concurrent `mmap(NULL)` and sibling `execve()` calls cannot claim holes
+inside the image.
 
 ## Limits
 

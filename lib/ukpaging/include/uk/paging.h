@@ -509,11 +509,13 @@ int uk_paging_pt_set_active(struct uk_pagetable *pt);
  */
 void uk_paging_pt_lock(struct uk_pagetable *pt);
 void uk_paging_pt_unlock(struct uk_pagetable *pt);
+void uk_paging_pt_flush(struct uk_pagetable *pt);
 const void *uk_paging_pt_scope_owner(struct uk_pagetable *pt,
 				     const void *owner);
 #else /* !CONFIG_UKPLAT_SMP_SYNC */
 static inline void uk_paging_pt_lock(struct uk_pagetable *pt __unused) {}
 static inline void uk_paging_pt_unlock(struct uk_pagetable *pt __unused) {}
+static inline void uk_paging_pt_flush(struct uk_pagetable *pt __unused) {}
 static inline const void *
 uk_paging_pt_scope_owner(struct uk_pagetable *pt __unused,
 			 const void *owner __unused)
@@ -793,6 +795,8 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
  */
 int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 			 unsigned long pages, unsigned long flags);
+
+int uk_paging_page_split(struct uk_pagetable *pt, __vaddr_t vaddr);
 
 /**
  * Sets new attributes for a range of continuous virtual addresses. The

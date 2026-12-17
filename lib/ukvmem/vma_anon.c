@@ -38,7 +38,8 @@ static int vma_op_anon_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 	UK_ASSERT(fault->len == UK_PAGING_PAGE_Lx_SIZE(fault->level));
 	UK_ASSERT(fault->type & UK_VMA_FAULT_NONPRESENT);
 
-	rc = pt->fa->falloc(pt->fa, &paddr, pages, FALLOC_FLAG_ALIGNED);
+	rc = uk_falloc_reserve(pt->fa, &paddr, pages, FALLOC_FLAG_ALIGNED,
+			       fault->reserve_pages);
 	if (unlikely(rc))
 		return rc;
 

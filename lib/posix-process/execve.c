@@ -17,6 +17,11 @@
 #include <uk/lcpu.h>
 #include <uk/plat/smp.h>
 #endif
+#if CONFIG_LIBUKVMEM && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
+#include <uk/paging.h>
+#include <uk/vmem.h>
+#include <uk/vmem/vma_types.h>
+#endif
 
 #include "process.h"
 
@@ -129,10 +134,20 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 * corrupting it or wasting space.
 	 */
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE_STACK_SIZE_PAGES
-	const __sz exec_stack_size =
-		(__sz)CONFIG_LIBPOSIX_PROCESS_EXECVE_STACK_SIZE_PAGES * __PAGE_SIZE;
+#define EXECVE_RAW_STACK_SIZE \
+	((__sz)CONFIG_LIBPOSIX_PROCESS_EXECVE_STACK_SIZE_PAGES * __PAGE_SIZE)
 #else
-	const __sz exec_stack_size = STACK_SIZE;
+#define EXECVE_RAW_STACK_SIZE ((__sz)STACK_SIZE)
+#endif
+#if CONFIG_LIBUKVMEM && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS && \
+	defined(UK_PAGING_PAGE_LARGE_SHIFT)
+	const __sz exec_stack_size =
+		(EXECVE_RAW_STACK_SIZE >=
+		 ((__sz)1UL << UK_PAGING_PAGE_LARGE_SHIFT)) ?
+		(EXECVE_RAW_STACK_SIZE - UK_VMA_STACK_GUARDS_SIZE) :
+		EXECVE_RAW_STACK_SIZE;
+#else
+	const __sz exec_stack_size = EXECVE_RAW_STACK_SIZE;
 #endif
 	/* A thread made by clone() got its stack from its caller and has
 	 * no stack allocator: the new stack comes from the scheduler's.

@@ -132,6 +132,7 @@ static inline int uk_vma_map_stack(struct uk_vas *vas, __vaddr_t *vaddr,
 				   __sz len, unsigned long flags,
 				   const char *name, __sz premapped_len)
 {
+	__sz total_len = len + UK_VMA_STACK_GUARDS_SIZE;
 	__vaddr_t va;
 	int rc;
 
@@ -139,10 +140,16 @@ static inline int uk_vma_map_stack(struct uk_vas *vas, __vaddr_t *vaddr,
 	UK_ASSERT(UK_VMA_MAP_SIZE_TO_ORDER(flags) == 0);
 
 	flags |= UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT);
+#ifdef UK_PAGING_PAGE_LARGE_SHIFT
+	if (*vaddr == UK_PAGING_VADDR_ANY &&
+	    UK_VMA_MAP_ALIGN_TO_ORDER(flags) == 0 &&
+	    total_len >= ((__sz)1UL << UK_PAGING_PAGE_LARGE_SHIFT))
+		flags |= UK_VMA_MAP_ALIGN(UK_PAGING_PAGE_LARGE_SHIFT);
+#endif
 
 	premapped_len = MIN(premapped_len, len);
 
-	rc = uk_vma_map(vas, vaddr, len + UK_VMA_STACK_GUARDS_SIZE,
+	rc = uk_vma_map(vas, vaddr, total_len,
 			UK_PAGING_PAGE_ATTR_PROT_RW, flags, name,
 			&uk_vma_stack_ops, __NULL);
 	if (unlikely(rc))
