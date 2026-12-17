@@ -58,10 +58,21 @@ CPU already populated the page.
 
 Any operation that removes or narrows a present PTE marks the page table
 stale and queues freed frames in `pt->sync.defer[]` (`512` runs,
-coalescing forward- and backward-adjacent physical ranges).  Multi-VMA
-unmaps (`uk_vma_unmap()`, `uk_vma_unmap_owner()`, `uk_vas_destroy()`)
-hold the page-table lock across consecutive `uk_vma_op_unmap()` entries
-and destroy detached VMA structures after unlocking.  At the outermost `uk_paging_pt_unlock()` (or when the batch fills):
+coalescing forward- and backward-adjacent physical ranges); unmaps of
+unpopulated ranges and unchanged attribute updates leave `stale` clear.
+Multi-VMA unmaps (`uk_vma_unmap()`, `uk_vma_unmap_owner()`,
+`uk_vas_destroy()`) hold the page-table lock across consecutive
+batchable VMA `unmap` entries (`uk_vma_op_unmap`, `mmap_roshare_ops`)
+and destroy detached VMA structures after unlocking.  Each
+`process_mmap_owner` tracks a monotonic CPU residency bitmask across
+creation, `clone()`, placement, migration, context switches, and remote
+thread exit/reaping; when every stale leaf PTE in a batch belonged to a
+single non-shared (`!UK_VMA_FLAG_SHARED`), non-NULL owner whose
+sequentially consistent `cpumask` contains only the calling CPU (and no
+non-leaf page-table frame was freed), local TLB invalidation suffices
+and cross-CPU `ukplat_smp_sync()` is elided.
+Otherwise, at the outermost `uk_paging_pt_unlock()` (or when the batch
+fills):
 
 - On x86-64, `ukplat_smp_sync()` increments `smp_gen`, flushes the
   caller's TLB, sends `SYNC_VECTOR` to unacknowledged online peers
@@ -111,9 +122,17 @@ locks in ascending CPU order to steal the first runnable, off-stack
 (`!oncpu`), unpinned thread, migrating per-CPU thread counts (`add`
 before `sub`) so `sched_ap_nthr` never dips transiently to zero.  Adding
 or waking an unpinned runnable thread onto a busy CPU kicks at most one
-parked AP outside the lock.  External callers locking a thread's queue
-use `uk_sched_thread_lock()` to re-verify `t->cpu` after acquiring the
-lock.
+parked AP outside the lock.  Before marking itself parked and leaving
+the guest (`ParkVcpu`), an idle AP checks `schedcoop_busy_cpus`: while
+any peer CPU runs a non-idle thread and neither `ap_hold` nor a
+process-ending quiescence barrier is active, it spins with interrupts
+enabled (`pause` / `yield`, servicing `ukplat_smp_poll()`) for up to
+`4 us` polling its run queue, timer expiry, and (once CPU 0 is busy)
+stealable peers, while an idle CPU 0 likewise spin-polls its run queue
+and stealable peers before attempting `uk_schedcoop_hold_idle()`; when
+`schedcoop_busy_cpus == 0`, APs park with zero spin.  External callers
+locking a thread's queue use `uk_sched_thread_lock()` to re-verify
+`t->cpu` after acquiring the lock.
 
 Kernel threads, root threads added via `uk_sched_thread_add()`, idle
 threads, `vfork()` children while borrowing the parent's stack, and any
@@ -194,12 +213,19 @@ sockets under `hs_list_lock` with `uk_file_try_acquire()`, and protects
 each socket's `(hs->revents, pollq.events)` pair with a sleeping mutex
 `hs->ev_lock` and direct-operation counter `hs->ev_gen` (lock order:
 optional `uk_file` lock -> `hs->ev_lock` -> `pollq` locks; never
-`hs_list_lock` or `hs_worker_lock` under `hs->ev_lock`).  `hostsock_scan`
-snapshots `ev_gen` before `net_poll` and skips any socket refreshed
-concurrently, returning `-EINTR` after updating non-stale peers so the
-BSP waiter rescans immediately.  When `hostsock_ready()` observes 0 on
-its slow path, it clears stale `pollq` bits under `hs->ev_lock` and
-wakes the waiter after unlocking.
+`hs_list_lock` or `hs_worker_lock` under `hs->ev_lock`).  Once secondary
+vCPUs have started (`hl_smp_is_active()`), `net_send`, `net_sendto`,
+`net_connect`, and peer `hl_hcall_net_*` calls run synchronously over
+each vCPU's `G2H` lane on all vCPUs (including vCPU 0) so socket worker
+threads on vCPU 0 remain unpinned, yielding at lock-free boundaries only
+when another thread is runnable on the local CPU.  Full non-errored stream and datagram
+sends preserve `POLLOUT` without cancelling an active `net_wait_async`
+wait, and `hostsock_recvfrom()` attempts one non-blocking `net_recvfrom`
+directly when `POLLIN` is not cached, refreshing readiness and parking
+in `poll()` only on `EAGAIN` or stream EOF.  `hostsock_scan` snapshots
+`ev_gen` before `net_poll` and skips any socket refreshed concurrently,
+returning `-EINTR` after updating non-stale peers so the BSP waiter
+rescans immediately.
 
 ## Ring-0 Linux ELF SYSCALL and VMA ownership
 
@@ -215,11 +241,19 @@ binaries execute in ring 0 without user/kernel privilege isolation.
 
 Under `CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL` on x86-64 and natively on
 arm64 SMP (`svc #0` via `VBAR_EL1`), `MAP_PRIVATE` file `mmap()` is
-satisfied by copy (`do_mmap_private_copy()`): the regular file is read
-into a transient kernel buffer with no VAS lock held, then under
-`uk_vas_lock()` each frame is allocated, filled and zero-padded through
-`uk_paging_page_kmap()` before its PTE is published, and the VMA is
-retyped to anonymous memory.  Caller-supplied addresses must lie within
+satisfied by `do_mmap_private_copy()`.  Non-writable mappings of regular
+`ramfs` files without open writers share physical frames through a
+bounded (`32` slices, `64 MiB`), reference-counted slice cache
+(`mmap_roshare_ops`): cold misses populate frames directly from `rn_buf`
+under the vnode lock without a bounce buffer, hits install read-only or
+executable PTEs with zero frame allocations or copies, `ramfs`
+invalidates cached slices on write-open, write, truncate, unlink, or
+free while retaining slices still mapped by live VMAs, and
+`mprotect(PROT_WRITE)` or `MADV_DONTNEED` copies kept pages into fresh
+private frames before granting write permission or zeroing.  Writable or
+non-`ramfs` private mappings read into a transient kernel buffer with no
+VAS lock held, populate anonymous frames through `uk_paging_page_kmap()`,
+and retype the VMA to anonymous memory.  Caller-supplied addresses must lie within
 `[CONFIG_LIBUKVMEM_DEFAULT_BASE, 0x800000000000)` on x86-64 and
 `[CONFIG_LIBUKVMEM_DEFAULT_BASE, hl_scratch_base_gva())` on arm64 so
 copies cannot overwrite identity-mapped boot/initrd pages or the scratch

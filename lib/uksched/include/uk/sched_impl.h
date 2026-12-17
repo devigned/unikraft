@@ -111,6 +111,25 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched);
 void uk_sched_migrate_thread_cpu(struct uk_thread *t, unsigned int from_cpu,
 				 unsigned int to_cpu);
 
+#if CONFIG_UKPLAT_SMP_SYNC
+extern unsigned int uk_sched_quiesce_count;
+
+static inline void uk_sched_quiesce_enter(void)
+{
+	__atomic_add_fetch(&uk_sched_quiesce_count, 1, __ATOMIC_RELEASE);
+}
+
+static inline void uk_sched_quiesce_leave(void)
+{
+	__atomic_sub_fetch(&uk_sched_quiesce_count, 1, __ATOMIC_RELEASE);
+}
+
+static inline int uk_sched_quiesce_active(void)
+{
+	return __atomic_load_n(&uk_sched_quiesce_count, __ATOMIC_ACQUIRE) != 0;
+}
+#endif
+
 static inline
 void uk_sched_thread_switch(struct uk_thread *next)
 {

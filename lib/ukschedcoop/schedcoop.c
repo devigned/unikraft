@@ -30,6 +30,7 @@
  * to Round Robin algorithm.
  */
 #include <uk/plat/config.h>
+#include <uk/arch.h>
 #include <uk/lcpu.h>
 #include <uk/plat/memory.h>
 #include <uk/plat/time.h>
@@ -63,6 +64,25 @@ extern void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
 
 static unsigned int ap_hold[UK_SCHED_NCPU];
 static unsigned int assist_rr;
+static __u64 schedcoop_busy_cpus;
+
+#define SCHEDCOOP_PREPARK_SPIN_NS	4000ULL
+
+static inline void schedcoop_set_busy(struct schedcoop_cpu *q,
+				      unsigned int cpu, unsigned int busy)
+{
+	if (q->active_nonidle == busy)
+		return;
+	__atomic_store_n(&q->active_nonidle, busy, __ATOMIC_RELAXED);
+	if (cpu >= 64)
+		return;
+	if (busy)
+		__atomic_fetch_or(&schedcoop_busy_cpus, 1ULL << cpu,
+				  __ATOMIC_RELEASE);
+	else
+		__atomic_fetch_and(&schedcoop_busy_cpus, ~(1ULL << cpu),
+				   __ATOMIC_RELEASE);
+}
 
 static unsigned int schedcoop_cpu_load(struct uk_sched *s, unsigned int cpu)
 {
@@ -278,9 +298,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 							s);
 					}
 				}
-				__atomic_store_n(&q->active_nonidle,
-						 next != q->idle,
-						 __ATOMIC_RELAXED);
+				schedcoop_set_busy(q, cpu, next != q->idle);
 				if (next != q->idle)
 					q->dispatch_seq++;
 				if (next != prev) {
@@ -312,7 +330,11 @@ static void schedcoop_schedule(struct uk_sched *s)
 		}
 	}
 
+#if CONFIG_UKPLAT_SMP_SYNC
+	schedcoop_set_busy(q, cpu, next != q->idle);
+#else
 	__atomic_store_n(&q->active_nonidle, next != q->idle, __ATOMIC_RELAXED);
+#endif
 	if (next != q->idle)
 		q->dispatch_seq++;
 
@@ -455,6 +477,7 @@ static __noreturn void idle_thread_fn(void *argp)
 			continue;
 		}
 #if CONFIG_UKPLAT_SMP_SYNC
+		schedcoop_set_busy(q, 0, 0);
 		if (schedcoop_find_victim(c, 0) != ~0U) {
 			unsigned int seq = q->dispatch_seq;
 
@@ -462,6 +485,46 @@ static __noreturn void idle_thread_fn(void *argp)
 			schedcoop_yield(&c->sched);
 			if (q->dispatch_seq != seq)
 				continue;
+			flags = uk_lcpu_save_irqf();
+			if (UK_TAILQ_FIRST(&q->run_queue)) {
+				uk_lcpu_restore_irqf(flags);
+				schedcoop_yield(&c->sched);
+				continue;
+			}
+		}
+		wake_up_time = (volatile __nsec) q->idle_return_time;
+		now = ukplat_monotonic_clock();
+		if ((!wake_up_time || wake_up_time > now) &&
+		    !uk_sched_quiesce_active() &&
+		    (__atomic_load_n(&schedcoop_busy_cpus, __ATOMIC_ACQUIRE) &
+		     ~1ULL) != 0) {
+			__nsec spin_end = now + SCHEDCOOP_PREPARK_SPIN_NS;
+			int woke = 0;
+
+			uk_lcpu_restore_irqf(flags);
+			for (;;) {
+				ukplat_smp_poll();
+				if (__atomic_load_n(&q->rq_len,
+						    __ATOMIC_ACQUIRE) ||
+				    schedcoop_find_victim(c, 0) != ~0U) {
+					woke = 1;
+					break;
+				}
+				if (uk_sched_quiesce_active() ||
+				    (__atomic_load_n(&schedcoop_busy_cpus,
+						     __ATOMIC_ACQUIRE) &
+				     ~1ULL) == 0)
+					break;
+				now = ukplat_monotonic_clock();
+				if ((wake_up_time && wake_up_time <= now) ||
+				    now >= spin_end)
+					break;
+				uk_arch_spinwait();
+			}
+			if (woke) {
+				schedcoop_yield(&c->sched);
+				continue;
+			}
 			flags = uk_lcpu_save_irqf();
 			if (UK_TAILQ_FIRST(&q->run_queue)) {
 				uk_lcpu_restore_irqf(flags);
@@ -498,9 +561,9 @@ static __noreturn void idle_thread_fn(void *argp)
 }
 
 #if CONFIG_UKPLAT_SMP_SYNC
-static void release_idle(struct schedcoop *c, int reentry)
+static void release_idle(struct schedcoop *c, unsigned int limit, int reentry)
 {
-	for (unsigned int i = 1; i < ukplat_smp_count(); i++) {
+	for (unsigned int i = 1; i < limit; i++) {
 		struct schedcoop_cpu *q = &c->cpu[i];
 		unsigned long flags = uk_sched_cpu_lock(i);
 		int sleeping = ap_hold[i] == 2 ||
@@ -520,16 +583,22 @@ void uk_schedcoop_release_idle(void)
 	struct uk_sched *s = uk_sched_current();
 
 	UK_ASSERT(s);
-	release_idle(uksched2schedcoop(s), 1);
+	release_idle(uksched2schedcoop(s), ukplat_smp_count(), 1);
 }
 
 int uk_schedcoop_hold_idle(struct uk_sched *s, __nsec *deadline)
 {
 	struct schedcoop *c = uksched2schedcoop(s);
 	unsigned int count = ukplat_smp_count();
+	unsigned int held = 1;
 	__nsec earliest = *deadline;
 
 	UK_ASSERT(uk_sched_cpu_idx() == 0 && count <= UK_SCHED_NCPU);
+	if (__atomic_load_n(&schedcoop_busy_cpus, __ATOMIC_ACQUIRE) != 0)
+		return 0;
+	for (unsigned int i = 1; i < count; i++)
+		if (!__atomic_load_n(&uk_sched_cpu_parked[i], __ATOMIC_ACQUIRE))
+			return 0;
 	/* Pin each idle AP before inspecting the queues. An AP still
 	 * running can wake work on one we already pinned.
 	 */
@@ -537,8 +606,10 @@ int uk_schedcoop_hold_idle(struct uk_sched *s, __nsec *deadline)
 		unsigned long flags = uk_sched_cpu_lock(i);
 		int parked = uk_sched_cpu_parked[i];
 
-		if (parked)
+		if (parked) {
 			__atomic_store_n(&ap_hold[i], 1, __ATOMIC_RELAXED);
+			held = i + 1;
+		}
 		uk_sched_cpu_unlock(i, flags);
 		if (!parked)
 			goto retry;
@@ -560,7 +631,7 @@ int uk_schedcoop_hold_idle(struct uk_sched *s, __nsec *deadline)
 	*deadline = earliest;
 	return 1;
 retry:
-	release_idle(c, 0);
+	release_idle(c, held, 0);
 	return 0;
 }
 
@@ -590,6 +661,52 @@ static __noreturn void ap_idle_thread_fn(void *argp)
 			uk_sched_cpu_unlock(cpu, flags);
 			schedcoop_yield(&c->sched);
 			continue;
+		}
+		if (!ap_hold[cpu] && !uk_sched_quiesce_active() &&
+		    (__atomic_load_n(&schedcoop_busy_cpus, __ATOMIC_ACQUIRE) &
+		     ~(1ULL << cpu)) != 0) {
+			__nsec spin_end = now + SCHEDCOOP_PREPARK_SPIN_NS;
+			unsigned int seq = q->dispatch_seq;
+			int woke = 0;
+
+			uk_sched_cpu_unlock(cpu, flags);
+			for (;;) {
+				__u64 busy;
+
+				ukplat_smp_poll();
+				busy = __atomic_load_n(&schedcoop_busy_cpus,
+						       __ATOMIC_ACQUIRE);
+				if (__atomic_load_n(&q->rq_len,
+						    __ATOMIC_ACQUIRE) ||
+				    ((busy & 1ULL) &&
+				     schedcoop_find_victim(c, cpu) != ~0U)) {
+					woke = 1;
+					break;
+				}
+				if (__atomic_load_n(&ap_hold[cpu],
+						    __ATOMIC_RELAXED) ||
+				    uk_sched_quiesce_active() ||
+				    (busy & ~(1ULL << cpu)) == 0)
+					break;
+				now = ukplat_monotonic_clock();
+				if ((until && until <= now) ||
+				    now >= spin_end)
+					break;
+				uk_arch_spinwait();
+			}
+			if (woke) {
+				schedcoop_yield(&c->sched);
+				if (q->dispatch_seq != seq)
+					continue;
+			}
+			flags = uk_sched_cpu_lock(cpu);
+			now = ukplat_monotonic_clock();
+			until = schedcoop_wake_expired(c, q, now);
+			if (UK_TAILQ_FIRST(&q->run_queue)) {
+				uk_sched_cpu_unlock(cpu, flags);
+				schedcoop_yield(&c->sched);
+				continue;
+			}
 		}
 		__atomic_store_n(&uk_sched_cpu_parked[cpu], 1,
 				 __ATOMIC_SEQ_CST);
@@ -683,6 +800,9 @@ static int schedcoop_start(struct uk_sched *s,
 	 */
 	c->cpu[0].ts_prev_switch = ukplat_monotonic_clock();
 	__atomic_store_n(&c->cpu[0].active_nonidle, 1, __ATOMIC_RELAXED);
+#if CONFIG_UKPLAT_SMP_SYNC
+	__atomic_store_n(&schedcoop_busy_cpus, 1ULL, __ATOMIC_RELAXED);
+#endif
 
 	/* NOTE: We do not put `main_thread` into the thread list.
 	 *       Current running threads will be added as soon as

@@ -207,6 +207,7 @@ err_out:
 #if CONFIG_UKPLAT_SMP_SYNC
 uk_smp_lock_t uk_sched_rq_lock[UK_SCHED_NCPU];
 uk_smp_lock_t uk_sched_list_lock = UK_SMP_LOCK_INITIALIZER();
+unsigned int uk_sched_quiesce_count;
 #define sched_list_lock uk_sched_list_lock
 #else
 static uk_smp_lock_t sched_list_lock = UK_SMP_LOCK_INITIALIZER();

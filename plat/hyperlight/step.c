@@ -674,6 +674,9 @@ static void hl_ending_drop(struct uk_thread *owner)
 		*link = e->next;
 		__atomic_store_n(&hl_ending_count, hl_ending_count - 1,
 				 __ATOMIC_RELEASE);
+#if CONFIG_UKPLAT_SMP_SYNC
+		uk_sched_quiesce_leave();
+#endif
 		e->next = dead;
 		dead = e;
 	}
@@ -1307,6 +1310,9 @@ static void hl_ending_begin(int exits)
 	hl_endings = e;
 	__atomic_store_n(&hl_ending_count, hl_ending_count + 1,
 			 __ATOMIC_RELEASE);
+#if CONFIG_UKPLAT_SMP_SYNC
+	uk_sched_quiesce_enter();
+#endif
 	uk_smp_unlock(&hl_ending_lock, flags);
 	/* Blocked, not yielding: a wait that cannot be interrupted needs
 	 * the guest to go idle for the host to complete it.
