@@ -20,7 +20,7 @@ struct endpoint {
 };
 
 static struct endpoint peers[MAX_CPUS];
-static unsigned count;
+static unsigned count, started_workers, seen_cpus;
 static int stop;
 
 /* queue[d] is the wait address in direction d. Only after REQUEUE
@@ -66,18 +66,55 @@ static int receive_token(struct endpoint *p, unsigned d)
 	return 0;
 }
 
+/* Keep every worker runnable until all workers have started and every
+ * CPU has scheduled at least one worker: if pthread_create() stacked a
+ * worker on an AP while main() still held CPU 0, idle CPU 0 steals it
+ * once main() blocks in pthread_join(), before the single-token laps
+ * drop concurrency to one runnable worker at a time.
+ */
+static int await_all_cpus(struct endpoint *p)
+{
+	unsigned all = (1U << count) - 1U;
+	struct timespec start, now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &start))
+		return errno;
+	__atomic_add_fetch(&started_workers, 1, __ATOMIC_ACQ_REL);
+	for (;;) {
+		unsigned c = ukplat_smp_idx();
+		unsigned seen;
+
+		if (c >= count)
+			return EXDEV;
+		p->cpus |= 1U << c;
+		seen = __atomic_load_n(&seen_cpus, __ATOMIC_ACQUIRE);
+		if (!(seen & (1U << c)))
+			seen = __atomic_fetch_or(&seen_cpus, 1U << c,
+						 __ATOMIC_ACQ_REL) | (1U << c);
+		if (__atomic_load_n(&started_workers, __ATOMIC_ACQUIRE) ==
+		    count && seen == all)
+			return 0;
+		if (__atomic_load_n(&stop, __ATOMIC_ACQUIRE))
+			return ECANCELED;
+		if (clock_gettime(CLOCK_MONOTONIC, &now))
+			return errno;
+		if (now.tv_sec - start.tv_sec >= 3)
+			return ETIMEDOUT;
+		sched_yield();
+	}
+}
+
 static void *run(void *arg)
 {
 	struct endpoint *p = arg;
 	unsigned i = p - peers;
-	unsigned c = ukplat_smp_idx();
+	unsigned c;
 
-	if (c >= count) {
-		p->error = EXDEV;
+	p->error = await_all_cpus(p);
+	if (p->error) {
 		__atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
 		return NULL;
 	}
-	p->cpus |= 1U << c;
 	for (unsigned lap = 0; lap < 2 * LAPS; lap++) {
 		unsigned d = lap % 2;
 		struct endpoint *next = &peers[(i + (d ? count - 1 : 1)) % count];
