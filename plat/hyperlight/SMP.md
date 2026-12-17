@@ -41,12 +41,17 @@ holder waiting in `ukplat_smp_sync()` always receives TLB
 acknowledgements; on arm64, waiters sleep in `WFE` and unlock signals
 `SEV`.
 
-    frame allocator   one ticket lock (fallocbuddy)
+    frame allocator   one ticket lock (fallocbuddy) plus per-CPU 32-frame
+                      order-0 leaf magazines and an outer reserve lock;
+                      entry points pre-fault stack headroom unlocked so
+                      demand-paged stacks never fault under falloc locks
     heap              one ticket lock (bbuddy); spare chunk headers are
                       faulted in unlocked, and free merges release only
                       newly freed pages and absorbed split headers under
                       one VAS lock while the chunk stays marked allocated
-    page table + VMAs one recursive ticket lock per page table
+    page table + VMAs one recursive ticket lock per page table; outermost
+                      entry pre-faults 2.5 KiB of stack headroom unlocked
+                      and unlock keeps depth == 1 across deferred drains
 
 `uk_vas_lock()` nests on the page-table lock to keep a VMA lookup and a
 subsequent modification atomic (`mremap`, user VMA owner checks).

@@ -97,26 +97,35 @@ static inline int pg_owner_is_local(const void *owner __unused)
 }
 #endif
 
+/* Pre-fault stack headroom before outermost uk_paging_pt_lock() acquisition so
+ * nested frame-allocator stack probes never fault while pt->sync.lock is held.
+ */
+#define UK_PAGING_STACK_HEADROOM	2560UL
+
 static void pg_ffree_now(struct uk_pagetable *pt, __paddr_t paddr,
 			 unsigned long frames);
 
 /* Flush other TLBs if needed, then release the held-back frames */
 static void pg_sync_drain(struct uk_pagetable *pt)
 {
-	unsigned int i;
+	while (pt->sync.stale || pt->sync.nr_defer > 0) {
+		if (pt->sync.stale) {
+			const void *owner = pt->sync.stale_owner;
 
-	if (pt->sync.stale) {
-		const void *owner = pt->sync.stale_owner;
+			pt->sync.stale = 0;
+			pt->sync.stale_owner = __NULL;
+			if (!owner || pt != pg_active_pt ||
+			    !pg_owner_is_local(owner))
+				ukplat_smp_sync();
+		}
+		if (pt->sync.nr_defer > 0) {
+			unsigned int idx = --pt->sync.nr_defer;
+			__paddr_t paddr = pt->sync.defer[idx].paddr;
+			unsigned long frames = pt->sync.defer[idx].frames;
 
-		pt->sync.stale = 0;
-		pt->sync.stale_owner = __NULL;
-		if (!owner || pt != pg_active_pt || !pg_owner_is_local(owner))
-			ukplat_smp_sync();
+			pg_ffree_now(pt, paddr, frames);
+		}
 	}
-	for (i = 0; i < pt->sync.nr_defer; i++)
-		pg_ffree_now(pt, pt->sync.defer[i].paddr,
-			     pt->sync.defer[i].frames);
-	pt->sync.nr_defer = 0;
 }
 
 void uk_paging_pt_lock(struct uk_pagetable *pt)
@@ -129,6 +138,7 @@ void uk_paging_pt_lock(struct uk_pagetable *pt)
 		pt->sync.depth++;
 		return;
 	}
+	uk_falloc_probe_stack_bytes(UK_PAGING_STACK_HEADROOM);
 	irqf = uk_smp_lock(&pt->sync.lock);
 	__atomic_store_n(&pt->sync.owner, me, __ATOMIC_RELAXED);
 	pt->sync.depth = 1;
@@ -143,14 +153,21 @@ void uk_paging_pt_unlock(struct uk_pagetable *pt)
 	UK_ASSERT(pt->sync.owner == ukplat_smp_idx() + 1);
 	UK_ASSERT(pt->sync.depth > 0);
 
-	if (--pt->sync.depth)
+	if (pt->sync.depth > 1) {
+		pt->sync.depth--;
 		return;
+	}
 
-	/* Other CPUs spinning on this lock poll, so they acknowledge */
+	/* Keep depth == 1 across pg_sync_drain() so any nested fault treats
+	 * the lock as already held and neither re-drains nor unlocks early;
+	 * other CPUs spinning on pt->sync.lock poll, so they acknowledge.
+	 */
 	pg_sync_drain(pt);
+	UK_ASSERT(pt->sync.depth == 1);
+	pt->sync.depth = 0;
 	pt->sync.local_owner = __NULL;
 	irqf = pt->sync.irqf;
-	__atomic_store_n(&pt->sync.owner, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&pt->sync.owner, 0, __ATOMIC_RELEASE);
 	uk_smp_unlock(&pt->sync.lock, irqf);
 }
 
@@ -853,13 +870,31 @@ static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 				pt_vaddr = pgarch_pt_pte_to_vaddr(pt, pte, lvl);
 			} else {
+				__vaddr_t new_pt_vaddr;
+				__pte_t cur_pte;
+
 				/* There is nothing here, not even a page table.
 				 * So allocate a new one and link it.
 				 */
-				rc = pg_pt_alloc(pt, &pt_vaddr, &pt_paddr,
+				rc = pg_pt_alloc(pt, &new_pt_vaddr, &pt_paddr,
 						 lvl - 1);
 				if (unlikely(rc))
 					return rc;
+
+				/* Re-read in case a nested fault installed the
+				 * intermediate table while pg_pt_alloc() ran.
+				 */
+				rc = uk_pal_pte_read(pt_vaddr_cache[lvl], lvl,
+						     pte_idx, &cur_pte);
+				if (unlikely(rc)) {
+					pg_pt_free(pt, new_pt_vaddr, lvl - 1);
+					return rc;
+				}
+				if (unlikely(UK_PAL_PT_Lx_PTE_PRESENT(cur_pte,
+								      lvl))) {
+					pg_pt_free(pt, new_pt_vaddr, lvl - 1);
+					continue;
+				}
 
 				if (!(flags & UK_PAGING_PAGE_FLAG_KEEP_PTES))
 					pte = tmpl;
@@ -870,9 +905,10 @@ static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 				rc = uk_pal_pte_write(pt_vaddr_cache[lvl], lvl,
 						      pte_idx, pte);
 				if (unlikely(rc)) {
-					pg_pt_free(pt, pt_vaddr, lvl - 1);
+					pg_pt_free(pt, new_pt_vaddr, lvl - 1);
 					return rc;
 				}
+				pt_vaddr = new_pt_vaddr;
 			}
 
 			UK_ASSERT(lvl > UK_PAL_PAGE_LEVEL);

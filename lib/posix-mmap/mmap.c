@@ -762,6 +762,7 @@ static void roshare_free_slice(struct mmap_roshare_slice *s)
 		uk_paging_pt_free_frames(s->pt, base, run);
 		i += run;
 	}
+	uk_paging_pt_flush(s->pt);
 	uk_paging_pt_unlock(s->pt);
 	uk_free(uk_alloc_get_default(), s);
 }
