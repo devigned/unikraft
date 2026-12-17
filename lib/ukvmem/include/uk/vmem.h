@@ -573,6 +573,18 @@ static inline const struct uk_vma *uk_vma_next(const struct uk_vma *vma)
 #define UK_VMA_MAP_SIZE_TO_ORDER(flag)					\
 	(((flag) >> UK_VMA_MAP_SIZE_SHIFT) & UK_VMA_MAP_SIZE_MASK)
 
+/* Minimum power-of-two virtual address alignment (log2 bytes) on placement */
+#define UK_VMA_MAP_ALIGN_SHIFT		16
+#define UK_VMA_MAP_ALIGN_BITS		6
+#define UK_VMA_MAP_ALIGN_MASK						\
+	((1UL << UK_VMA_MAP_ALIGN_BITS) - 1)
+
+#define UK_VMA_MAP_ALIGN(order)						\
+	(((order) & UK_VMA_MAP_ALIGN_MASK) << UK_VMA_MAP_ALIGN_SHIFT)
+
+#define UK_VMA_MAP_ALIGN_TO_ORDER(flag)					\
+	(((flag) >> UK_VMA_MAP_ALIGN_SHIFT) & UK_VMA_MAP_ALIGN_MASK)
+
 /* Predefined page sizes available on popular architectures */
 #define UK_VMA_MAP_SIZE_4KB		(12UL << UK_VMA_MAP_SIZE_SHIFT)
 #define UK_VMA_MAP_SIZE_2MB		(21UL << UK_VMA_MAP_SIZE_SHIFT)

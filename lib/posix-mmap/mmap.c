@@ -34,6 +34,12 @@
 #define MAP_UNINITIALIZED 0x4000000
 #endif /* !MAP_UNINITIALIZED */
 
+#ifndef MAP_ALIGNMENT_SHIFT
+#define MAP_ALIGNMENT_SHIFT 21
+#define MAP_ALIGNMENT_MASK  (0x1fU << MAP_ALIGNMENT_SHIFT)
+#define MAP_ALIGNED(n)      (((unsigned int)(n) & 0x1fU) << MAP_ALIGNMENT_SHIFT)
+#endif /* !MAP_ALIGNMENT_SHIFT */
+
 #define VALID_PROT_MASK		(PROT_READ | PROT_WRITE | PROT_EXEC)
 
 static inline unsigned long prot_to_attr(int prot)
@@ -128,6 +134,7 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 #endif /* CONFIG_LIBPOSIX_FDTAB */
 	void *vargs;
 	const struct uk_vma_ops *vops;
+	unsigned int align_order;
 	unsigned int order, lvl = UK_PAGING_PAGE_LEVEL;
 	int rc;
 
@@ -144,11 +151,26 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	if (unlikely((__sz)offset > __OFF_MAX - len))
 		return -EOVERFLOW;
 
+	align_order = ((unsigned int)flags & MAP_ALIGNMENT_MASK) >>
+		      MAP_ALIGNMENT_SHIFT;
+	if (align_order != 0) {
+		if (unlikely(align_order < UK_PAGING_PAGE_SHIFT ||
+			     align_order >= sizeof(__vaddr_t) * 8))
+			return -EINVAL;
+		vflags |= UK_VMA_MAP_ALIGN(align_order);
+	}
+
 	if (*addr) {
 		if (flags & MAP_FIXED)
 			vflags |= UK_VMA_MAP_REPLACE;
 
 		vaddr = (__vaddr_t)*addr;
+		if (align_order != 0 &&
+		    (vaddr & (((__vaddr_t)1UL << align_order) - 1))) {
+			if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))
+				return -EINVAL;
+			vaddr = UK_PAGING_VADDR_ANY;
+		}
 	} else {
 		/* Linux returns -EPERM if addr is NULL for a fixed mapping */
 		if (unlikely(flags & MAP_FIXED))
@@ -1396,6 +1418,10 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 {
 	struct uk_vas *vas = uk_vas_get_active();
 	unsigned long attr = prot_to_attr(prot);
+	unsigned int align_order = ((unsigned int)flags & MAP_ALIGNMENT_MASK) >>
+				   MAP_ALIGNMENT_SHIFT;
+	unsigned long align_flag = align_order ? UK_VMA_MAP_ALIGN(align_order) :
+						 0;
 	int exact = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
 	int replace = (flags & MAP_FIXED) && !(flags & MAP_FIXED_NOREPLACE);
 	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
@@ -1463,7 +1489,8 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 			rc = uk_vma_map_owned(
 				vas, &vaddr, len, attr,
 				UK_VMA_MAP_POPULATE |
-				UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT),
+				UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT) |
+				align_flag,
 				__NULL, &mmap_roshare_ops, &rargs, owner);
 			if (unlikely(rc && !exact &&
 				     vaddr != UK_PAGING_VADDR_ANY)) {
@@ -1471,7 +1498,8 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				rc = uk_vma_map_owned(
 					vas, &vaddr, len, attr,
 					UK_VMA_MAP_POPULATE |
-					UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT),
+					UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT) |
+					align_flag,
 					__NULL, &mmap_roshare_ops, &rargs,
 					owner);
 			}
@@ -1518,12 +1546,12 @@ out_roshare:
 		if (unlikely(rc && rc != -ENOENT))
 			goto out;
 	}
-	rc = uk_vma_map_owned(vas, &vaddr, len, attr, 0, mmap_copy_staging,
-			      &mmap_copy_ops, NULL, owner);
+	rc = uk_vma_map_owned(vas, &vaddr, len, attr, align_flag,
+			      mmap_copy_staging, &mmap_copy_ops, NULL, owner);
 	/* A hint may land anywhere; MAP_FIXED(_NOREPLACE) may not */
 	if (unlikely(rc && !exact && vaddr != UK_PAGING_VADDR_ANY)) {
 		vaddr = UK_PAGING_VADDR_ANY;
-		rc = uk_vma_map_owned(vas, &vaddr, len, attr, 0,
+		rc = uk_vma_map_owned(vas, &vaddr, len, attr, align_flag,
 				      mmap_copy_staging, &mmap_copy_ops,
 				      NULL, owner);
 	}

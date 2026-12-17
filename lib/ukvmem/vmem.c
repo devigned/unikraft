@@ -894,6 +894,7 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 			     void *args, const void *owner)
 {
 	unsigned int order = UK_VMA_MAP_SIZE_TO_ORDER(flags);
+	unsigned int align_order = UK_VMA_MAP_ALIGN_TO_ORDER(flags);
 	int rc, to_lvl, algn_lvl, strict;
 	struct uk_vma *vma_start = __NULL;
 	struct uk_vma *vma_end = __NULL;
@@ -901,6 +902,7 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	unsigned long extf;
 	unsigned long flgs;
 	__vaddr_t va, base;
+	__sz va_align;
 
 	UK_ASSERT(vas);
 	UK_ASSERT(vaddr);
@@ -922,6 +924,14 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(len, algn_lvl)))
 		return -EINVAL;
 
+	va_align = UK_PAGING_PAGE_Lx_SIZE(algn_lvl);
+	if (align_order > 0) {
+		if (unlikely(align_order < UK_PAGING_PAGE_SHIFT ||
+			     align_order >= sizeof(__sz) * 8))
+			return -EINVAL;
+		va_align = MAX(va_align, (__sz)1UL << align_order);
+	}
+
 	va = *vaddr;
 	if (va == UK_PAGING_VADDR_ANY) {
 		/* Select the first virtual address range starting at the
@@ -930,12 +940,12 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 		base = (ops->get_base) ? ops->get_base(vas, args, flags) :
 					 vas->vma_base;
 
-		va = vmem_first_fit(vas, base, UK_PAGING_PAGE_Lx_SIZE(algn_lvl),
-				    len);
+		va = vmem_first_fit(vas, base, va_align, len);
 		if (unlikely(va == UK_PAGING_VADDR_INV))
 			return -ENOMEM;
 	} else {
-		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl)))
+		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl) ||
+			     (va & (va_align - 1))))
 			return -EINVAL;
 		if (unlikely(va > __VADDR_MAX - len))
 			return -ENOMEM;

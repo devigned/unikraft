@@ -36,6 +36,10 @@ extern "C" {
 #define MAP_FIXED_NOREPLACE 0x100000
 #define MAP_FILE       0
 
+#define MAP_ALIGNMENT_SHIFT 21
+#define MAP_ALIGNMENT_MASK  (0x1fU << MAP_ALIGNMENT_SHIFT)
+#define MAP_ALIGNED(n)      (((unsigned int)(n) & 0x1fU) << MAP_ALIGNMENT_SHIFT)
+
 #define MAP_HUGE_SHIFT 26
 #define MAP_HUGE_MASK  0x3f
 #define MAP_HUGE_64KB  (16 << 26)
