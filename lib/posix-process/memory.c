@@ -42,11 +42,8 @@ __u64 uk_process_mmap_owner_cpumask(const void *owner)
 
 void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu)
 {
-	struct posix_thread *pt;
+	struct posix_thread *pt = uk_pthread_of(t);
 
-	if (!t || !(uk_thread_flags(t) & UK_THREADF_UKTLS) || !t->tlsp)
-		return;
-	pt = uk_thread_uktls_var(t, pthread_self);
 	if (!pt)
 		return;
 	owner_note_cpu(__atomic_load_n(&pt->mmap_exec_owner, __ATOMIC_ACQUIRE),
@@ -106,7 +103,7 @@ static int memory_clone(void *arg)
 	 * owns its mappings alone
 	 */
 	if (event->parent)
-		parent = uk_thread_uktls_var(event->parent, pthread_self);
+		parent = uk_pthread_of(event->parent);
 	if (parent) {
 		process->mmap_owner = parent->process->mmap_owner;
 		UK_ASSERT(process->mmap_owner);
@@ -130,7 +127,7 @@ static int memory_exit(void *arg)
 	struct posix_process *process = pid2pprocess(event->pid);
 	struct process_mmap_owner *owner = process->mmap_owner;
 
-	process->mmap_owner = __NULL;
+	__atomic_store_n(&process->mmap_owner, __NULL, __ATOMIC_RELEASE);
 	owner_put(owner);
 	return UK_EVENT_HANDLED_CONT;
 }
@@ -178,7 +175,8 @@ static int memory_thread_exit(void *arg)
 	struct posix_process_ptexit_event_data *event = arg;
 	struct posix_thread *thread;
 
-	thread = uk_thread_uktls_var(event->thread, pthread_self);
+	thread = uk_pthread_of(event->thread);
+	UK_ASSERT(thread);
 #if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
     CONFIG_LIBPOSIX_MMAP
 	uk_process_note_thread_cpu(event->thread, uk_sched_cpu_idx());

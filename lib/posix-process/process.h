@@ -160,8 +160,11 @@ extern __uk_tls struct posix_thread *pthread_self;
 	uk_list_for_each_entry_safe((_pchild), (_pchildn),		\
 				    &(_proc)->children, child_list_entry)
 
+struct posix_thread **uk_pthread_slot(struct uk_thread *t);
+struct posix_thread *uk_pthread_of(const struct uk_thread *t);
+
 #define uk_pthread_current()						\
-	uk_thread_uktls_var(uk_thread_current(), pthread_self)
+	uk_pthread_of(uk_thread_current())
 
 #define uk_pprocess_current()						\
 	uk_pthread_current()->process

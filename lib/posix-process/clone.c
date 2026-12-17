@@ -503,7 +503,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 
 		uk_thread_pin(child);
 		pthread = uk_pthread_current();
-		pthread->vfork_child = uk_thread_uktls_var(child, pthread_self);
+		pthread->vfork_child = uk_pthread_of(child);
 		pthread->state = POSIX_THREAD_BLOCKED_VFORK;
 		uk_thread_block(t);
 		uk_smp_unlock(&tid_lock, irqf);
@@ -513,10 +513,8 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	uk_thread_set_runnable(child);
 	ret = uk_sched_thread_add_cpu(s, child, child->cpu);
 	if (unlikely(ret)) {
-		if (flags & CLONE_VFORK) {
-			pthread_return_vfork_stack(uk_thread_uktls_var(child,
-								      pthread_self));
-		}
+		if (flags & CLONE_VFORK)
+			pthread_return_vfork_stack(uk_pthread_of(child));
 		uk_pr_err("Unable to add tid %d to scheduler (%d)\n",
 			  child_tid, ret);
 		goto err_free_child;

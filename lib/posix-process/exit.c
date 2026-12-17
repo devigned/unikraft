@@ -453,7 +453,7 @@ UK_LLSYSCALL_R_DEFINE(int, exit, int, status)
 	struct uk_thread *this_thread;
 
 	this_thread = uk_thread_current();
-	this_pthread = uk_thread_uktls_var(this_thread, pthread_self);
+	this_pthread = uk_pthread_of(this_thread);
 
 	UK_ASSERT(this_pthread);
 	UK_ASSERT(this_pthread->process);

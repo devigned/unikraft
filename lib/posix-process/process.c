@@ -53,6 +53,45 @@ struct posix_process *pid_process[TIDMAP_SIZE];
  * Thread-local posix_thread reference
  */
 __uk_tls struct posix_thread *pthread_self = NULL;
+static __sptr pthread_uktls_off;
+static int pthread_uktls_ready;
+
+static void pthread_uktls_record_self(void)
+{
+	struct uk_thread *cur;
+	__uptr tlsp;
+
+	if (likely(__atomic_load_n(&pthread_uktls_ready, __ATOMIC_ACQUIRE)))
+		return;
+	cur = uk_thread_current();
+	tlsp = uk_lcpu_tlsp_get();
+	if (!tlsp || (cur && (!(uk_thread_flags(cur) & UK_THREADF_UKTLS) ||
+			      tlsp != cur->uktlsp)))
+		return;
+	pthread_uktls_off = (__sptr)((__uptr)&pthread_self - tlsp);
+	__atomic_store_n(&pthread_uktls_ready, 1, __ATOMIC_RELEASE);
+}
+
+struct posix_thread **uk_pthread_slot(struct uk_thread *t)
+{
+	if (!t || !(uk_thread_flags(t) & UK_THREADF_UKTLS) || !t->uktlsp)
+		return NULL;
+	if (unlikely(!__atomic_load_n(&pthread_uktls_ready, __ATOMIC_ACQUIRE)))
+		return NULL;
+	return (struct posix_thread **)(t->uktlsp + pthread_uktls_off);
+}
+
+struct posix_thread *uk_pthread_of(const struct uk_thread *t)
+{
+	struct posix_thread *const *slot;
+
+	if (!t || !(uk_thread_flags(t) & UK_THREADF_UKTLS) || !t->uktlsp)
+		return NULL;
+	if (unlikely(!__atomic_load_n(&pthread_uktls_ready, __ATOMIC_ACQUIRE)))
+		return NULL;
+	slot = (struct posix_thread *const *)(t->uktlsp + pthread_uktls_off);
+	return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+}
 
 /**
  * Helpers to find and reserve a `pid_t`
@@ -124,6 +163,7 @@ static void release_tid(pid_t tid)
 struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 					     struct uk_thread *th)
 {
+	struct posix_thread **slot;
 	struct posix_thread *pthread;
 	struct uk_alloc *a;
 	pid_t tid;
@@ -132,6 +172,9 @@ struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 
 	UK_ASSERT(pprocess);
 	UK_ASSERT(pprocess->_a);
+	pthread_uktls_record_self();
+	slot = uk_pthread_slot(th);
+	UK_ASSERT(slot);
 
 	/* Take allocator from process */
 	a = pprocess->_a;
@@ -189,7 +232,7 @@ struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 		err = -EAGAIN;
 		goto err_free_tid;
 	}
-	uk_thread_uktls_var(th, pthread_self) = pthread;
+	__atomic_store_n(slot, pthread, __ATOMIC_RELEASE);
 	pprocess_get(pprocess);
 	tid_thread[tid] = pthread;
 
@@ -215,18 +258,21 @@ err_out:
  */
 bool pprocess_release_pthread(struct posix_thread *pthread)
 {
+	struct posix_thread **slot;
 	unsigned long flags;
 	bool last;
 
 	UK_ASSERT(pthread);
 	UK_ASSERT(pthread->_a);
 	UK_ASSERT(pthread->process);
+	slot = uk_pthread_slot(pthread->thread);
+	UK_ASSERT(slot);
 
 	uk_pr_debug("pid %d: Release tid %d\n",
 		    pthread->process->pid, pthread->tid);
 
 	flags = uk_smp_lock(&tid_lock);
-	uk_thread_uktls_var(pthread->thread, pthread_self) = NULL;
+	__atomic_store_n(slot, NULL, __ATOMIC_RELEASE);
 
 	/* remove from process' thread list */
 	uk_list_del_init(&pthread->thread_list_entry);
@@ -297,13 +343,16 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	unsigned long flags;
 	int ret;
 
+	pthread_uktls_record_self();
+
 	/* Retrieve a reference to the `pthread_self` pointer on the remote TLS:
 	 * Allows us changing the pointer value.
 	 */
-	pthread = &uk_thread_uktls_var(thread, pthread_self);
+	pthread = uk_pthread_slot(thread);
+	UK_ASSERT(pthread);
 
 	if (parent)
-		parent_pthread = uk_thread_uktls_var(parent, pthread_self);
+		parent_pthread = uk_pthread_of(parent);
 	if (parent_pthread) {
 		 /* if we have a parent pthread,
 		  *  it must have a surrounding pprocess
@@ -349,7 +398,7 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	/* Check if we have a pthread structure already for this thread
 	 * or if we need to allocate one
 	 */
-	if (!(*pthread)) {
+	if (!__atomic_load_n(pthread, __ATOMIC_ACQUIRE)) {
 		_pthread = pprocess_create_pthread(pprocess, thread);
 		if (PTRISERR(_pthread)) {
 			ret = PTR2ERR(_pthread);
@@ -357,7 +406,7 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 		}
 		/* take thread id for process id */
 		pprocess->pid = _pthread->tid;
-		*pthread = _pthread;
+		__atomic_store_n(pthread, _pthread, __ATOMIC_RELEASE);
 	} else {
 		/* Re-use existing pthread, re-link it and re-use its TID */
 		UK_ASSERT((*pthread)->thread == thread);
@@ -640,6 +689,8 @@ static int posix_process_init(struct uk_init_ctx *ictx)
 	int ret;
 
 	UK_ASSERT(ictx);
+	pthread_uktls_record_self();
+	UK_ASSERT(pthread_uktls_ready);
 
 	/* If ictx->tmain in set, main() executes on a
 	 * separate uk_thread. Instantiate PID_INIT from
@@ -682,7 +733,7 @@ static void posix_thread_fini(struct uk_thread *thread)
 	struct posix_process *pprocess;
 	struct posix_thread *pthread;
 
-	pthread = uk_thread_uktls_var(thread, pthread_self);
+	pthread = uk_pthread_of(thread);
 
 	/* No pthread was ever assigned to this uk_thread,
 	 * or the pthread was already terminated as a result
@@ -746,7 +797,7 @@ pid_t ukthread2tid(struct uk_thread *thread)
 
 	UK_ASSERT(thread);
 
-	pthread = uk_thread_uktls_var(thread, pthread_self);
+	pthread = uk_pthread_of(thread);
 	if (!pthread)
 		return -ENOTSUP;
 
@@ -759,7 +810,7 @@ pid_t ukthread2pid(struct uk_thread *thread)
 
 	UK_ASSERT(thread);
 
-	pthread = uk_thread_uktls_var(thread, pthread_self);
+	pthread = uk_pthread_of(thread);
 	if (!pthread)
 		return -ENOTSUP;
 
@@ -770,34 +821,39 @@ pid_t ukthread2pid(struct uk_thread *thread)
 
 pid_t uk_sys_getpid(void)
 {
-	if (!pthread_self)
+	struct posix_thread *pt = uk_pthread_current();
+
+	if (!pt)
 		return -ENOTSUP;
 
-	UK_ASSERT(pthread_self->process);
-	return pthread_self->process->pid;
+	UK_ASSERT(pt->process);
+	return pt->process->pid;
 }
 
 pid_t uk_sys_gettid(void)
 {
-	if (!pthread_self)
+	struct posix_thread *pt = uk_pthread_current();
+
+	if (!pt)
 		return -ENOTSUP;
 
-	return pthread_self->tid;
+	return pt->tid;
 }
 
 /* PID of parent process  */
 pid_t uk_sys_getppid(void)
 {
+	struct posix_thread *pt = uk_pthread_current();
 	unsigned long flags;
 	pid_t pid;
 
-	if (!pthread_self)
+	if (!pt)
 		return -ENOTSUP;
 
-	UK_ASSERT(pthread_self->process);
+	UK_ASSERT(pt->process);
 
 	flags = uk_smp_lock(&tid_lock);
-	pid = pthread_self->process->parent ? pthread_self->process->parent->pid : 0;
+	pid = pt->process->parent ? pt->process->parent->pid : 0;
 	uk_smp_unlock(&tid_lock, flags);
 	return pid;
 }
