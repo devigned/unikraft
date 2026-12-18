@@ -92,6 +92,7 @@ struct uk_thread {
 #if CONFIG_UKPLAT_SMP_SYNC
 	struct uk_thread *reap_next;
 	__u64 reap_ticket;
+	unsigned int migrate_to;	/**< Target CPU + 1 for uk_sched_migrate_self */
 #endif
 };
 

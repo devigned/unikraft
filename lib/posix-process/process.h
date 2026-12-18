@@ -64,9 +64,11 @@ struct posix_process {
 	pid_t pid;
 	pid_t pgid; /* process group */
 	pid_t sid;  /* session */
+	__u64 seq;  /* monotonic registration sequence under tid_lock */
 	struct posix_process *parent;
 	struct uk_list_head children; /* child processes */
 	struct uk_list_head child_list_entry;
+	struct uk_list_head all_list_entry;
 	struct uk_list_head threads;
 	struct uk_thread *native_root;
 	bool exiting;
@@ -82,6 +84,8 @@ struct posix_process {
 	struct uk_semaphore exit_semaphore;
 	/* Woken when a vfork child gives a thread its stack back */
 	struct uk_waitq vfork_waitq;
+	/* Woken when a peer thread leaves threads list */
+	struct uk_waitq peer_waitq;
 	enum posix_process_state state;
 	__u64 exit_signal;
 	int exit_status;
@@ -104,6 +108,7 @@ struct posix_thread {
 	unsigned int refs;
 	struct uk_semaphore wait_semaphore;
 	pid_t tid;
+	__u64 seq; /* monotonic membership sequence under tid_lock */
 	struct posix_process *process;
 	struct posix_thread *parent;
 	/* The child this thread lends its stack to while BLOCKED_VFORK */
@@ -143,14 +148,12 @@ struct posix_thread {
 };
 
 extern struct posix_process *pid_process[TIDMAP_SIZE];
+extern struct uk_list_head pprocess_all_list;
 
 extern __uk_tls struct posix_thread *pthread_self;
 
 #define uk_pprocess_foreach(_p)						\
-	for (int _j = 1, _i = 0; _i != ARRAY_SIZE(pid_process);		\
-		_j = !_j, _i++)						\
-			for ((_p) = pid_process[_i]; _j; _j = !_j)	\
-				if ((_p))
+	uk_list_for_each_entry((_p), &pprocess_all_list, all_list_entry)
 
 #define uk_pprocess_foreach_pthread(_proc, _pthread, _pthreadn)		\
 	uk_list_for_each_entry_safe((_pthread), (_pthreadn),		\

@@ -24,8 +24,22 @@ ENTRY(uk_sched_ctx_switch_release)
 	lea .Lresume(%rip), %rbx
 	movq %rbx, UKARCH_CTX_OFFSETOF_IP(%rdi)
 	movq UKARCH_CTX_OFFSETOF_SP(%rsi), %rsp
-	movl $0, (%rdx)
+	movl $1, %eax
+	xorl %ecx, %ecx
+	lock cmpxchgl %ecx, (%rdx)
+	jne .Lslow_oncpu
 	pushq UKARCH_CTX_OFFSETOF_IP(%rsi)
+	ret
+
+.Lslow_oncpu:
+	pushq UKARCH_CTX_OFFSETOF_IP(%rsi)
+	pushq %rbp
+	movq %rsp, %rbp
+	andq $-16, %rsp
+	movq %rdx, %rdi
+	call uk_sched_post_switch
+	movq %rbp, %rsp
+	popq %rbp
 	ret
 
 .Lresume:

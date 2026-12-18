@@ -240,9 +240,15 @@ static void sched_nthr_sub(unsigned int cpu)
 #if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
     CONFIG_LIBPOSIX_MMAP
 extern void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
+extern void uk_process_reset_thread_cpumask(struct uk_thread *t,
+					    unsigned int cpu);
 #define sched_note_thread_cpu(t, cpu)	uk_process_note_thread_cpu((t), (cpu))
+#define sched_reset_thread_cpumask(t, cpu) \
+	uk_process_reset_thread_cpumask((t), (cpu))
 #else
 #define sched_note_thread_cpu(t, cpu)	do { (void)(t); (void)(cpu); } while (0)
+#define sched_reset_thread_cpumask(t, cpu) \
+	do { (void)(t); (void)(cpu); } while (0)
 #endif
 
 void uk_sched_migrate_thread_cpu(struct uk_thread *t, unsigned int from_cpu,
@@ -514,6 +520,133 @@ static void __noreturn sched_thread_exit_self(struct uk_sched *sched,
 	UK_CRASH("Unexpectedly returned to exited thread %p\n", thread);
 }
 
+static DEFINE_WAIT_QUEUE(sched_oncpu_wq);
+
+static inline bool sched_oncpu_cleared(struct uk_thread *thread)
+{
+	__u32 val = __atomic_load_n(&thread->oncpu, __ATOMIC_ACQUIRE);
+
+	while (val != 0) {
+		if (val & 2U)
+			return false;
+		if (__atomic_compare_exchange_n(&thread->oncpu, &val,
+						val | 2U, false,
+						__ATOMIC_SEQ_CST,
+						__ATOMIC_ACQUIRE))
+			return false;
+	}
+	return true;
+}
+
+#if CONFIG_UKPLAT_SMP_SYNC
+static struct uk_thread *sched_mig_thread[UK_SCHED_NCPU];
+static unsigned int sched_mig_target[UK_SCHED_NCPU];
+static bool sched_mig_reset_exec[UK_SCHED_NCPU];
+
+static inline void sched_flush_local_tlb(void)
+{
+#if defined(__x86_64__)
+	unsigned long r;
+
+	__asm__ __volatile__("mov %%cr4, %0" : "=r"(r));
+	if (r & 0x80UL) {
+		__asm__ __volatile__("mov %0, %%cr4"
+				     : : "r"(r & ~0x80UL) : "memory");
+		__asm__ __volatile__("mov %0, %%cr4" : : "r"(r) : "memory");
+		return;
+	}
+	__asm__ __volatile__("mov %%cr3, %0\n\tmov %0, %%cr3"
+			     : "=r"(r) : : "memory");
+#elif defined(__aarch64__)
+	__asm__ __volatile__("dsb nshst\n\t"
+			     "tlbi vmalle1\n\t"
+			     "dsb nsh\n\t"
+			     "isb"
+			     : : : "memory");
+#endif
+}
+
+int uk_sched_stage_migrate(struct uk_thread *prev, unsigned int from_cpu,
+			   unsigned int to_cpu, bool reset_exec)
+{
+	if (!prev || !prev->sched || !prev->sched->finish_migrate ||
+	    from_cpu >= UK_SCHED_NCPU || to_cpu >= UK_SCHED_NCPU ||
+	    from_cpu == to_cpu)
+		return 0;
+	sched_mig_thread[from_cpu] = prev;
+	sched_mig_target[from_cpu] = to_cpu;
+	sched_mig_reset_exec[from_cpu] = reset_exec;
+	__atomic_fetch_or(&prev->oncpu, 4U, __ATOMIC_RELEASE);
+	return 1;
+}
+
+void uk_sched_migrate_self(unsigned int target_cpu)
+{
+	struct uk_thread *t = uk_thread_current();
+	unsigned int me = uk_sched_cpu_idx();
+
+	if (!t || target_cpu == me || target_cpu >= UK_SCHED_NCPU ||
+	    !uk_sched_cpu_is_ready(target_cpu))
+		return;
+	t->migrate_to = target_cpu + 1;
+	uk_sched_yield();
+}
+
+void uk_sched_migrate_self_exec(unsigned int target_cpu)
+{
+	struct uk_thread *t = uk_thread_current();
+	unsigned int me = uk_sched_cpu_idx();
+
+	if (!t || target_cpu == me || target_cpu >= UK_SCHED_NCPU ||
+	    !uk_sched_cpu_is_ready(target_cpu))
+		return;
+	t->migrate_to = (target_cpu + 1) | UK_SCHED_MIGRATE_EXEC_FLAG;
+	uk_sched_yield();
+}
+#endif
+
+void uk_sched_post_switch(__u32 *prev_oncpu)
+{
+	__u32 old;
+
+#if CONFIG_UKPLAT_SMP_SYNC
+	unsigned int me = uk_sched_cpu_idx();
+	struct uk_thread *mig = sched_mig_thread[me];
+
+	if (mig) {
+		unsigned int to_cpu = sched_mig_target[me];
+		bool reset_exec = sched_mig_reset_exec[me];
+		unsigned int lo = MIN(me, to_cpu), hi = MAX(me, to_cpu);
+		struct uk_sched *s = mig->sched;
+		unsigned long flags_lo, flags_hi;
+		int kick = 0;
+
+		UK_ASSERT(&mig->oncpu == prev_oncpu);
+		sched_mig_thread[me] = NULL;
+		sched_mig_reset_exec[me] = false;
+		flags_lo = uk_sched_cpu_lock(lo);
+		flags_hi = uk_sched_cpu_lock(hi);
+		old = __atomic_exchange_n(prev_oncpu, 0U, __ATOMIC_SEQ_CST);
+		if (reset_exec) {
+			sched_flush_local_tlb();
+			sched_reset_thread_cpumask(mig, to_cpu);
+		}
+		if (s && s->finish_migrate)
+			kick = s->finish_migrate(s, mig, me, to_cpu);
+		uk_sched_cpu_unlock(hi, flags_hi);
+		uk_sched_cpu_unlock(lo, flags_lo);
+		if (old & 2U)
+			uk_waitq_wake_up(&sched_oncpu_wq);
+		if (kick)
+			ukplat_smp_kick(to_cpu);
+		return;
+	}
+#endif
+	old = __atomic_exchange_n(prev_oncpu, 0U, __ATOMIC_SEQ_CST);
+	if (old & 2U)
+		uk_waitq_wake_up(&sched_oncpu_wq);
+}
+
 /*
  * End @thread, which is not the current thread, and free it.  It may be
  * running on its home CPU: once stopped it is never queued again, so it
@@ -529,13 +662,16 @@ static void sched_thread_end_other(struct uk_sched *sched,
 {
 	sched_thread_stop(sched, thread);
 
-	while (__atomic_load_n(&thread->oncpu, __ATOMIC_ACQUIRE)) {
-		ukplat_smp_poll();
-		/* An idle thread never yields: it is what runs instead */
-		if (!uk_lcpu_irqs_disabled() && uk_thread_current() !=
-		    uk_sched_idle_thread(sched, uk_sched_cpu_idx()))
-			uk_sched_yield();
-		uk_arch_spinwait();
+	if (!uk_lcpu_irqs_disabled() &&
+	    uk_thread_current() != uk_sched_idle_thread(sched,
+							uk_sched_cpu_idx())) {
+		uk_waitq_wait_event(&sched_oncpu_wq,
+				    sched_oncpu_cleared(thread));
+	} else {
+		while (__atomic_load_n(&thread->oncpu, __ATOMIC_ACQUIRE)) {
+			ukplat_smp_poll();
+			uk_arch_spinwait();
+		}
 	}
 
 	/* It may have blocked once more on its way off the CPU */
@@ -551,6 +687,7 @@ static void sched_thread_end_other(struct uk_sched *sched,
 
 #if CONFIG_UKPLAT_SMP_SYNC
 static uk_smp_lock_t reap_lock = UK_SMP_LOCK_INITIALIZER();
+static DEFINE_WAIT_QUEUE(reap_done_wq);
 static struct uk_thread *reaper, *reap_head, **reap_tail = &reap_head;
 static __u64 reap_issued, reap_done;
 
@@ -574,6 +711,7 @@ static void __noreturn sched_reaper(void)
 		uk_smp_unlock(&reap_lock, flags);
 		sched_thread_end_other(t->sched, t);
 		__atomic_store_n(&reap_done, ticket, __ATOMIC_RELEASE);
+		uk_waitq_wake_up(&reap_done_wq);
 	}
 }
 
@@ -599,11 +737,15 @@ static void sched_reap_remote(struct uk_sched *s, struct uk_thread *t)
 	reap_tail = &t->reap_next;
 	uk_smp_unlock(&reap_lock, flags);
 	uk_thread_wake(reaper);
-	/* No pointer into a caller or victim survives this yield. */
-	while (__atomic_load_n(&reap_done, __ATOMIC_ACQUIRE) < ticket) {
-		if (!uk_lcpu_irqs_disabled())
-			uk_sched_yield();
-		else {
+	/* No pointer into a caller or victim survives this wait. */
+	if (!uk_lcpu_irqs_disabled() &&
+	    uk_thread_current() != uk_sched_idle_thread(s,
+							uk_sched_cpu_idx())) {
+		uk_waitq_wait_event(&reap_done_wq,
+			__atomic_load_n(&reap_done, __ATOMIC_ACQUIRE) >=
+			ticket);
+	} else {
+		while (__atomic_load_n(&reap_done, __ATOMIC_ACQUIRE) < ticket) {
 			ukplat_smp_poll();
 			uk_arch_spinwait();
 		}

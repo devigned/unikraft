@@ -203,6 +203,9 @@ typedef unsigned int (*uk_sched_assist_ap_func_t)
 #if CONFIG_UKPLAT_SMP_SYNC
 typedef bool (*uk_sched_cpu_runnable_func_t)
 		(struct uk_sched *s, unsigned int cpu);
+typedef int (*uk_sched_finish_migrate_func_t)
+		(struct uk_sched *s, struct uk_thread *t,
+		 unsigned int from_cpu, unsigned int to_cpu);
 #endif
 
 typedef int   (*uk_sched_start_t)(struct uk_sched *s, struct uk_thread *main);
@@ -229,6 +232,7 @@ struct uk_sched {
 	uk_sched_assist_ap_func_t       assist_ap;
 #if CONFIG_UKPLAT_SMP_SYNC
 	uk_sched_cpu_runnable_func_t    cpu_runnable;
+	uk_sched_finish_migrate_func_t  finish_migrate;
 #endif
 
 	uk_sched_start_t sched_start;
@@ -278,6 +282,19 @@ static inline bool uk_sched_cpu_has_runnable(struct uk_sched *s,
 					     unsigned int cpu)
 {
 	return !s || !s->cpu_runnable || s->cpu_runnable(s, cpu);
+}
+
+#define UK_SCHED_MIGRATE_EXEC_FLAG	0x8000U
+
+void uk_sched_migrate_self(unsigned int target_cpu);
+void uk_sched_migrate_self_exec(unsigned int target_cpu);
+int uk_sched_stage_migrate(struct uk_thread *prev, unsigned int from_cpu,
+			   unsigned int to_cpu, bool reset_exec);
+void uk_sched_post_switch(__u32 *prev_oncpu);
+#else
+static inline void uk_sched_migrate_self(unsigned int target_cpu __unused) {}
+static inline void uk_sched_migrate_self_exec(unsigned int target_cpu __unused)
+{
 }
 #endif
 

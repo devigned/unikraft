@@ -78,6 +78,7 @@ const void *uk_process_mmap_owner(void);
 struct uk_thread;
 __u64 uk_process_mmap_owner_cpumask(const void *owner);
 void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
+void uk_process_reset_thread_cpumask(struct uk_thread *t, unsigned int cpu);
 #endif
 #endif
 

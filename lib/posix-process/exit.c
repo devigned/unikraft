@@ -115,26 +115,28 @@ static int exit_disposition(struct posix_process *parent, __u64 *exit_signal)
 
 void pprocess_wake_waiters(struct posix_process *pprocess)
 {
-	pid_t tid = 1;
+	__u64 last_seq = 0;
 
-	while (tid < TIDMAP_SIZE) {
-		struct posix_thread *pt = NULL;
+	for (;;) {
+		struct posix_thread *iter, *pt = NULL;
 		unsigned long flags = uk_smp_lock(&tid_lock);
 
-		while (tid < TIDMAP_SIZE) {
-			pt = tid2pthread(tid++);
-			if (pt && pt->process == pprocess &&
-			    pt->state == POSIX_THREAD_BLOCKED_WAIT) {
+		uk_list_for_each_entry(iter, &pprocess->threads,
+				       thread_list_entry) {
+			if (iter->seq <= last_seq)
+				continue;
+			last_seq = iter->seq;
+			if (iter->state == POSIX_THREAD_BLOCKED_WAIT) {
+				pt = iter;
 				pthread_get(pt);
 				break;
 			}
-			pt = NULL;
 		}
 		uk_smp_unlock(&tid_lock, flags);
-		if (pt) {
-			uk_semaphore_up(&pt->wait_semaphore);
-			pthread_put(pt);
-		}
+		if (!pt)
+			break;
+		uk_semaphore_up(&pt->wait_semaphore);
+		pthread_put(pt);
 	}
 }
 
@@ -294,7 +296,24 @@ void pprocess_exit_pthread(struct posix_thread *pthread,
 		pprocess_exit(pprocess, POSIX_PROCESS_EXITED, exit_status);
 }
 
-/* Never keep an iterator or the registry lock across a yield. A
+static bool pprocess_peer_gone(struct posix_process *p,
+			       struct uk_thread *other)
+{
+	struct posix_thread *pt;
+	unsigned long flags = uk_smp_lock(&tid_lock);
+	bool found = false;
+
+	uk_list_for_each_entry(pt, &p->threads, thread_list_entry) {
+		if (pt->thread == other) {
+			found = true;
+			break;
+		}
+	}
+	uk_smp_unlock(&tid_lock, flags);
+	return !found;
+}
+
+/* Never keep an iterator or the registry lock across a wait. A
  * thread already leaving on its own runs its own termination table.
  */
 void pprocess_stop_peers(struct posix_process *p)
@@ -318,8 +337,15 @@ void pprocess_stop_peers(struct posix_process *p)
 			return;
 		if (__atomic_load_n(&other->sched, __ATOMIC_ACQUIRE))
 			uk_sched_thread_terminate(other);
+		if (!pprocess_peer_gone(p, other)) {
+			if (!uk_lcpu_irqs_disabled())
+				uk_waitq_wait_event(&p->peer_waitq,
+						    pprocess_peer_gone(p,
+								       other));
+			else
+				uk_arch_spinwait();
+		}
 		uk_thread_put(other);
-		uk_sched_yield();
 	}
 }
 

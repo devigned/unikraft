@@ -52,6 +52,19 @@ void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu)
 		owner_note_cpu(__atomic_load_n(&pt->process->mmap_owner,
 					       __ATOMIC_ACQUIRE), cpu);
 }
+
+void uk_process_reset_thread_cpumask(struct uk_thread *t, unsigned int cpu)
+{
+	struct posix_thread *pt = uk_pthread_of(t);
+	struct process_mmap_owner *owner;
+
+	if (!pt || !pt->process || cpu >= 64)
+		return;
+	owner = __atomic_load_n(&pt->process->mmap_owner, __ATOMIC_ACQUIRE);
+	if (owner && uk_refcount_read(&owner->references) == 1)
+		__atomic_store_n(&owner->cpumask, 1ULL << cpu,
+				 __ATOMIC_SEQ_CST);
+}
 #endif
 
 static struct process_mmap_owner *owner_new(void)

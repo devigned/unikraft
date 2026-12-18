@@ -56,4 +56,8 @@ uk_sched_list_lock
 uk_sched_cpu_parked
 uk_sched_cpu_is_ready
 uk_sched_migrate_thread_cpu
+uk_sched_migrate_self
+uk_sched_migrate_self_exec
+uk_sched_stage_migrate
+uk_sched_post_switch
 uk_sched_quiesce_count

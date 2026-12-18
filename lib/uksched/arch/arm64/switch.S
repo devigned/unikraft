@@ -42,7 +42,19 @@ ENTRY(uk_sched_ctx_switch_release)
 
 	ldp	x30, x3, [x1]
 	mov	sp, x3
-	stlr	wzr, [x2]
+1:	ldxr	w4, [x2]
+	cmp	w4, #1
+	b.ne	.Lslow_oncpu
+	stlxr	w5, wzr, [x2]
+	cbnz	w5, 1b
+	br	x30
+
+.Lslow_oncpu:
+	clrex
+	str	x30, [sp, #-16]!
+	mov	x0, x2
+	bl	uk_sched_post_switch
+	ldr	x30, [sp], #16
 	br	x30
 
 .Lresume:

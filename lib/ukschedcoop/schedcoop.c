@@ -102,6 +102,25 @@ static bool schedcoop_cpu_runnable(struct uk_sched *s, unsigned int cpu)
 }
 
 /*
+ * Complete a staged self-migration from @from_cpu to @to_cpu after @t has
+ * switched off its stack.  Caller holds both uk_sched_cpu_lock(lo) and (hi).
+ */
+static int schedcoop_finish_migrate(struct uk_sched *s, struct uk_thread *t,
+				    unsigned int from_cpu, unsigned int to_cpu)
+{
+	struct schedcoop *c = uksched2schedcoop(s);
+	struct schedcoop_cpu *qt = schedcoop_cpu(c, to_cpu);
+
+	if (uk_thread_is_stopped(t) || uk_thread_is_exited(t))
+		return 0;
+	uk_sched_migrate_thread_cpu(t, from_cpu, to_cpu);
+	if (!uk_thread_is_runnable(t))
+		return 0;
+	schedcoop_rq_add(qt, t);
+	return __atomic_load_n(&uk_sched_cpu_parked[to_cpu], __ATOMIC_SEQ_CST);
+}
+
+/*
  * With @cpu locked: if @cpu has at least one unpinned thread waiting
  * behind another runnable/running thread, pick at most one parked AP to
  * kick outside the lock so it wakes and steals the backlog.
@@ -188,6 +207,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 	struct uk_thread *prev, *next;
 	__snsec now, min_wakeup_time;
 	unsigned int assist = 0;
+	unsigned int mig_raw = 0;
 	unsigned long flags;
 	int keep;
 
@@ -207,9 +227,24 @@ static void schedcoop_schedule(struct uk_sched *s)
 	 */
 	min_wakeup_time = schedcoop_wake_expired(c, q, now);
 
-	/* A stopped thread is being ended from another CPU: never again */
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (prev != q->idle && prev->migrate_to) {
+		unsigned int tgt;
+
+		mig_raw = prev->migrate_to;
+		prev->migrate_to = 0;
+		tgt = (mig_raw & ~UK_SCHED_MIGRATE_EXEC_FLAG) - 1;
+		if (tgt >= UK_SCHED_NCPU || tgt == cpu ||
+		    !uk_sched_cpu_is_ready(tgt) ||
+		    !uk_thread_is_runnable(prev) ||
+		    uk_thread_is_stopped(prev))
+			mig_raw = 0;
+	}
+#endif
+
+	/* A stopped or self-migrating thread is not re-queued on @cpu */
 	keep = prev != q->idle && uk_thread_is_runnable(prev) &&
-	       !uk_thread_is_stopped(prev);
+	       !uk_thread_is_stopped(prev) && !mig_raw;
 
 	next = UK_TAILQ_FIRST(&q->run_queue);
 	if (next) {
@@ -246,7 +281,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 									 now);
 				keep = prev != q->idle &&
 				       uk_thread_is_runnable(prev) &&
-				       !uk_thread_is_stopped(prev);
+				       !uk_thread_is_stopped(prev) && !mig_raw;
 				next = UK_TAILQ_FIRST(&q->run_queue);
 				if (next) {
 					UK_ASSERT(next != prev);
@@ -302,6 +337,15 @@ static void schedcoop_schedule(struct uk_sched *s)
 				if (next != q->idle)
 					q->dispatch_seq++;
 				if (next != prev) {
+					if (mig_raw &&
+					    uk_thread_is_runnable(prev) &&
+					    !uk_thread_is_stopped(prev))
+						uk_sched_stage_migrate(
+							prev, cpu,
+							(mig_raw &
+							 ~UK_SCHED_MIGRATE_EXEC_FLAG) - 1,
+							!!(mig_raw &
+							   UK_SCHED_MIGRATE_EXEC_FLAG));
 					if (next != q->idle)
 						schedcoop_note_cpu(next, cpu);
 					uk_pcpuvar_current_set(
@@ -343,6 +387,12 @@ static void schedcoop_schedule(struct uk_sched *s)
 	 */
 	if (next != prev) {
 #if CONFIG_UKPLAT_SMP_SYNC
+		if (mig_raw && uk_thread_is_runnable(prev) &&
+		    !uk_thread_is_stopped(prev))
+			uk_sched_stage_migrate(
+				prev, cpu,
+				(mig_raw & ~UK_SCHED_MIGRATE_EXEC_FLAG) - 1,
+				!!(mig_raw & UK_SCHED_MIGRATE_EXEC_FLAG));
 		if (next != q->idle)
 			schedcoop_note_cpu(next, cpu);
 #endif
@@ -874,6 +924,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 	c->sched.cpu_load = schedcoop_cpu_load;
 	c->sched.assist_ap = schedcoop_assist_ap;
 	c->sched.cpu_runnable = schedcoop_cpu_runnable;
+	c->sched.finish_migrate = schedcoop_finish_migrate;
 #endif
 
 	/* Add idle thread to the scheduler's thread list */

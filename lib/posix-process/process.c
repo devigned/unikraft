@@ -48,6 +48,9 @@ static unsigned long tid_map[UK_BITS_TO_LONGS(TIDMAP_SIZE)] = { [0] = 0x01UL };
 
 /* Process Table */
 struct posix_process *pid_process[TIDMAP_SIZE];
+UK_LIST_HEAD(pprocess_all_list);
+static __u64 pthread_next_seq;
+static __u64 pprocess_next_seq;
 
 /**
  * Thread-local posix_thread reference
@@ -237,6 +240,7 @@ struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 	tid_thread[tid] = pthread;
 
 	/* Add to parent's list of threads */
+	pthread->seq = ++pthread_next_seq;
 	uk_list_add_tail(&pthread->thread_list_entry, &pprocess->threads);
 	uk_smp_unlock(&tid_lock, flags);
 
@@ -258,6 +262,7 @@ err_out:
  */
 bool pprocess_release_pthread(struct posix_thread *pthread)
 {
+	struct posix_process *p;
 	struct posix_thread **slot;
 	unsigned long flags;
 	bool last;
@@ -265,11 +270,12 @@ bool pprocess_release_pthread(struct posix_thread *pthread)
 	UK_ASSERT(pthread);
 	UK_ASSERT(pthread->_a);
 	UK_ASSERT(pthread->process);
+	p = pthread->process;
 	slot = uk_pthread_slot(pthread->thread);
 	UK_ASSERT(slot);
 
 	uk_pr_debug("pid %d: Release tid %d\n",
-		    pthread->process->pid, pthread->tid);
+		    p->pid, pthread->tid);
 
 	flags = uk_smp_lock(&tid_lock);
 	__atomic_store_n(slot, NULL, __ATOMIC_RELEASE);
@@ -280,7 +286,9 @@ bool pprocess_release_pthread(struct posix_thread *pthread)
 	/* The threads it created outlive it: their parent is gone, not
 	 * this memory once freed (execve() and exit read their parent)
 	 */
-	for (pid_t tid = 1; tid < TIDMAP_SIZE; tid++) {
+	for (unsigned long tid = uk_find_next_bit(tid_map, TIDMAP_SIZE, 1);
+	     tid < TIDMAP_SIZE;
+	     tid = uk_find_next_bit(tid_map, TIDMAP_SIZE, tid + 1)) {
 		if (tid_thread[tid] && tid_thread[tid]->parent == pthread)
 			tid_thread[tid]->parent = NULL;
 	}
@@ -288,10 +296,10 @@ bool pprocess_release_pthread(struct posix_thread *pthread)
 	/* release TID */
 	release_tid(pthread->tid);
 	tid_thread[pthread->tid] = NULL;
-	last = !pthread->process->exiting &&
-		uk_list_empty(&pthread->process->threads);
+	last = !p->exiting && uk_list_empty(&p->threads);
 	uk_smp_unlock(&tid_lock, flags);
 
+	uk_waitq_wake_up(&p->peer_waitq);
 	pthread_put(pthread);
 	return last;
 }
@@ -372,6 +380,7 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	pprocess->refs = 1;
 	UK_INIT_LIST_HEAD(&pprocess->threads);
 	UK_INIT_LIST_HEAD(&pprocess->children);
+	UK_INIT_LIST_HEAD(&pprocess->all_list_entry);
 
 	pprocess->state = POSIX_PROCESS_RUNNING;
 
@@ -394,6 +403,7 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 
 	uk_semaphore_init(&pprocess->exit_semaphore, 0);
 	uk_waitq_init(&pprocess->vfork_waitq);
+	uk_waitq_init(&pprocess->peer_waitq);
 
 	/* Check if we have a pthread structure already for this thread
 	 * or if we need to allocate one
@@ -420,12 +430,14 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 		(*pthread)->process = pprocess;
 		pprocess_get(pprocess);
 		pprocess->pid = (*pthread)->tid;
+		(*pthread)->seq = ++pthread_next_seq;
 		uk_list_add_tail(&(*pthread)->thread_list_entry,
 				 &pprocess->threads);
 
 		/* Update parent */
 		(*pthread)->parent = parent_pthread;
 		uk_smp_unlock(&tid_lock, flags);
+		uk_waitq_wake_up(&orig_pprocess->peer_waitq);
 		pprocess_put(orig_pprocess);
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 		/* Reset signal state of this thread */
@@ -461,7 +473,9 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 		pprocess->pgid = pprocess->pid;
 		pprocess->sid = pprocess->pid;
 	}
+	pprocess->seq = ++pprocess_next_seq;
 	pid_process[pprocess->pid] = pprocess;
+	uk_list_add_tail(&pprocess->all_list_entry, &pprocess_all_list);
 	uk_smp_unlock(&tid_lock, flags);
 
 	uk_pr_debug("Process PID %d created (parent PID: %d)\n",
@@ -653,6 +667,7 @@ void pprocess_unlink_locked(struct posix_process *pprocess)
 		uk_list_del(&pprocess->child_list_entry);
 		pprocess->parent = NULL;
 	}
+	uk_list_del_init(&pprocess->all_list_entry);
 	pid_process[pprocess->pid] = NULL;
 }
 

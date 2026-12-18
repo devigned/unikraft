@@ -63,8 +63,17 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 		uk_free(this_thread->_mem.stack_a, stack_old);
 	pprocess_end_exec(pthread->process);
 #if CONFIG_UKPLAT_SMP_SYNC
-	if (from_vfork && ukplat_smp_count() > 1 && !uk_lcpu_irqs_disabled())
-		uk_sched_yield();
+	if (from_vfork && ukplat_smp_count() > 1 && !uk_lcpu_irqs_disabled()) {
+		unsigned int me = uk_sched_cpu_idx();
+		unsigned int target = uk_sched_cpu_next();
+
+		if (target == me)
+			target = (me + 1) % ukplat_smp_count();
+		if (target != me && uk_sched_cpu_is_ready(target))
+			uk_sched_migrate_self_exec(target);
+		else
+			uk_sched_yield();
+	}
 #endif
 
 	uk_pr_debug("Switching context\n");

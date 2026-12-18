@@ -154,19 +154,19 @@ struct uk_signal *pprocess_signal_next_pending_t(struct posix_thread *pthread)
 	return NULL;
 }
 
-static struct posix_thread *next_thread(struct posix_process *p, pid_t *tid)
+static struct posix_thread *next_thread(struct posix_process *p, __u64 *seq)
 {
 	unsigned long flags = uk_smp_lock(&tid_lock);
-	struct posix_thread *pt = NULL;
+	struct posix_thread *iter, *pt = NULL;
 
-	while (*tid < TIDMAP_SIZE) {
-		pt = tid2pthread((*tid)++);
-		if (pt && pt->process == p) {
-			pthread_get(pt);
-			uk_thread_get(pt->thread);
-			break;
-		}
-		pt = NULL;
+	uk_list_for_each_entry(iter, &p->threads, thread_list_entry) {
+		if (iter->seq <= *seq)
+			continue;
+		*seq = iter->seq;
+		pt = iter;
+		pthread_get(pt);
+		uk_thread_get(pt->thread);
+		break;
 	}
 	uk_smp_unlock(&tid_lock, flags);
 	return pt;
@@ -181,7 +181,7 @@ static void put_thread(struct posix_thread *pt)
 void pprocess_signal_clear_pending(struct posix_process *proc, int signum)
 {
 	struct posix_thread *thread;
-	pid_t tid = 1;
+	__u64 seq = 0;
 	struct uk_signal *sig;
 
 	if (IS_PENDING(proc->signal->sigqueue, signum)) {
@@ -189,7 +189,7 @@ void pprocess_signal_clear_pending(struct posix_process *proc, int signum)
 			uk_signal_free(proc->_a, sig);
 	}
 
-	while ((thread = next_thread(proc, &tid))) {
+	while ((thread = next_thread(proc, &seq))) {
 		while ((sig = pprocess_signal_dequeue(proc, thread, signum)))
 			uk_signal_free(proc->_a, sig);
 		put_thread(thread);
@@ -403,7 +403,7 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	struct posix_thread *thread;
 	struct uk_signal *sig;
 	bool taken = false;
-	pid_t tid = 1;
+	__u64 seq = 0;
 	int rc;
 
 	/* A standard signal pending already stands for this one (see
@@ -443,7 +443,7 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	/* Wake up any threads that may be paused, in sigsuspend() or pause(),
 	 * whoever sent the signal: a SIGCHLD from an exiting child included.
 	 */
-	while ((thread = next_thread(proc, &tid))) {
+	while ((thread = next_thread(proc, &seq))) {
 		if (pthread_signal_wakes(proc, thread, signum)) {
 			uk_semaphore_up(&thread->signal->deliver_semaphore);
 			taken = true;
@@ -461,8 +461,8 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	 */
 	if (taken || !pprocess_signal_is_caught(proc, signum))
 		return 0;
-	tid = 1;
-	while ((thread = next_thread(proc, &tid))) {
+	seq = 0;
+	while ((thread = next_thread(proc, &seq))) {
 		if (thread->tid == proc->pid) {
 			bool main_took = pthread_signal_takes(proc, thread,
 							      signum);
@@ -474,8 +474,8 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 		}
 		put_thread(thread);
 	}
-	tid = 1;
-	while ((thread = next_thread(proc, &tid))) {
+	seq = 0;
+	while ((thread = next_thread(proc, &seq))) {
 		bool peer_took = thread->tid != proc->pid &&
 				 pthread_signal_takes(proc, thread, signum);
 
@@ -532,9 +532,9 @@ void pprocess_signal_interrupt(struct posix_process *pproc)
 {
 	struct posix_thread *thread;
 	struct uk_thread *t;
-	pid_t tid = 1;
+	__u64 seq = 0;
 
-	while ((thread = next_thread(pproc, &tid))) {
+	while ((thread = next_thread(pproc, &seq))) {
 		t = thread->thread;
 		if (!t || t == uk_thread_current() || uk_thread_is_exited(t))
 			goto next;
@@ -687,24 +687,36 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 		pgid = -pid;
 
 	if (pgid || pid == -1) {
-		for (pid_t id = 1; id < TIDMAP_SIZE; id++) {
+		__u64 last_seq = 0;
+
+		for (;;) {
+			struct posix_process *iter;
+
+			pproc = NULL;
 			flags = uk_smp_lock(&tid_lock);
-			pproc = pid2pprocess(id);
-			if (!pproc || !signal_check_perm(pproc) ||
-			    (pgid ? pproc->pgid != pgid
-				 : (pproc->pid == UK_PID_INIT ||
-				    pproc == this_process))) {
-				uk_smp_unlock(&tid_lock, flags);
-				continue;
+			uk_pprocess_foreach(iter) {
+				if (iter->seq <= last_seq)
+					continue;
+				last_seq = iter->seq;
+				if (!signal_check_perm(iter) ||
+				    (pgid ? iter->pgid != pgid
+					  : (iter->pid == UK_PID_INIT ||
+					     iter == this_process)))
+					continue;
+				found = true;
+				/* As on Linux, a zombie counts but takes
+				 * nothing
+				 */
+				if (!signum ||
+				    iter->state != POSIX_PROCESS_RUNNING)
+					continue;
+				pproc = iter;
+				pprocess_get(pproc);
+				break;
 			}
-			found = true;
-			/* As on Linux, a zombie counts but takes nothing */
-			if (!signum || pproc->state != POSIX_PROCESS_RUNNING) {
-				uk_smp_unlock(&tid_lock, flags);
-				continue;
-			}
-			pprocess_get(pproc);
 			uk_smp_unlock(&tid_lock, flags);
+			if (!pproc)
+				break;
 			/* One that refuses (a full queue of realtime signals)
 			 * spares none of the rest, as on Linux: the send
 			 * succeeds if any member took it.

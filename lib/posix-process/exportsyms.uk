@@ -37,6 +37,7 @@ uk_sys_getpid
 uk_process_mmap_owner
 uk_process_mmap_owner_cpumask
 uk_process_note_thread_cpu
+uk_process_reset_thread_cpumask
 getpid
 uk_sys_getppid
 getppid
