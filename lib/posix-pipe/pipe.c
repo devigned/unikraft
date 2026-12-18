@@ -11,6 +11,7 @@
 #include <uk/atomic.h>
 #include <uk/alloc.h>
 #include <uk/essentials.h>
+#include <uk/spinlock.h>
 #include <uk/file/nops.h>
 #include <uk/file/iovutil.h>
 #include <uk/posix-fd.h>
@@ -56,7 +57,8 @@ struct pipe_msg {
 };
 
 struct pipe_node {
-	struct pipe_msg *volatile head;
+	struct uk_spinlock lock;
+	struct pipe_msg *head;
 	struct pipe_msg *tail;
 	struct pipe_msg *free;
 	unsigned int flags;
@@ -115,11 +117,10 @@ static ssize_t pipe_read(const struct uk_file *f,
 			 const struct iovec *iov, size_t iovcnt,
 			 size_t off, long flags __unused)
 {
-	size_t toread;
+	size_t toread, canread, avail;
 	struct pipe_node *d;
 	struct pipe_msg *m;
-	struct pipe_msg *prev;
-	size_t canread;
+	uk_pollevent notify_set = 0, changed = 0, prev_ev;
 	pipeidx start;
 
 	UK_ASSERT(f->vol == PIPE_VOLID);
@@ -133,72 +134,61 @@ static ssize_t pipe_read(const struct uk_file *f,
 		return 0;
 
 	d = (struct pipe_node *)f->node;
+	uk_spin_lock(&d->lock);
 	m = d->head;
-	for (;;) {
-		if (!m) {
-			uk_file_event_clear(f, UKFD_POLLIN);
-			if (d->flags & PIPE_HUP)
-				return 0;
-			else
-				return -EAGAIN;
+	if (!m) {
+		ssize_t ret = (d->flags & PIPE_HUP) ? 0 : -EAGAIN;
+
+		if (!(d->flags & PIPE_HUP)) {
+			prev_ev = uk_and(&f->state->pollq.events,
+					 ~UKFD_POLLIN);
+			if (prev_ev & UKFD_POLLIN)
+				changed = UKFD_POLLIN;
 		}
-
-		if (m->next != m) { /* Packet msg */
-			if (!uk_compare_exchange_n(&d->head, &m, m->next))
-				continue;
-			if (!m->next) {
-				d->tail = NULL;
-				uk_file_event_clear(f, UKFD_POLLIN);
-			}
-
-			start = m->start;
-			canread = MIN(PIPE_USED(start, m->end), toread);
-			UK_ASSERT(canread); /* 0-length packets not allowed */
-			prev = uk_exchange_n(&d->free, m);
-			m->next = prev;
-		} else { /* Stream msg; always last in queue */
-			size_t avail;
-
-			start = m->start;
-			if (start == PIPE_SIZE) {
-				m = d->head;
-				continue;
-			}
-			avail = PIPE_USED(start, m->end);
-			canread = MIN(avail, toread);
-			UK_ASSERT(canread);
-
-			if (canread == avail) {
-				if (!uk_compare_exchange_n(&d->head, &m, NULL))
-					continue;
-				while (!uk_compare_exchange_n(&m->start,
-							      &start,
-							      PIPE_SIZE));
-				uk_file_event_clear(f, UKFD_POLLIN);
-
-				canread = MIN(PIPE_USED(start, m->end), toread);
-
-				d->tail = NULL;
-				prev = uk_exchange_n(&d->free, m);
-				m->next = prev;
-			} else {
-				pipeidx lim = PIPE_IDX(start + canread);
-
-				UK_ASSERT(lim != start);
-				if (!uk_compare_exchange_n(&m->start,
-							   &start, lim)) {
-					m = d->head;
-					continue;
-				}
-			}
-		}
-		break;
+		uk_spin_unlock(&d->lock);
+		if (changed)
+			uk_pollq_sync_events(&f->state->pollq, 0, changed);
+		return ret;
 	}
-	UK_ASSERT(canread);
-	pipebuf_iovread(d->buf, start, canread, iov, iovcnt);
-	uk_file_event_set(f, UKFD_POLLOUT);
 
-	return canread;
+	start = m->start;
+	avail = PIPE_USED(start, m->end);
+	canread = MIN(avail, toread);
+	UK_ASSERT(canread);
+
+	pipebuf_iovread(d->buf, start, canread, iov, iovcnt);
+
+	if (m->next != m) { /* Packet msg */
+		d->head = m->next;
+		if (!d->head)
+			d->tail = NULL;
+		m->next = d->free;
+		d->free = m;
+	} else if (canread == avail) { /* Stream msg fully drained */
+		d->head = NULL;
+		d->tail = NULL;
+		m->next = d->free;
+		d->free = m;
+	} else {
+		m->start = PIPE_IDX(start + canread);
+	}
+
+	if (!d->head && !(d->flags & PIPE_HUP)) {
+		prev_ev = uk_and(&f->state->pollq.events, ~UKFD_POLLIN);
+		if (prev_ev & UKFD_POLLIN)
+			changed |= UKFD_POLLIN;
+	}
+	prev_ev = uk_or(&f->state->pollq.events, UKFD_POLLOUT);
+	if (!(prev_ev & UKFD_POLLOUT)) {
+		notify_set = UKFD_POLLOUT;
+		changed |= UKFD_POLLOUT;
+	}
+	uk_spin_unlock(&d->lock);
+
+	if (notify_set || changed)
+		uk_pollq_sync_events(&f->state->pollq, notify_set, changed);
+
+	return (ssize_t)canread;
 }
 
 static ssize_t pipe_write(const struct uk_file *f,
@@ -207,11 +197,9 @@ static ssize_t pipe_write(const struct uk_file *f,
 {
 	struct pipe_node *d;
 	struct pipe_msg *tail;
-	size_t towrite;
-	size_t canwrite;
-	size_t capacity;
-	pipeidx whead;
-	pipeidx wend;
+	size_t towrite, canwrite, capacity;
+	uk_pollevent notify_set = 0, changed = 0, prev_ev;
+	pipeidx whead, wend;
 	int empty = 0;
 
 	UK_ASSERT(f->vol == PIPE_VOLID);
@@ -220,13 +208,18 @@ static ssize_t pipe_write(const struct uk_file *f,
 	if (unlikely(!iov))
 		return -EFAULT;
 
-	d = (struct pipe_node *)f->node;
-	if (unlikely(d->flags & PIPE_HUP))
-		return -EPIPE;
-
 	towrite = uk_iov_len(iov, iovcnt);
-	if (unlikely(!towrite))
+
+	d = (struct pipe_node *)f->node;
+	uk_spin_lock(&d->lock);
+	if (unlikely(d->flags & PIPE_HUP)) {
+		uk_spin_unlock(&d->lock);
+		return -EPIPE;
+	}
+	if (unlikely(!towrite)) {
+		uk_spin_unlock(&d->lock);
 		return 0;
+	}
 
 	tail = d->tail;
 	if (!tail || tail->next != tail) { /* Empty or last msg is packet */
@@ -245,17 +238,15 @@ static ssize_t pipe_write(const struct uk_file *f,
 		}
 		capacity = PIPE_SPACE(whead, wend);
 		canwrite = MIN(capacity, towrite);
-		if (!canwrite)
-			goto out_full;
-		wend = PIPE_IDX(whead + canwrite);
-
 		m = d->free;
-		if (!m)
+		if (!canwrite || !m)
 			goto out_full;
-		d->free = m->next;
 
+		pipebuf_iovwrite(d->buf, whead, canwrite, iov, iovcnt);
+
+		d->free = m->next;
 		m->start = whead;
-		m->end = wend;
+		m->end = PIPE_IDX(whead + canwrite);
 		m->next = (flags & O_DIRECT) ? NULL : m;
 
 		d->tail = m;
@@ -271,18 +262,35 @@ static ssize_t pipe_write(const struct uk_file *f,
 		canwrite = MIN(towrite, capacity);
 		if (!canwrite)
 			goto out_full;
+
+		pipebuf_iovwrite(d->buf, whead, canwrite, iov, iovcnt);
 		tail->end = PIPE_IDX(whead + canwrite);
 	}
+
 	UK_ASSERT(canwrite);
-	pipebuf_iovwrite(d->buf, whead, canwrite, iov, iovcnt);
-	if (canwrite == capacity)
-		uk_file_event_clear(f, UKFD_POLLOUT);
-	if (empty)
-		uk_file_event_set(f, UKFD_POLLIN);
-	return canwrite;
+	if (canwrite == capacity || ((flags & O_DIRECT) && !d->free)) {
+		prev_ev = uk_and(&f->state->pollq.events, ~UKFD_POLLOUT);
+		if (prev_ev & UKFD_POLLOUT)
+			changed |= UKFD_POLLOUT;
+	}
+	prev_ev = uk_or(&f->state->pollq.events, UKFD_POLLIN);
+	if (empty || !(prev_ev & UKFD_POLLIN)) {
+		notify_set = UKFD_POLLIN;
+		changed |= UKFD_POLLIN;
+	}
+	uk_spin_unlock(&d->lock);
+
+	if (notify_set || changed)
+		uk_pollq_sync_events(&f->state->pollq, notify_set, changed);
+	return (ssize_t)canwrite;
 
 out_full:
-	uk_file_event_clear(f, UKFD_POLLOUT);
+	prev_ev = uk_and(&f->state->pollq.events, ~UKFD_POLLOUT);
+	if (prev_ev & UKFD_POLLOUT)
+		changed = UKFD_POLLOUT;
+	uk_spin_unlock(&d->lock);
+	if (changed)
+		uk_pollq_sync_events(&f->state->pollq, 0, changed);
 	return -EAGAIN;
 }
 
@@ -323,11 +331,14 @@ static void pipe_release(const struct uk_file *f, int what)
 	UK_ASSERT(f->vol == PIPE_VOLID);
 	d = (struct pipe_node *)f->node;
 	if (what & UK_FILE_RELEASE_RES) {
-		/* Atomically set the HUP flag */
-		uk_or(&d->flags, PIPE_HUP);
-		/* If was already set, we can free node */
-		/* Update w/ EPOLL(HUP|IN) for read & EPOLLERR for write */
-		uk_file_event_set(f, EPOLLHUP|EPOLLIN|EPOLLERR);
+		uk_spin_lock(&d->lock);
+		(void)uk_or(&d->flags, PIPE_HUP);
+		(void)uk_or(&f->state->pollq.events,
+			    EPOLLHUP | EPOLLIN | EPOLLERR);
+		uk_spin_unlock(&d->lock);
+		uk_pollq_sync_events(&f->state->pollq,
+				     EPOLLHUP | EPOLLIN | EPOLLERR,
+				     EPOLLHUP | EPOLLIN | EPOLLERR);
 	}
 	if (what & UK_FILE_RELEASE_OBJ) {
 		/* Atomically set the FIN flag */
@@ -357,6 +368,7 @@ int uk_pipefile_create(struct uk_file *pipes[2])
 
 	al->alloc = a;
 
+	uk_spin_init(&al->node.lock);
 	al->node.head = NULL;
 	al->node.tail = NULL;
 	al->node.flags = 0;
@@ -414,7 +426,7 @@ int uk_sys_pipe(int pipefd[2], int flags)
 	if (unlikely(r))
 		return r;
 
-	oflags = (flags & _OPEN_FLAGS) | UKFD_O_NOSEEK;
+	oflags = (flags & _OPEN_FLAGS) | UKFD_O_NOSEEK | UKFD_O_NOIOLOCK;
 	r = uk_fdtab_open_named(pipes[0], O_RDONLY | oflags,
 				PIPE_R_FNAME, PIPE_R_FNAME_LEN);
 	if (unlikely(r < 0))

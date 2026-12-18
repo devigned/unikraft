@@ -512,6 +512,9 @@ uk_pollevent uk_pollq_clear(struct uk_pollq *q, uk_pollevent clr);
  */
 uk_pollevent uk_pollq_assign_n(struct uk_pollq *q, uk_pollevent val, int one);
 
+void uk_pollq_sync_events(struct uk_pollq *q, uk_pollevent notify_set,
+			  uk_pollevent changed);
+
 #define uk_pollq_set(q, s) uk_pollq_set_n(q, s, 0)
 
 #define uk_pollq_assign(q, s) uk_pollq_assign_n(q, s, 0)
