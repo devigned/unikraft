@@ -102,6 +102,8 @@ void ukplat_smp_poll(void)
 {
 }
 
+#define SMP_TLBI_MAX_PAGES	64UL
+
 void ukplat_smp_sync(void)
 {
 	__asm__ __volatile__("dsb ish\n\t"
@@ -109,6 +111,47 @@ void ukplat_smp_sync(void)
 			     "dsb ish\n\t"
 			     "isb"
 			     ::: "memory");
+}
+
+void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
+			   unsigned long nr_pages, int full_flush)
+{
+	unsigned int me = ukplat_smp_idx();
+	int local_only = (me < 64) && ((cpumask & ~(1ULL << me)) == 0);
+
+	if (!full_flush && nr_pages > 0 && nr_pages <= SMP_TLBI_MAX_PAGES &&
+	    va_start != (__vaddr_t)-1) {
+		if (local_only) {
+			__asm__ __volatile__("dsb nshst" ::: "memory");
+			for (unsigned long i = 0; i < nr_pages; i++) {
+				__u64 pn = (va_start >> 12) + i;
+
+				__asm__ __volatile__("tlbi vaae1, %x0"
+						     :: "r"(pn) : "memory");
+			}
+			__asm__ __volatile__("dsb nsh\n\tisb" ::: "memory");
+		} else {
+			__asm__ __volatile__("dsb ishst" ::: "memory");
+			for (unsigned long i = 0; i < nr_pages; i++) {
+				__u64 pn = (va_start >> 12) + i;
+
+				__asm__ __volatile__("tlbi vaae1is, %x0"
+						     :: "r"(pn) : "memory");
+			}
+			__asm__ __volatile__("dsb ish\n\tisb" ::: "memory");
+		}
+		return;
+	}
+
+	if (local_only) {
+		__asm__ __volatile__("dsb nshst\n\t"
+				     "tlbi vmalle1\n\t"
+				     "dsb nsh\n\t"
+				     "isb"
+				     ::: "memory");
+	} else {
+		ukplat_smp_sync();
+	}
 }
 
 static void smp_send_ipi(unsigned int c, unsigned int vector)

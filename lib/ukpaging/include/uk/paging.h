@@ -316,6 +316,11 @@ struct uk_falloc;
 
 #define UK_PAGING_PT_DEFER_MAX		512
 
+struct uk_pagetable_defer {
+	__paddr_t paddr;
+	unsigned long frames;
+};
+
 struct uk_pagetable {
 	__vaddr_t pt_vbase;
 	__paddr_t pt_pbase;
@@ -336,13 +341,15 @@ struct uk_pagetable {
 		unsigned int depth;
 		unsigned long irqf;
 		int stale;		/* other TLBs may hold dropped PTEs */
+		int stale_all;		/* non-4K leaf or PT unlink */
 		const void *local_owner;
 		const void *stale_owner;
+		__u64 local_cpumask;
+		__u64 stale_cpumask;
+		__vaddr_t stale_va_min;
+		__vaddr_t stale_va_max;
 		unsigned int nr_defer;
-		struct {
-			__paddr_t paddr;
-			unsigned long frames;
-		} defer[UK_PAGING_PT_DEFER_MAX];
+		struct uk_pagetable_defer defer[UK_PAGING_PT_DEFER_MAX];
 	} sync;
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
 };
@@ -512,6 +519,9 @@ void uk_paging_pt_unlock(struct uk_pagetable *pt);
 void uk_paging_pt_flush(struct uk_pagetable *pt);
 const void *uk_paging_pt_scope_owner(struct uk_pagetable *pt,
 				     const void *owner);
+__u64 uk_paging_pt_scope_cpumask(struct uk_pagetable *pt, __u64 cpumask);
+unsigned long uk_paging_pt_reclaim_empty(struct uk_pagetable *pt,
+					  unsigned long max_pages);
 #else /* !CONFIG_UKPLAT_SMP_SYNC */
 static inline void uk_paging_pt_lock(struct uk_pagetable *pt __unused) {}
 static inline void uk_paging_pt_unlock(struct uk_pagetable *pt __unused) {}
@@ -521,6 +531,18 @@ uk_paging_pt_scope_owner(struct uk_pagetable *pt __unused,
 			 const void *owner __unused)
 {
 	return __NULL;
+}
+static inline __u64
+uk_paging_pt_scope_cpumask(struct uk_pagetable *pt __unused,
+			   __u64 cpumask __unused)
+{
+	return ~0ULL;
+}
+static inline unsigned long
+uk_paging_pt_reclaim_empty(struct uk_pagetable *pt __unused,
+			   unsigned long max_pages __unused)
+{
+	return 0;
 }
 #endif /* !CONFIG_UKPLAT_SMP_SYNC */
 

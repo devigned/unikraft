@@ -5,7 +5,12 @@
  */
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <errno.h>
+
+struct uk_vma;
+static bool vma_rb_augment(struct uk_vma *v);
+#define UK_RB_AUGMENT_CHECK(elm) vma_rb_augment(elm)
 
 #include "vmem.h"
 
@@ -54,6 +59,96 @@ static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len);
 static void vmem_vma_destroy(struct uk_vma *vma);
 static void vmem_vma_unlink_and_free(struct uk_vma *vma);
 
+UK_RB_HEAD(uk_vma_tree, uk_vma);
+UK_CTASSERT(__offsetof(struct uk_vma_tree, rbh_root) == 0);
+
+static inline struct uk_vma_tree *vmem_tree(struct uk_vas *vas)
+{
+	return (struct uk_vma_tree *)&vas->vma_tree_root;
+}
+
+static __vaddr_t vma_rb_key(struct uk_vma *v)
+{
+	return v->start;
+}
+
+static int vma_rb_cmp(__vaddr_t a, __vaddr_t b)
+{
+	return (a < b) ? -1 : (a > b) ? 1 : 0;
+}
+
+static bool vma_rb_augment(struct uk_vma *v)
+{
+	struct uk_vma *prev, *left, *right;
+	__vaddr_t gap_start;
+	__sz max_gap;
+
+	if (!v)
+		return false;
+	prev = (v->vma_list.prev == &v->vas->vma_list) ?
+		__NULL : uk_list_prev_entry(v, vma_list);
+	gap_start = prev ? prev->end : 0;
+	max_gap = (v->start > gap_start) ? (v->start - gap_start) : 0;
+
+	left = UK_RB_LEFT(v, rb_entry);
+	if (left && left->rb_max_gap > max_gap)
+		max_gap = left->rb_max_gap;
+	right = UK_RB_RIGHT(v, rb_entry);
+	if (right && right->rb_max_gap > max_gap)
+		max_gap = right->rb_max_gap;
+
+	if (v->rb_max_gap == max_gap)
+		return false;
+	v->rb_max_gap = max_gap;
+	return true;
+}
+
+UK_RB_KEY_GENERATE_STATIC(uk_vma_tree, uk_vma, rb_entry,
+			  vma_rb_cmp, vma_rb_key);
+
+static void vmem_vma_tree_link_after(struct uk_vas *vas,
+				     struct uk_vma *prev_vma,
+				     struct uk_vma *vma)
+{
+	struct uk_vma *next;
+
+	uk_list_add(&vma->vma_list,
+		    prev_vma ? &prev_vma->vma_list : &vas->vma_list);
+	if (vma->owner) {
+		struct uk_vma_owner *oh =
+			(struct uk_vma_owner *)DECONST(void *, vma->owner);
+
+		uk_list_add_tail(&vma->owner_list, &oh->vmas);
+	} else {
+		UK_INIT_LIST_HEAD(&vma->owner_list);
+	}
+
+	/* Force initial leaf augmentation walk up to ancestors */
+	vma->rb_max_gap = ~(__sz)0;
+	if (prev_vma)
+		UK_RB_INSERT_NEXT(uk_vma_tree, vmem_tree(vas), prev_vma, vma);
+	else
+		UK_RB_INSERT(uk_vma_tree, vmem_tree(vas), vma);
+
+	if (vma->vma_list.next != &vas->vma_list) {
+		next = uk_list_next_entry(vma, vma_list);
+		UK_RB_UPDATE_AUGMENT(next, rb_entry);
+	}
+}
+
+static void vmem_vma_tree_unlink(struct uk_vas *vas, struct uk_vma *vma)
+{
+	struct uk_vma *next = (vma->vma_list.next != &vas->vma_list) ?
+		uk_list_next_entry(vma, vma_list) : __NULL;
+
+	uk_list_del_init(&vma->vma_list);
+	if (!uk_list_empty(&vma->owner_list))
+		uk_list_del_init(&vma->owner_list);
+	UK_RB_REMOVE(uk_vma_tree, vmem_tree(vas), vma);
+	if (next)
+		UK_RB_UPDATE_AUGMENT(next, rb_entry);
+}
+
 struct uk_vas *uk_vas_get_active(void)
 {
 	return vmem_active_vas;
@@ -92,6 +187,7 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 	vas->flags = 0;
 
 	UK_INIT_LIST_HEAD(&vas->vma_list);
+	vas->vma_tree_root = __NULL;
 
 	return 0;
 }
@@ -111,16 +207,23 @@ void uk_vas_destroy(struct uk_vas *vas)
 	UK_LIST_HEAD(reap);
 
 	vmem_lock(vas);
+	vas->vma_tree_root = __NULL;
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
 		uk_list_del(&vma->vma_list);
+		if (!uk_list_empty(&vma->owner_list))
+			uk_list_del_init(&vma->owner_list);
 		uk_list_add_tail(&vma->vma_list, &reap);
 	}
 	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
 	vmem_vma_destroy_list(&reap);
 #else
+	vas->vma_tree_root = __NULL;
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
 		vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
-		vmem_vma_unlink_and_free(vma);
+		if (!uk_list_empty(&vma->owner_list))
+			uk_list_del_init(&vma->owner_list);
+		uk_list_del_init(&vma->vma_list);
+		vmem_vma_destroy(vma);
 	}
 #endif
 
@@ -145,25 +248,32 @@ static void vmem_vma_unlink_and_free(struct uk_vma *vma)
 	UK_ASSERT(vma);
 	UK_ASSERT(!uk_list_empty(&vma->vma_list));
 
-	uk_list_del(&vma->vma_list);
+	vmem_vma_tree_unlink(vma->vas, vma);
 	vmem_vma_destroy(vma);
 }
 
 static struct uk_vma *vmem_vma_find(struct uk_vas *vas, __vaddr_t vaddr,
 				    __sz len)
 {
-	struct uk_vma *vma;
+	struct uk_vma *n, *cand = __NULL;
 	__vaddr_t vstart = vaddr;
 	__vaddr_t vend = vaddr + MAX(len, (__sz)1);
 
 	UK_ASSERT(vas);
 	UK_ASSERT(vaddr <= __VADDR_MAX - len);
 
-	uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
-		if ((vend > vma->start) && (vstart < vma->end))
-			return vma;
+	n = vas->vma_tree_root;
+	while (n) {
+		if (n->end > vstart) {
+			cand = n;
+			n = UK_RB_LEFT(n, rb_entry);
+		} else {
+			n = UK_RB_RIGHT(n, rb_entry);
+		}
 	}
 
+	if (cand && cand->start < vend)
+		return cand;
 	return __NULL;
 }
 
@@ -200,11 +310,13 @@ static int vmem_check_owner_locked(struct uk_vas *vas, __vaddr_t vaddr,
 		return -EINVAL;
 	vend = vaddr + len;
 
-	uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
-		if (vma->start >= vend)
-			break;
+	vma = vmem_vma_find(vas, vaddr, len);
+	while (vma && vma->start < vend) {
 		if (vma->end > vaddr && vma->owner != owner)
 			return -EPERM;
+		if (vma->vma_list.next == &vas->vma_list)
+			break;
+		vma = uk_list_next_entry(vma, vma_list);
 	}
 
 	return 0;
@@ -327,26 +439,32 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 
 static void vmem_vma_insert(struct uk_vas *vas, struct uk_vma *vma)
 {
-	struct uk_list_head *prev;
-	struct uk_vma *cur;
+	struct uk_vma *n, *next = __NULL, *prev_vma = __NULL;
 
 	UK_ASSERT(vas);
 	UK_ASSERT(uk_list_empty(&vma->vma_list));
 	UK_ASSERT(!vmem_vma_find(vas, vma->start, vma->end - vma->start));
 
-	prev = &vas->vma_list;
-	uk_list_for_each_entry(cur, &vas->vma_list, vma_list) {
-		if (vma->start < cur->end) {
-			UK_ASSERT(vma->end <= cur->start);
-
-			uk_list_add(&vma->vma_list, prev);
-			return;
+	n = vas->vma_tree_root;
+	while (n) {
+		if (vma->start < n->end) {
+			UK_ASSERT(vma->end <= n->start);
+			next = n;
+			n = UK_RB_LEFT(n, rb_entry);
+		} else {
+			prev_vma = n;
+			n = UK_RB_RIGHT(n, rb_entry);
 		}
-
-		prev = &cur->vma_list;
+	}
+	if (next) {
+		prev_vma = (next->vma_list.prev == &vas->vma_list) ?
+			__NULL : uk_list_prev_entry(next, vma_list);
+	} else if (!uk_list_empty(&vas->vma_list)) {
+		prev_vma = uk_list_last_entry(&vas->vma_list, struct uk_vma,
+					      vma_list);
 	}
 
-	uk_list_add_tail(&vma->vma_list, &vas->vma_list);
+	vmem_vma_tree_link_after(vas, prev_vma, vma);
 }
 
 static inline int vmem_vma_can_merge(struct uk_vma *vma, struct uk_vma *next)
@@ -500,6 +618,7 @@ static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 	UK_ASSERT(v);
 
 	UK_INIT_LIST_HEAD(&v->vma_list);
+	UK_INIT_LIST_HEAD(&v->owner_list);
 	v->start	= vaddr;
 	v->end		= vma->end;
 	v->vas		= vma->vas;
@@ -512,7 +631,7 @@ static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 
 	vma->end	= vaddr;
 
-	uk_list_add(&v->vma_list, &vma->vma_list);
+	vmem_vma_tree_link_after(vma->vas, vma, v);
 
 	*new_vma = v;
 	return 0;
@@ -641,38 +760,23 @@ static void vmem_vma_unmap_and_free(struct uk_vma *vma)
 	vmem_vma_destroy(vma);
 }
 
-static void vmem_vma_unmap_and_free_vmas(struct uk_vma *start,
-					 struct uk_vma *end)
+static void vmem_vma_detach_range(struct uk_vas *vas, struct uk_vma *start,
+				  struct uk_vma *end, struct uk_list_head *out)
 {
-	struct uk_vma *vma = start, *next;
+	struct uk_vma *cur = start, *next;
 
-	UK_ASSERT(start);
-	UK_ASSERT(end);
-
-	/* It is safe now to unmap and free the VMAs */
-	while (vma != end) {
-		next = uk_list_next_entry(vma, vma_list);
-		vmem_vma_unmap_and_free(vma);
-
-		vma = next;
+	for (;;) {
+		next = (cur == end) ? __NULL :
+			uk_list_next_entry(cur, vma_list);
+		vmem_vma_tree_unlink(vas, cur);
+		uk_list_add_tail(&cur->vma_list, out);
+		if (cur == end)
+			break;
+		cur = next;
 	}
-
-	vmem_vma_unmap_and_free(end);
 }
 
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
-static void vmem_vma_detach_range(struct uk_vma *start, struct uk_vma *end,
-				  struct uk_list_head *out)
-{
-	start->vma_list.prev->next = end->vma_list.next;
-	end->vma_list.next->prev   = start->vma_list.prev;
-
-	out->next = &start->vma_list;
-	start->vma_list.prev = out;
-	out->prev = &end->vma_list;
-	end->vma_list.next = out;
-}
-
 /* Unmap detached VMAs in @list, holding vas->pt's lock across consecutive
  * uk_vma_op_unmap entries so one shootdown covers the whole batch.  Caller
  * enters with @pt_locked reflecting whether vmem_lock(vas) is held, and
@@ -714,6 +818,8 @@ static int vmem_do_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 {
 	struct uk_vma *vma_start = __NULL, *vma_end;
 	int strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_LIST_HEAD(reap);
+	struct uk_vma *vma, *next;
 	int rc;
 
 	if (unlikely(len == 0))
@@ -728,11 +834,9 @@ static int vmem_do_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		return rc;
 	}
 
-	/* Unlink all VMAs starting from vma_start to vma_end */
-	vma_start->vma_list.prev->next = vma_end->vma_list.next;
-	vma_end->vma_list.next->prev   = vma_start->vma_list.prev;
-
-	vmem_vma_unmap_and_free_vmas(vma_start, vma_end);
+	vmem_vma_detach_range(vas, vma_start, vma_end, &reap);
+	uk_list_for_each_entry_safe(vma, next, &reap, vma_list)
+		vmem_vma_unmap_and_free(vma);
 
 	return 0;
 }
@@ -757,7 +861,7 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		vmem_unlock(vas);
 		return (rc == -ENOENT && !strict) ? 0 : rc;
 	}
-	vmem_vma_detach_range(vma_start, vma_end, &reap);
+	vmem_vma_detach_range(vas, vma_start, vma_end, &reap);
 	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
 	vmem_vma_destroy_list(&reap);
 	return 0;
@@ -771,37 +875,96 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 #endif
 }
 
+int uk_vma_unmap_stack(struct uk_vas *vas, __vaddr_t sp_base, __u64 cpumask)
+{
+	struct uk_vma *vma;
+
+	UK_ASSERT(vas);
+	vmem_lock(vas);
+	vma = vmem_vma_find(vas, sp_base, 0);
+	if (unlikely(!vma)) {
+		vmem_unlock(vas);
+		return -ENOENT;
+	}
+	vmem_vma_tree_unlink(vas, vma);
+#ifdef CONFIG_LIBUKPAGING
+	{
+		__u64 prev_mask = uk_paging_pt_scope_cpumask(vas->pt, cpumask);
+		int rc = VMA_UNMAP(vma, vma->start, uk_vma_len(vma));
+
+		(void)uk_paging_pt_scope_cpumask(vas->pt, prev_mask);
+		if (unlikely(rc))
+			UK_CRASH("Failed to unmap stack VMA 0x%" __PRIvaddr
+				 ": %d", vma->start, rc);
+	}
+#else
+	(void)cpumask;
+	vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
+#endif
+	vmem_unlock(vas);
+	vmem_vma_destroy(vma);
+	return 0;
+}
+
+static __vaddr_t vma_rb_find_gap(struct uk_vas *vas, struct uk_vma *n,
+				 __vaddr_t base, __sz align, __sz len)
+{
+	struct uk_vma *left, *right, *prev;
+	__vaddr_t va, gap_start;
+
+	if (!n || n->rb_max_gap < len)
+		return UK_PAGING_VADDR_INV;
+
+	left = UK_RB_LEFT(n, rb_entry);
+	if (left && left->rb_max_gap >= len &&
+	    n->start > base && n->start - base >= len) {
+		va = vma_rb_find_gap(vas, left, base, align, len);
+		if (va != UK_PAGING_VADDR_INV)
+			return va;
+	}
+
+	if (n->start > base && n->start - base >= len) {
+		prev = (n->vma_list.prev == &vas->vma_list) ?
+			__NULL : uk_list_prev_entry(n, vma_list);
+		gap_start = prev ? MAX(prev->end, base) : base;
+		if (likely(gap_start <= __VADDR_MAX - align)) {
+			va = ALIGN_UP(gap_start, align);
+			if (va <= __VADDR_MAX - len && va + len <= n->start)
+				return va;
+		}
+	}
+
+	right = UK_RB_RIGHT(n, rb_entry);
+	if (right && right->rb_max_gap >= len)
+		return vma_rb_find_gap(vas, right, base, align, len);
+
+	return UK_PAGING_VADDR_INV;
+}
+
 static __vaddr_t vmem_first_fit(struct uk_vas *vas, __vaddr_t base, __sz align,
 				__sz len)
 {
-	__vaddr_t vaddr = base;
-	struct uk_vma *cur;
+	__vaddr_t vaddr;
+	struct uk_vma *last;
 
 	UK_ASSERT(vas);
 
-	/* Since we are scanning the VAS for an empty address range, we need
-	 * to be careful not to overflow. Checks are thus always active and not
-	 * just asserts.
-	 */
-	uk_list_for_each_entry(cur, &vas->vma_list, vma_list) {
-		if (unlikely(vaddr > __VADDR_MAX - align))
-			return UK_PAGING_VADDR_INV;
+	vaddr = vma_rb_find_gap(vas, vas->vma_tree_root, base, align, len);
+	if (vaddr != UK_PAGING_VADDR_INV)
+		return vaddr;
 
-		vaddr = ALIGN_UP(vaddr, align);
-
-		if (unlikely(vaddr > __VADDR_MAX - len))
-			return UK_PAGING_VADDR_INV;
-
-		if (vaddr + len <= cur->start)
-			return vaddr;
-
-		vaddr = MAX(cur->end, base);
-	}
+	last = uk_list_empty(&vas->vma_list) ? __NULL :
+		uk_list_last_entry(&vas->vma_list, struct uk_vma, vma_list);
+	vaddr = last ? MAX(last->end, base) : base;
 
 	if (unlikely(vaddr > __VADDR_MAX - align))
 		return UK_PAGING_VADDR_INV;
 
-	return ALIGN_UP(vaddr, align);
+	vaddr = ALIGN_UP(vaddr, align);
+	if (unlikely(vaddr > __VADDR_MAX - len))
+		return UK_PAGING_VADDR_INV;
+
+	return vaddr;
 }
 
 #if CONFIG_LIBUKVMEM_RESERVE_PAGES
@@ -974,13 +1137,33 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	if (va == UK_PAGING_VADDR_ANY) {
 		/* Select the first virtual address range starting at the
 		 * mapping base that can accommodate the requested VMA.
+		 * On APs, prefer a per-CPU 64 GiB sub-arena so concurrent
+		 * processes reuse CPU-local page-table subtrees.
 		 */
 		base = (ops->get_base) ? ops->get_base(vas, args, flags) :
 					 vas->vma_base;
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+		if (!ops->get_base && ukplat_smp_idx() > 0) {
+			__vaddr_t ap_base = base +
+				((__vaddr_t)ukplat_smp_idx() << 36);
 
+			if (ap_base > base &&
+			    uk_paging_vaddr_range_isvalid(ap_base, len)) {
+				va = vmem_first_fit(vas, ap_base, va_align,
+						    len);
+				if (va != UK_PAGING_VADDR_INV &&
+				    uk_paging_vaddr_range_isvalid(va, len))
+					goto found_va;
+			}
+		}
+#endif
 		va = vmem_first_fit(vas, base, va_align, len);
 		if (unlikely(va == UK_PAGING_VADDR_INV))
 			return -ENOMEM;
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+found_va:
+		;
+#endif
 	} else {
 		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl) ||
 			     (va & (va_align - 1))))
@@ -1051,13 +1234,17 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	 * the page table.
 	 */
 	if (vma_start) {
+		UK_LIST_HEAD(repl);
+		struct uk_vma *rv, *rnext;
+
 		UK_ASSERT(vma_end);
 
-		/* Unlink all VMAs starting from vma_start to vma_end */
-		vma_start->vma_list.prev->next = vma_end->vma_list.next;
-		vma_end->vma_list.next->prev   = vma_start->vma_list.prev;
-
-		vmem_vma_unmap_and_free_vmas(vma_start, vma_end);
+		vmem_vma_detach_range(vas, vma_start, vma_end, &repl);
+		uk_list_for_each_entry_safe(rv, rnext, &repl, vma_list)
+			vmem_vma_unmap_and_free(rv);
+#ifdef CONFIG_LIBUKPAGING
+		uk_paging_pt_flush(vas->pt);
+#endif
 	}
 
 	UK_ASSERT(vmem_vma_find(vas, va, len) == __NULL);
@@ -1066,6 +1253,7 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	extf = flags & (UK_VMA_MAP_EXTF_MASK << UK_VMA_MAP_EXTF_SHIFT);
 
 	UK_INIT_LIST_HEAD(&vma->vma_list);
+	UK_INIT_LIST_HEAD(&vma->owner_list);
 	vma->start	= va;
 	vma->end	= va + len;
 	vma->vas	= vas;
@@ -1148,20 +1336,26 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 
 void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
 {
+	struct uk_vma_owner *oh;
 	struct uk_vma *vma, *next;
 	UK_LIST_HEAD(owned);
 
 	UK_ASSERT(owner);
+	oh = (struct uk_vma_owner *)DECONST(void *, owner);
 
 	vmem_lock(vas);
-	/* Unlink them all first, as uk_vma_unmap() does: unmapping a VMA
-	 * can sleep (a file's), and the list may change meanwhile. Whole
-	 * VMAs only, so there is nothing to split.
+	if (uk_list_empty(&oh->vmas)) {
+		vmem_unlock(vas);
+		return;
+	}
+	/* Unlink owned VMAs in O(V_proc) directly via oh->vmas instead of
+	 * scanning the entire VAS.
 	 */
-	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
-		if (vma->owner != owner)
+	uk_list_for_each_entry_safe(vma, next, &oh->vmas, owner_list) {
+		UK_ASSERT(vma->owner == owner);
+		if (vma->vas != vas)
 			continue;
-		uk_list_del(&vma->vma_list);
+		vmem_vma_tree_unlink(vas, vma);
 		uk_list_add_tail(&vma->vma_list, &owned);
 	}
 

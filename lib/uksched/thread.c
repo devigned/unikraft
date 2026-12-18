@@ -44,6 +44,9 @@
 #include <uk/assert.h>
 #include <uk/arch/tls.h>
 #include <uk/plat/memory.h>
+#if CONFIG_LIBUKALLOCSTACK
+#include <uk/allocstack.h>
+#endif
 
 #if CONFIG_LIBUKSCHED_TCB_INIT && !CONFIG_UKARCH_TLS_HAVE_TCB
 #error CONFIG_LIBUKSCHED_TCB_INIT requires that a TLS contains reserved space for a TCB
@@ -251,6 +254,12 @@ static void _uk_thread_struct_init(struct uk_thread *t,
 	t->dtor = dtor;
 	t->exec_time = 0;
 	t->wait_ticket = UK_WAITQ_TICKET_INIT_VALUE;
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (ukplat_smp_idx() < 64)
+		t->cpu_seen = 1ULL << ukplat_smp_idx();
+	else
+		t->cpu_seen = ~0ULL;
+#endif
 
 	if (auxsp) {
 		t->flags |= UK_THREADF_AUXSP;
@@ -1018,6 +1027,9 @@ void uk_thread_put(struct uk_thread *t)
 	void *stack;
 	void *auxstack;
 	void *tls;
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBUKALLOCSTACK
+	__u64 seen;
+#endif
 
 	UK_ASSERT(t);
 	if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL))
@@ -1038,6 +1050,9 @@ void uk_thread_put(struct uk_thread *t)
 	auxstack = t->_mem.auxstack;
 	tls_a = t->_mem.uktls_a;
 	tls = t->_mem.uktls;
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBUKALLOCSTACK
+	seen = __atomic_load_n(&t->cpu_seen, __ATOMIC_SEQ_CST);
+#endif
 
 #if CONFIG_LIBUKSCHED_TCB_INIT
 	if (tls_a && tls)
@@ -1049,10 +1064,17 @@ void uk_thread_put(struct uk_thread *t)
 	/* Free memory that was allocated by us */
 	if (tls_a   && tls)
 		uk_free(tls_a,   tls);
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBUKALLOCSTACK
+	if (stack_a && stack)
+		uk_allocstack_free_cpumask(stack_a, stack, seen);
+	if (auxstack_a && auxstack)
+		uk_allocstack_free_cpumask(auxstack_a, auxstack, seen);
+#else
 	if (stack_a && stack)
 		uk_free(stack_a, stack);
 	if (auxstack_a && auxstack)
 		uk_free(auxstack_a, auxstack);
+#endif
 	if (a)
 		uk_free(a, t);
 }

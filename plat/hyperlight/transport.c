@@ -28,6 +28,9 @@
 
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
+#if CONFIG_HYPERLIGHT_SMP
+#include <hyperlight/smp.h>
+#endif
 #include <hyperlight/transport.h>
 #include <hyperlight/postcard.h>
 
@@ -243,7 +246,11 @@ static void vq_notify(void)
 	 * are visible after it.
 	 */
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if CONFIG_HYPERLIGHT_SMP && defined(__x86_64__)
+	hl_smp_notify_virtq();
+#else
 	hyperlight_out32(HYPERLIGHT_PORT_VIRTQ_NOTIFY, 0);
+#endif
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 

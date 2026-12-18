@@ -13,6 +13,7 @@ uk_vma_map_owned
 uk_vma_unmap_owner
 uk_vma_check_owner
 uk_vma_unmap
+uk_vma_unmap_stack
 uk_vma_set_attr
 uk_vma_advise
 

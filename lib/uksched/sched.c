@@ -263,6 +263,11 @@ void uk_sched_migrate_thread_cpu(struct uk_thread *t, unsigned int from_cpu,
 	 */
 	sched_nthr_add(to_cpu);
 	sched_nthr_sub(from_cpu);
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (to_cpu < 64)
+		__atomic_fetch_or(&t->cpu_seen, 1ULL << to_cpu,
+				  __ATOMIC_SEQ_CST);
+#endif
 	sched_note_thread_cpu(t, to_cpu);
 	__atomic_store_n(&t->cpu, to_cpu, __ATOMIC_RELEASE);
 }
@@ -629,6 +634,10 @@ void uk_sched_post_switch(__u32 *prev_oncpu)
 		old = __atomic_exchange_n(prev_oncpu, 0U, __ATOMIC_SEQ_CST);
 		if (reset_exec) {
 			sched_flush_local_tlb();
+			if (to_cpu < 64)
+				__atomic_store_n(&mig->cpu_seen,
+						 1ULL << to_cpu,
+						 __ATOMIC_SEQ_CST);
 			sched_reset_thread_cpumask(mig, to_cpu);
 		}
 		if (s && s->finish_migrate)

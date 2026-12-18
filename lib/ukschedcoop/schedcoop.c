@@ -346,8 +346,14 @@ static void schedcoop_schedule(struct uk_sched *s)
 							 ~UK_SCHED_MIGRATE_EXEC_FLAG) - 1,
 							!!(mig_raw &
 							   UK_SCHED_MIGRATE_EXEC_FLAG));
-					if (next != q->idle)
+					if (next != q->idle) {
+						if (cpu < 64)
+							__atomic_fetch_or(
+								&next->cpu_seen,
+								1ULL << cpu,
+								__ATOMIC_SEQ_CST);
 						schedcoop_note_cpu(next, cpu);
+					}
 					uk_pcpuvar_current_set(
 						__uk_sched_thread_current,
 						next);
@@ -393,8 +399,13 @@ static void schedcoop_schedule(struct uk_sched *s)
 				prev, cpu,
 				(mig_raw & ~UK_SCHED_MIGRATE_EXEC_FLAG) - 1,
 				!!(mig_raw & UK_SCHED_MIGRATE_EXEC_FLAG));
-		if (next != q->idle)
+		if (next != q->idle) {
+			if (cpu < 64)
+				__atomic_fetch_or(&next->cpu_seen,
+						  1ULL << cpu,
+						  __ATOMIC_SEQ_CST);
 			schedcoop_note_cpu(next, cpu);
+		}
 #endif
 		uk_pcpuvar_current_set(__uk_sched_thread_current, next);
 		next->oncpu = 1;

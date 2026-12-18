@@ -37,6 +37,7 @@
 #include <uk/config.h>
 #include <uk/arch/types.h>
 #include <uk/list.h>
+#include <uk/tree.h>
 #include <uk/alloc.h>
 #include <uk/plat/smp.h>
 #ifdef CONFIG_LIBUKPAGING
@@ -67,6 +68,9 @@ struct uk_vas {
 
 	/** List of VMAs, sorted by address */
 	struct uk_list_head vma_list;
+
+	/** Root of VMA rank-balanced tree augmented with max free gap */
+	struct uk_vma *vma_tree_root;
 
 	/** VAS flags */
 #define UK_VAS_FLAG_NO_PAGING		0x1 /* On-demand paging disabled */
@@ -140,6 +144,11 @@ static inline int uk_vas_paging_disabled(struct uk_vas *vas)
 }
 #endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
+/** Intrusive list head embedded at offset 0 of non-NULL VMA owners */
+struct uk_vma_owner {
+	struct uk_list_head vmas;
+};
+
 /** Virtual memory area (VMA) */
 struct uk_vma {
 	__vaddr_t start;
@@ -149,6 +158,9 @@ struct uk_vma {
 	const struct uk_vma_ops *ops;
 
 	struct uk_list_head vma_list;
+	UK_RB_ENTRY(uk_vma) rb_entry;
+	__sz rb_max_gap;
+	struct uk_list_head owner_list;
 
 	/** Page attributes for pages in the VMA (see PAGE_ATTR_*) */
 	unsigned long attr;

@@ -47,6 +47,8 @@ __u64 ukplat_smp_online(void);
 
 /* See above */
 void ukplat_smp_sync(void);
+void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
+			   unsigned long nr_pages, int full_flush);
 void ukplat_smp_poll(void);
 
 /*
@@ -124,6 +126,12 @@ static inline unsigned int ukplat_smp_idx(void) { return 0; }
 static inline unsigned int ukplat_smp_count(void) { return 1; }
 static inline __u64 ukplat_smp_online(void) { return 1; }
 static inline void ukplat_smp_sync(void) {}
+static inline void ukplat_smp_sync_range(__u64 cpumask __unused,
+					 __vaddr_t va_start __unused,
+					 unsigned long nr_pages __unused,
+					 int full_flush __unused)
+{
+}
 static inline void ukplat_smp_poll(void) {}
 static inline void ukplat_smp_kick(unsigned int cpu __unused) {}
 static inline int ukplat_smp_pt_bound(const struct uk_pagetable *pt __unused)

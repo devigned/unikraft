@@ -8,12 +8,14 @@
 #include <string.h>
 #include <uk/alloc.h>
 #include <uk/alloc_impl.h>
+#include <uk/allocstack.h>
 #include <uk/arch/ctx.h>
 #include <uk/assert.h>
 #include <uk/essentials.h>
 #include <uk/paging.h>
 #if CONFIG_LIBUKVMEM
 #include <uk/vmem.h>
+#include <uk/vmem/vma_types.h>
 #endif /* CONFIG_LIBUKVMEM */
 
 struct uk_allocstack {
@@ -91,12 +93,8 @@ static void *stack_malloc(struct uk_alloc *a, __sz size)
 	return (void *)vaddr;
 }
 
-static void stack_free(struct uk_alloc *a, void *ptr)
+static void stack_free_scoped(struct uk_alloc *a, void *ptr, __u64 cpumask)
 {
-#if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
-	const struct uk_vma *vma __maybe_unused;
-#endif /* CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
-	__vaddr_t vaddr __maybe_unused;
 	struct uk_allocstack *sa;
 	int rc __maybe_unused;
 
@@ -108,21 +106,28 @@ static void stack_free(struct uk_alloc *a, void *ptr)
 	sa = to_allocstack(a);
 
 #if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
-	vma = uk_vma_find(sa->vas, (__vaddr_t)ptr);
-	vaddr = vma->start;
-	/* Crash if pointer given to free is not part of any VMA. This would
-	 * normally lead to a heap corruption.
-	 */
-	UK_BUGON(!vma);
-
-	rc = uk_vma_unmap(sa->vas,
-			  vaddr,
-			  vma->end - vma->start,
-			  0);
+	rc = uk_vma_unmap_stack(sa->vas, (__vaddr_t)ptr, cpumask);
 	UK_BUGON(rc);
 #else /* !CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
+	(void)cpumask;
 	uk_free(sa->parent_a, ptr);
 #endif /* !CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
+}
+
+static void stack_free(struct uk_alloc *a, void *ptr)
+{
+	stack_free_scoped(a, ptr, ~0ULL);
+}
+
+void uk_allocstack_free_cpumask(struct uk_alloc *a, void *ptr, __u64 cpumask)
+{
+	if (unlikely(!a || !ptr))
+		return;
+	if (a->free == stack_free) {
+		stack_free_scoped(a, ptr, cpumask ? cpumask : ~0ULL);
+		return;
+	}
+	uk_free(a, ptr);
 }
 
 static void *stack_memalign(struct uk_alloc *a, __sz align, __sz size)

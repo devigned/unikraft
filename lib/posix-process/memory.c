@@ -12,11 +12,13 @@
 #include "process.h"
 
 struct process_mmap_owner {
+	struct uk_vma_owner vma_head;
 	__atomic references;
 #if CONFIG_UKPLAT_SMP_SYNC
 	__u64 cpumask;
 #endif
 };
+UK_CTASSERT(__offsetof(struct process_mmap_owner, vma_head) == 0);
 
 #if CONFIG_UKPLAT_SMP_SYNC
 static inline void owner_note_cpu(struct process_mmap_owner *owner,
@@ -73,6 +75,7 @@ static struct process_mmap_owner *owner_new(void)
 
 	owner = uk_malloc(uk_alloc_get_default(), sizeof(*owner));
 	if (owner) {
+		UK_INIT_LIST_HEAD(&owner->vma_head.vmas);
 		uk_refcount_init(&owner->references, 1);
 #if CONFIG_UKPLAT_SMP_SYNC
 		owner->cpumask = 1ULL << uk_sched_cpu_idx();
@@ -193,6 +196,11 @@ static int memory_thread_exit(void *arg)
 #if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
     CONFIG_LIBPOSIX_MMAP
 	uk_process_note_thread_cpu(event->thread, uk_sched_cpu_idx());
+	if (thread->process && thread->process->mmap_owner)
+		__atomic_fetch_or(&event->thread->cpu_seen,
+				  uk_process_mmap_owner_cpumask(
+					  thread->process->mmap_owner),
+				  __ATOMIC_SEQ_CST);
 	mmap_hold(event->thread, thread);
 #endif
 	exec_owner_drop(thread);

@@ -149,25 +149,32 @@ static inline int uk_vma_map_stack(struct uk_vas *vas, __vaddr_t *vaddr,
 
 	premapped_len = MIN(premapped_len, len);
 
+	uk_vas_lock(vas);
 	rc = uk_vma_map(vas, vaddr, total_len,
 			UK_PAGING_PAGE_ATTR_PROT_RW, flags, name,
 			&uk_vma_stack_ops, __NULL);
-	if (unlikely(rc))
+	if (unlikely(rc)) {
+		uk_vas_unlock(vas);
 		return rc;
+	}
 
 	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(len));
 
 	*vaddr += UK_VMA_STACK_BOTTOM_GUARD_SIZE;
 
-	if (!premapped_len)
-		return 0;
+	if (premapped_len) {
+		va = *vaddr;
+		if (!(flags & UK_VMA_STACK_GROWS_UP))
+			va += len - premapped_len;
 
-	va = *vaddr;
-	if (!(flags & UK_VMA_STACK_GROWS_UP))
-		va += len - premapped_len;
-
-	return uk_vma_advise(vas, va, premapped_len, UK_VMA_ADV_WILLNEED, 0);
+		rc = uk_vma_advise(vas, va, premapped_len,
+				   UK_VMA_ADV_WILLNEED, 0);
+	}
+	uk_vas_unlock(vas);
+	return rc;
 }
+
+int uk_vma_unmap_stack(struct uk_vas *vas, __vaddr_t sp_base, __u64 cpumask);
 
 /**
  * Direct-Mapped Physical Memory -----------------------------------------------

@@ -78,6 +78,13 @@ __u64 smp_gen __align(8);
 __u64 smp_online __align(8) = 1;	/* the BSP */
 struct smp_cpu smp_cpu[MAXCPU];
 
+#define SMP_INVLPG_MAX_PAGES	32UL
+static uk_smp_lock_t smp_sync_lock = UK_SMP_LOCK_INITIALIZER();
+static __u64 smp_range_gen;
+static __vaddr_t smp_range_va;
+static unsigned long smp_range_pages;
+static __u8 smp_force_full[MAXCPU];
+
 UK_CTASSERT(MAXCPU <= 64);
 UK_CTASSERT(sizeof(smp_cpu[0]) == HL_SMP_CPU_SIZE);
 UK_CTASSERT(offsetof(struct smp_cpu, pending) == HL_SMP_CPU_PENDING_OFF);
@@ -152,13 +159,41 @@ static void smp_ack(unsigned int me, __u64 gen)
 		;
 }
 
+static inline void smp_flush_range_local(__vaddr_t va, unsigned long npages)
+{
+	for (unsigned long i = 0; i < npages; i++) {
+		__vaddr_t cur = va + (i << 12);
+
+		__asm__ __volatile__("invlpg (%0)" :: "r"(cur) : "memory");
+	}
+}
+
 void ukplat_smp_poll(void)
 {
 	unsigned int me = ukplat_smp_idx();
 	__u64 gen = __atomic_load_n(&smp_gen, __ATOMIC_SEQ_CST);
+	__u64 ack = __atomic_load_n(&smp_cpu[me].ack, __ATOMIC_RELAXED);
 
-	if (__atomic_load_n(&smp_cpu[me].ack, __ATOMIC_RELAXED) >= gen)
+	if (ack >= gen)
 		return;
+
+	if (!__atomic_load_n(&smp_force_full[me], __ATOMIC_RELAXED) &&
+	    gen - ack == 1 &&
+	    __atomic_load_n(&smp_range_gen, __ATOMIC_ACQUIRE) == gen) {
+		__vaddr_t va = __atomic_load_n(&smp_range_va, __ATOMIC_RELAXED);
+		unsigned long np = __atomic_load_n(&smp_range_pages,
+						   __ATOMIC_RELAXED);
+
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (np > 0 && np <= SMP_INVLPG_MAX_PAGES &&
+		    __atomic_load_n(&smp_gen, __ATOMIC_ACQUIRE) == gen) {
+			smp_flush_range_local(va, np);
+			smp_ack(me, gen);
+			return;
+		}
+	}
+
+	__atomic_store_n(&smp_force_full[me], 0, __ATOMIC_RELAXED);
 	smp_flush_local();
 	smp_ack(me, gen);
 }
@@ -203,31 +238,48 @@ static void smp_send_ipi_mask(unsigned int me, __u64 mask, unsigned int last,
 			smp_send_ipi(c, vector);
 }
 
-void ukplat_smp_sync(void)
+void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
+			   unsigned long nr_pages, int full_flush)
 {
 	unsigned int me = ukplat_smp_idx();
+	int can_range = !full_flush && nr_pages > 0 &&
+			nr_pages <= SMP_INVLPG_MAX_PAGES &&
+			va_start != (__vaddr_t)-1;
+	__u64 target_mask = (me < 64) ? (cpumask & ~(1ULL << me)) : cpumask;
 	__u64 gen, online, mask;
 	unsigned long flags;
 	unsigned int c, last;
 
-	/* seq_cst: the page-table stores before it are visible to whoever
-	 * reads this generation.
-	 */
-	gen = __atomic_add_fetch(&smp_gen, 1, __ATOMIC_SEQ_CST);
-	smp_flush_local();
-	smp_ack(me, gen);
+	if (can_range)
+		smp_flush_range_local(va_start, nr_pages);
+	else
+		smp_flush_local();
 
-	online = __atomic_load_n(&smp_online, __ATOMIC_SEQ_CST) &
-		 ~(1ULL << me);
-	if (!online)
+	if (!target_mask)
 		return;
 
-	/* One IPI in flight per CPU: its handler clears the flag before it
-	 * reads the generation, so it sees this one.  Keep IRQs off from
-	 * claiming pending through the port write so a nested sync from an
-	 * interrupt neither waits on an unsent IPI nor clobbers ctl[0].
+	flags = uk_smp_lock(&smp_sync_lock);
+	if (can_range) {
+		__atomic_store_n(&smp_range_va, va_start, __ATOMIC_RELAXED);
+		__atomic_store_n(&smp_range_pages, nr_pages, __ATOMIC_RELAXED);
+		__atomic_store_n(&smp_range_gen, smp_gen + 1, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&smp_range_pages, 0, __ATOMIC_RELAXED);
+	}
+
+	/* Symmetric Dekker SEQ_CST order against rejoiners: publish smp_gen
+	 * before loading smp_online so any rejoining target either observes
+	 * the new generation in ukplat_smp_poll() or appears in @online.
 	 */
-	flags = uk_pal_save_irqf();
+	gen = __atomic_add_fetch(&smp_gen, 1, __ATOMIC_SEQ_CST);
+	smp_ack(me, gen);
+
+	online = __atomic_load_n(&smp_online, __ATOMIC_SEQ_CST) & target_mask;
+	if (!online) {
+		uk_smp_unlock(&smp_sync_lock, flags);
+		return;
+	}
+
 	mask = 0;
 	last = 0;
 	for (c = 0; c < MAXCPU; c++) {
@@ -243,7 +295,6 @@ void ukplat_smp_sync(void)
 	}
 	if (mask)
 		smp_send_ipi_mask(me, mask, last, SYNC_VECTOR);
-	uk_pal_restore_irqf(flags);
 
 	for (c = 0; c < MAXCPU; c++) {
 #if CONFIG_HYPERLIGHT_SMP_TEST
@@ -271,6 +322,29 @@ void ukplat_smp_sync(void)
 #endif /* CONFIG_HYPERLIGHT_SMP_TEST */
 		}
 	}
+	uk_smp_unlock(&smp_sync_lock, flags);
+}
+
+void ukplat_smp_sync(void)
+{
+	ukplat_smp_sync_range(~0ULL, (__vaddr_t)-1, 0, 1);
+}
+
+void hl_smp_notify_virtq(void)
+{
+	unsigned int me = ukplat_smp_idx();
+	__u64 bit = (me < 64) ? (1ULL << me) : 0;
+	unsigned long flags = uk_pal_save_irqf();
+	__u64 prev = bit ?
+		__atomic_fetch_and(&smp_online, ~bit, __ATOMIC_SEQ_CST) : 0;
+
+	hyperlight_out32(HYPERLIGHT_PORT_VIRTQ_NOTIFY, 0);
+	if (prev & bit) {
+		__atomic_store_n(&smp_force_full[me], 1, __ATOMIC_RELAXED);
+		__atomic_fetch_or(&smp_online, bit, __ATOMIC_SEQ_CST);
+		ukplat_smp_poll();
+	}
+	uk_pal_restore_irqf(flags);
 }
 
 static int smp_ipi_handler(void *data)

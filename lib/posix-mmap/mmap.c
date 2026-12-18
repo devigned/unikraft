@@ -225,6 +225,13 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 #endif /* UK_PAGING_PAGE_LARGE_SHIFT */
 		}
 
+#ifdef UK_PAGING_PAGE_LARGE_SHIFT
+		if (!(flags & MAP_HUGETLB) &&
+		    vaddr == UK_PAGING_VADDR_ANY &&
+		    UK_VMA_MAP_ALIGN_TO_ORDER(vflags) == 0 &&
+		    len >= (1UL << UK_PAGING_PAGE_LARGE_SHIFT))
+			vflags |= UK_VMA_MAP_ALIGN(UK_PAGING_PAGE_LARGE_SHIFT);
+#endif
 		vargs = NULL;
 		vops  = &uk_vma_anon_ops;
 	} else {
@@ -842,6 +849,8 @@ static void mmap_roshare_reclaim(struct uk_pagetable *pt,
 	}
 	uk_smp_unlock(&roshare_lock, irqf);
 	roshare_free_list(reap);
+	if (freed < want_pages && pt)
+		(void)uk_paging_pt_reclaim_empty(pt, want_pages - freed);
 }
 
 static void mmap_roshare_invalidate(struct ramfs_node *np)
@@ -1413,6 +1422,13 @@ static int mmap_copy_frames_read(struct uk_vas *vas, int fd, off_t offset,
 #if CONFIG_LIBVFSCORE
 	int legacy = 0;
 #endif /* CONFIG_LIBVFSCORE */
+#if MMAP_ROSHARE
+	struct ramfs_node *rnode = __NULL;
+	const char *rn_buf = __NULL;
+	size_t rn_size = 0;
+	uint64_t rver = 0;
+	int ramfs_locked = 0;
+#endif
 
 	switch (uk_fdtab_shim_get(fd, &sf)) {
 	case UK_SHIM_OFILE:
@@ -1443,6 +1459,14 @@ static int mmap_copy_frames_read(struct uk_vas *vas, int fd, off_t offset,
 			rc = -EACCES;
 			goto out_file;
 		}
+#if MMAP_ROSHARE
+		if (!uk_ramfs_lock_ro_file(sf.vfile, &rnode, &rver, &rn_buf,
+					   &rn_size)) {
+			ramfs_locked = 1;
+			size = (off_t)rn_size;
+			break;
+		}
+#endif
 		rc = vfscore_fstat(sf.vfile, &st);
 		if (unlikely(rc)) {
 			rc = (rc > 0) ? -rc : rc;
@@ -1480,6 +1504,16 @@ static int mmap_copy_frames_read(struct uk_vas *vas, int fd, off_t offset,
 			size_t need = MIN(want - foff,
 					  (size_t)UK_PAGING_PAGE_SIZE);
 
+#if MMAP_ROSHARE
+			if (ramfs_locked) {
+				if (rn_buf) {
+					memcpy((void *)kva,
+					       rn_buf + (size_t)offset + foff,
+					       need);
+					got = need;
+				}
+			} else
+#endif
 			while (got < need) {
 				ssize_t n;
 
@@ -1525,6 +1559,10 @@ err_frames:
 	while (i > 0)
 		pt->fa->ffree(pt->fa, frames[--i], 1);
 out_file:
+#if MMAP_ROSHARE
+	if (ramfs_locked)
+		uk_ramfs_unlock_file(sf.vfile);
+#endif
 #if CONFIG_LIBVFSCORE
 	if (legacy)
 		fdrop(sf.vfile);
