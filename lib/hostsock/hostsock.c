@@ -14,11 +14,22 @@
 
 #include <uk/essentials.h>
 #include <uk/alloc.h>
+#include <uk/assert.h>
 #include <uk/errptr.h>
 #include <uk/print.h>
 #include <uk/list.h>
 #include <uk/sched.h>
+#include <uk/thread.h>
 #include <uk/mutex.h>
+#if CONFIG_LIBUKPAGING
+#include <uk/paging.h>
+#include <uk/falloc.h>
+#endif
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+#include <signal.h>
+#include <uk/process.h>
+#include <uk/syscall.h>
+#endif
 
 #include <uk/socket_driver.h>
 
@@ -26,6 +37,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <errno.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -71,6 +83,78 @@ static int hostsock_bufs_init(void)
 	return 0;
 }
 
+/* ── Per-socket scratch stream ring (HostSockRing) ───────────────── */
+
+#define HOSTSOCK_RING_PAGES	17UL
+#define HOSTSOCK_RING_BYTES	(HOSTSOCK_RING_PAGES * 4096UL)
+#define HOSTSOCK_RING_MAGIC	0x48535247U /* "HSRG" */
+#define HOSTSOCK_RING_VERSION	1U
+#define HOSTSOCK_RING_CAP	32768U
+#define HOSTSOCK_RING_MASK	(HOSTSOCK_RING_CAP - 1U)
+#define HOSTSOCK_RING_RESERVE	64UL
+
+struct hostsock_ring_hdr {
+	/* 0x000: Read-only metadata */
+	__u32 magic;
+	__u32 version;
+	__u32 rx_cap;
+	__u32 tx_cap;
+	__u8  pad0[48];
+
+	/* 0x040: Guest RX consumer / wake line */
+	__u32 rx_head;
+	__u32 guest_rx_need_wake;
+	__u32 guest_tx_need_wake;
+	__u8  pad1[52];
+
+	/* 0x080: Host RX producer / status line */
+	__u32 rx_tail;
+	__u32 rx_eof;
+	__s32 rx_err;
+	__u32 rx_notify_seq;
+	__u32 host_rx_parked;
+	__u8  pad2[44];
+
+	/* 0x0c0: Guest TX producer line */
+	__u32 tx_tail;
+	__u32 tx_shutdown;
+	__u8  pad3[56];
+
+	/* 0x100: Host TX consumer / active line */
+	__u32 tx_head;
+	__u32 host_tx_active;
+	__s32 tx_err;
+	__u8  pad4[4096 - 0x10c];
+};
+
+struct hostsock_ring {
+	struct hostsock_ring_hdr hdr;
+	__u8 rx_buf[HOSTSOCK_RING_CAP];
+	__u8 tx_buf[HOSTSOCK_RING_CAP];
+};
+
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, magic) == 0x000);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, version) == 0x004);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, rx_cap) == 0x008);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, tx_cap) == 0x00c);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, rx_head) == 0x040);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, guest_rx_need_wake) == 0x044);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, guest_tx_need_wake) == 0x048);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, rx_tail) == 0x080);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, rx_eof) == 0x084);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, rx_err) == 0x088);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, rx_notify_seq) == 0x08c);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, host_rx_parked) == 0x090);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, tx_tail) == 0x0c0);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, tx_shutdown) == 0x0c4);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, tx_head) == 0x100);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, host_tx_active) == 0x104);
+UK_CTASSERT(offsetof(struct hostsock_ring_hdr, tx_err) == 0x108);
+UK_CTASSERT(sizeof(struct hostsock_ring_hdr) == 0x1000);
+UK_CTASSERT(offsetof(struct hostsock_ring, rx_buf) == 0x1000);
+UK_CTASSERT(offsetof(struct hostsock_ring, tx_buf) == 0x9000);
+UK_CTASSERT(sizeof(struct hostsock_ring) == HOSTSOCK_RING_BYTES);
+
 /* ── Per-socket state ─────────────────────────────────────────────── */
 
 /*
@@ -98,16 +182,26 @@ struct hostsock {
 	int backlog;			/* listen() argument */
 	int reuseaddr, reuseport;	/* SOL_SOCKET options to replay */
 	posix_sock *psock;		/* its file, once poll_setup() saw it */
+	struct uk_mutex rx_lock;	/* serialises ring RX consumers */
+	struct uk_mutex tx_lock;	/* serialises ring TX producers */
 	struct uk_mutex ev_lock;	/* serialises revents + pollq updates */
 	__u64 ev_gen;			/* direct-op counter, under ev_lock */
 	int revents;
+	struct hostsock_ring *ring;	/* lazy 68 KiB scratch stream ring */
+	__u64 ring_gpa;
+	__u8 connecting;		/* non-blocking connect in flight */
+	__u8 ring_tried;		/* bind already attempted */
+	__u8 shut_rd;			/* local SHUT_RD applied */
 	struct uk_list_head list;	/* on hostsock_all */
+	struct uk_list_head ring_list;	/* on hostsock_rings */
 };
 
 /* Every live socket, in creation order, for hostsock_resume(). */
 static UK_LIST_HEAD(hostsock_all);
+static UK_LIST_HEAD(hostsock_rings);
 static uk_smp_lock_t hs_list_lock = UK_SMP_LOCK_INITIALIZER();
 static __sz hs_list_len;
+static int hs_ring_unsupported;
 
 /* The final file release removes its socket under the same lock.
  * try_acquire skips a file whose finalizer is waiting for us.
@@ -149,13 +243,39 @@ static void hs_snapshot_put(posix_sock **files, __sz n)
 }
 
 static struct uk_thread *hostsock_waiter;
+static struct uk_thread *hostsock_ring_worker;
+static int hs_ring_work_pending;
 static struct uk_mutex hs_init_lock = UK_MUTEX_INITIALIZER(hs_init_lock);
 static __noreturn void hostsock_wait_loop(void *arg);
+static __noreturn void hostsock_ring_loop(void *arg);
+int hostsock_poll_rings(int can_sleep);
+int hostsock_rings_have_pending(void);
 #if CONFIG_LIBDEVFS
 static uk_smp_lock_t hs_worker_lock = UK_SMP_LOCK_INITIALIZER();
 static int hostsock_waiting;
 static __u64 hostsock_generation;
 #endif
+
+static struct uk_thread *hs_spawn_bsp_worker(uk_thread_fn1_t fn,
+					     const char *name)
+{
+	struct uk_sched *s = uk_sched_current();
+	struct uk_thread *t;
+
+	if (!s)
+		return NULL;
+	t = uk_thread_create_fn1(s->a, fn, NULL, s->a_stack, 0,
+				 s->a_auxstack, 0, NULL, false, name,
+				 NULL, NULL);
+	if (!t)
+		return NULL;
+	uk_thread_pin(t);
+	if (uk_sched_thread_add_cpu(s, t, 0)) {
+		uk_thread_release(t);
+		return NULL;
+	}
+	return t;
+}
 
 static void hostsock_wake_waiter(void)
 {
@@ -216,9 +336,9 @@ static struct hostsock *hs_new(int host_fd, int family, int type,
 	uk_mutex_lock(&hs_init_lock);
 	if (!__atomic_load_n(&hostsock_waiter, __ATOMIC_ACQUIRE)) {
 		/* No TLS: this kernel worker must not inherit a process fd table. */
-		struct uk_thread *thread = uk_sched_thread_create_fn1(
-			uk_sched_current(), hostsock_wait_loop, NULL,
-			0, 0, true, false, "hostsock_wait", NULL, NULL);
+		struct uk_thread *thread =
+			hs_spawn_bsp_worker(hostsock_wait_loop,
+					    "hostsock_wait");
 
 		if (!thread || PTRISERR(thread)) {
 			uk_mutex_unlock(&hs_init_lock);
@@ -229,7 +349,11 @@ static struct hostsock *hs_new(int host_fd, int family, int type,
 		__atomic_store_n(&hostsock_waiter, thread, __ATOMIC_RELEASE);
 	}
 	uk_mutex_unlock(&hs_init_lock);
+	uk_mutex_init(&hs->rx_lock);
+	uk_mutex_init(&hs->tx_lock);
 	uk_mutex_init(&hs->ev_lock);
+	UK_INIT_LIST_HEAD(&hs->list);
+	UK_INIT_LIST_HEAD(&hs->ring_list);
 	hs->host_fd = host_fd;
 	hs->family = family;
 	hs->type = type;
@@ -238,15 +362,18 @@ static struct hostsock *hs_new(int host_fd, int family, int type,
 	return hs;
 }
 
-static void hs_free(struct hostsock *hs)
+static void hs_unlink(struct hostsock *hs)
 {
 	unsigned long flags = uk_smp_lock(&hs_list_lock);
 
-	uk_list_del(&hs->list);
-	hs_list_len--;
+	if (!uk_list_empty(&hs->ring_list))
+		uk_list_del_init(&hs->ring_list);
+	if (!uk_list_empty(&hs->list)) {
+		uk_list_del_init(&hs->list);
+		hs_list_len--;
+	}
 	uk_smp_unlock(&hs_list_lock, flags);
 	hostsock_wake_waiter();
-	uk_free(uk_alloc_get_default(), hs);
 }
 
 static void hs_remember(struct sockaddr_storage *dst, socklen_t *dst_len,
@@ -445,6 +572,435 @@ static int hostsock_check_ready(int host_fd, int events)
 
 static unsigned hostsock_publish_events(posix_sock *sock, int revents,
 				       int mask);
+static void hs_try_bind_ring(posix_sock *sock);
+static void hs_ring_sync_events(posix_sock *sock);
+
+static inline void hs_maybe_sigpipe(int flags)
+{
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	if (!(flags & MSG_NOSIGNAL)) {
+		pid_t tid = uk_sys_gettid();
+
+		if (tid > 0)
+			(void)uk_syscall_r_tkill(tid, SIGPIPE);
+	}
+#else
+	(void)flags;
+#endif
+}
+
+/* Returns 0 on success, < 0 on host rejection (*ambiguous = 0), or -EIO with
+ * *ambiguous = 1 if a reply decode failure left host bind state uncertain.
+ */
+static int hc_stream_ring_bind(int host_fd, __u64 ring_gpa, __u32 ring_len,
+			       int *ambiguous)
+{
+	struct hl_param p[3];
+	__s32 ret = -ENOSYS;
+	int rc;
+
+	*ambiguous = 0;
+	p[0].type = HL_PV_HLINT;   p[0].i32_val = host_fd;
+	p[1].type = HL_PV_HLULONG; p[1].u64_val = ring_gpa;
+	p[2].type = HL_PV_HLUINT;  p[2].u32_val = ring_len;
+	rc = hl_hcall_int("net_stream_ring_bind", p, 3, &ret);
+	if (rc == HL_HCALL_REFUSED) {
+		__atomic_store_n(&hs_ring_unsupported, 1, __ATOMIC_RELAXED);
+		return -ENOSYS;
+	}
+	if (rc < 0) {
+		if (rc == HL_HCALL_BAD_RESULT)
+			*ambiguous = 1;
+		return -EIO;
+	}
+	if (ret == -ENOSYS || ret == -EOPNOTSUPP)
+		__atomic_store_n(&hs_ring_unsupported, 1, __ATOMIC_RELAXED);
+	return ret;
+}
+
+static int hc_stream_ring_unbind(int host_fd)
+{
+	struct hl_param p[1];
+	__s32 ret = 0;
+	int rc;
+
+	p[0].type = HL_PV_HLINT; p[0].i32_val = host_fd;
+	rc = hl_hcall_int("net_stream_ring_unbind", p, 1, &ret);
+	if (rc < 0)
+		return (rc == HL_HCALL_REFUSED) ? -ENOSYS : -EIO;
+	return ret;
+}
+
+static int hc_stream_kick(int host_fd)
+{
+	struct hl_param p[1];
+	__s32 ret = 0;
+	int rc;
+
+	p[0].type = HL_PV_HLINT; p[0].i32_val = host_fd;
+	rc = hl_hcall_int("net_stream_kick", p, 1, &ret);
+	if (!rc && !hl_transport_barred())
+		hl_hcall_yield_at_exit();
+	if (rc < 0)
+		return -EIO;
+	return ret;
+}
+
+static int hs_ring_compute_want(const struct hostsock *hs,
+				const struct hostsock_ring *ring)
+{
+	__u32 rx_tail = __atomic_load_n(&ring->hdr.rx_tail, __ATOMIC_ACQUIRE);
+	__u32 rx_head = __atomic_load_n(&ring->hdr.rx_head, __ATOMIC_ACQUIRE);
+	__u32 rx_eof  = __atomic_load_n(&ring->hdr.rx_eof, __ATOMIC_ACQUIRE);
+	__s32 rx_err  = __atomic_load_n(&ring->hdr.rx_err, __ATOMIC_ACQUIRE);
+	__u32 tx_head = __atomic_load_n(&ring->hdr.tx_head, __ATOMIC_ACQUIRE);
+	__u32 tx_tail = __atomic_load_n(&ring->hdr.tx_tail, __ATOMIC_ACQUIRE);
+	__s32 tx_err  = __atomic_load_n(&ring->hdr.tx_err, __ATOMIC_ACQUIRE);
+	__u32 tx_shut = __atomic_load_n(&ring->hdr.tx_shutdown,
+					__ATOMIC_ACQUIRE);
+	int rev = 0;
+
+	if (rx_tail != rx_head || rx_eof != 0 || rx_err != 0 || hs->shut_rd)
+		rev |= POLLIN;
+	if ((tx_tail - tx_head) < HOSTSOCK_RING_CAP || tx_err != 0 ||
+	    tx_shut != 0)
+		rev |= POLLOUT;
+	if (rx_err != 0 || tx_err != 0)
+		rev |= POLLERR | POLLIN | POLLOUT;
+	if (rx_eof != 0 && rx_tail == rx_head && (tx_shut != 0 || tx_err != 0))
+		rev |= POLLHUP;
+	return rev;
+}
+
+static void hs_ring_sync_events(posix_sock *sock)
+{
+	struct hostsock *hs = hs_of(sock);
+	struct hostsock_ring *ring;
+	unsigned int f_set = 0, f_clr = 0, cur_ev;
+	int rx_ready, tx_ready, has_err, has_hup, rev = 0;
+	__u32 rx_tail, rx_head, rx_eof, tx_head, tx_tail, tx_shut;
+	__s32 rx_err, tx_err;
+
+	uk_mutex_lock(&hs->ev_lock);
+	ring = __atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
+	if (unlikely(!ring || hs->state == HS_DEAD)) {
+		uk_mutex_unlock(&hs->ev_lock);
+		return;
+	}
+
+	rx_tail = __atomic_load_n(&ring->hdr.rx_tail, __ATOMIC_ACQUIRE);
+	rx_head = __atomic_load_n(&ring->hdr.rx_head, __ATOMIC_ACQUIRE);
+	rx_eof  = __atomic_load_n(&ring->hdr.rx_eof, __ATOMIC_ACQUIRE);
+	rx_err  = __atomic_load_n(&ring->hdr.rx_err, __ATOMIC_ACQUIRE);
+	rx_ready = (rx_tail != rx_head) || (rx_eof != 0) ||
+		   (rx_err != 0) || hs->shut_rd;
+	if (!rx_ready) {
+		/* Dekker invariant: (POLLIN clear) ==> (guest_rx_need_wake == 1) */
+		__atomic_store_n(&ring->hdr.guest_rx_need_wake, 1U,
+				 __ATOMIC_SEQ_CST);
+		rx_tail = __atomic_load_n(&ring->hdr.rx_tail, __ATOMIC_SEQ_CST);
+		rx_eof  = __atomic_load_n(&ring->hdr.rx_eof, __ATOMIC_SEQ_CST);
+		rx_err  = __atomic_load_n(&ring->hdr.rx_err, __ATOMIC_SEQ_CST);
+		rx_head = __atomic_load_n(&ring->hdr.rx_head, __ATOMIC_ACQUIRE);
+		rx_ready = (rx_tail != rx_head) || (rx_eof != 0) ||
+			   (rx_err != 0) || hs->shut_rd;
+	}
+
+	tx_head = __atomic_load_n(&ring->hdr.tx_head, __ATOMIC_ACQUIRE);
+	tx_tail = __atomic_load_n(&ring->hdr.tx_tail, __ATOMIC_ACQUIRE);
+	tx_err  = __atomic_load_n(&ring->hdr.tx_err, __ATOMIC_ACQUIRE);
+	tx_shut = __atomic_load_n(&ring->hdr.tx_shutdown, __ATOMIC_ACQUIRE);
+	tx_ready = ((tx_tail - tx_head) < HOSTSOCK_RING_CAP) ||
+		   (tx_err != 0) || (tx_shut != 0);
+	if (!tx_ready) {
+		/* Dekker invariant: (POLLOUT clear) ==> (guest_tx_need_wake == 1) */
+		__atomic_store_n(&ring->hdr.guest_tx_need_wake, 1U,
+				 __ATOMIC_SEQ_CST);
+		tx_head = __atomic_load_n(&ring->hdr.tx_head, __ATOMIC_SEQ_CST);
+		tx_err  = __atomic_load_n(&ring->hdr.tx_err, __ATOMIC_SEQ_CST);
+		tx_tail = __atomic_load_n(&ring->hdr.tx_tail, __ATOMIC_ACQUIRE);
+		tx_ready = ((tx_tail - tx_head) < HOSTSOCK_RING_CAP) ||
+			   (tx_err != 0) || (tx_shut != 0);
+	}
+
+	has_err = (rx_err != 0) || (tx_err != 0);
+	has_hup = (rx_eof != 0 && rx_tail == rx_head &&
+		   (tx_shut != 0 || tx_err != 0));
+
+	if (rx_ready || has_err) {
+		rev |= POLLIN;
+		f_set |= UKFD_POLLIN;
+#ifdef EPOLLRDHUP
+		if (rx_eof != 0)
+			f_set |= EPOLLRDHUP;
+#endif
+	} else {
+		f_clr |= UKFD_POLLIN;
+	}
+	if (tx_ready || has_err) {
+		rev |= POLLOUT;
+		f_set |= UKFD_POLLOUT;
+	} else {
+		f_clr |= UKFD_POLLOUT;
+	}
+	if (has_err) {
+		rev |= POLLERR;
+		f_set |= EPOLLERR;
+	} else {
+		f_clr |= EPOLLERR;
+	}
+	if (has_hup) {
+		rev |= POLLHUP;
+		f_set |= EPOLLHUP;
+	}
+
+	__atomic_store_n(&hs->ev_gen, hs->ev_gen + 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&hs->revents, rev, __ATOMIC_RELEASE);
+
+	cur_ev = uk_file_poll_immediate(sock, f_set | f_clr);
+	if (cur_ev & f_clr)
+		posix_sock_event_clear(sock, cur_ev & f_clr);
+	if ((cur_ev & f_set) != f_set)
+		posix_sock_event_set(sock, f_set & ~cur_ev);
+	uk_mutex_unlock(&hs->ev_lock);
+}
+
+static void hs_try_bind_ring(posix_sock *sock)
+{
+#if CONFIG_LIBUKPAGING
+	struct hostsock *hs = hs_of(sock);
+	struct uk_pagetable *pt;
+	struct hostsock_ring *ring;
+	__paddr_t gpa = UK_PAGING_PADDR_ANY;
+	unsigned long flags;
+	int err;
+
+	if ((hs->type & 0xff) != SOCK_STREAM || hs->state != HS_CONNECTED ||
+	    hs->connecting || hs->ring_tried ||
+	    __atomic_load_n(&hs_ring_unsupported, __ATOMIC_RELAXED))
+		return;
+
+	uk_mutex_lock(&hs->rx_lock);
+	uk_mutex_lock(&hs->tx_lock);
+	if (hs->state != HS_CONNECTED || hs->connecting || hs->ring ||
+	    hs->ring_tried || hs->host_fd < 0 ||
+	    __atomic_load_n(&hs_ring_unsupported, __ATOMIC_RELAXED)) {
+		uk_mutex_unlock(&hs->tx_lock);
+		uk_mutex_unlock(&hs->rx_lock);
+		return;
+	}
+	hs->ring_tried = 1;
+
+	uk_mutex_lock(&hs_init_lock);
+	if (!__atomic_load_n(&hostsock_ring_worker, __ATOMIC_ACQUIRE)) {
+		struct uk_thread *rt =
+			hs_spawn_bsp_worker(hostsock_ring_loop,
+					    "hostsock_ring");
+
+		if (rt && !PTRISERR(rt))
+			__atomic_store_n(&hostsock_ring_worker, rt,
+					 __ATOMIC_RELEASE);
+	}
+	uk_mutex_unlock(&hs_init_lock);
+	if (!__atomic_load_n(&hostsock_ring_worker, __ATOMIC_ACQUIRE)) {
+		uk_mutex_unlock(&hs->tx_lock);
+		uk_mutex_unlock(&hs->rx_lock);
+		return;
+	}
+
+	pt = uk_paging_pt_get_active();
+	if (!pt || !pt->fa ||
+	    uk_falloc_reserve(pt->fa, &gpa, HOSTSOCK_RING_PAGES,
+			      FALLOC_FLAG_ALIGNED, HOSTSOCK_RING_RESERVE)) {
+		uk_mutex_unlock(&hs->tx_lock);
+		uk_mutex_unlock(&hs->rx_lock);
+		return;
+	}
+
+	{
+		__vaddr_t rva = uk_paging_page_kmap(pt, gpa,
+						    HOSTSOCK_RING_PAGES, 0);
+		int ambiguous = 0;
+
+		if (unlikely(rva == UK_PAGING_VADDR_INV)) {
+			pt->fa->ffree(pt->fa, gpa, HOSTSOCK_RING_PAGES);
+			uk_mutex_unlock(&hs->tx_lock);
+			uk_mutex_unlock(&hs->rx_lock);
+			return;
+		}
+		ring = (struct hostsock_ring *)rva;
+		memset(ring, 0, sizeof(*ring));
+		ring->hdr.magic = HOSTSOCK_RING_MAGIC;
+		ring->hdr.version = HOSTSOCK_RING_VERSION;
+		ring->hdr.rx_cap = HOSTSOCK_RING_CAP;
+		ring->hdr.tx_cap = HOSTSOCK_RING_CAP;
+		ring->hdr.guest_rx_need_wake = 1U;
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+		err = hc_stream_ring_bind(hs->host_fd, (__u64)gpa,
+					  HOSTSOCK_RING_BYTES, &ambiguous);
+		if (err < 0) {
+			int safe_free = !ambiguous ||
+					(hc_stream_ring_unbind(hs->host_fd) ==
+					 0);
+
+			uk_paging_page_kunmap(pt, rva, HOSTSOCK_RING_PAGES, 0);
+			if (safe_free)
+				pt->fa->ffree(pt->fa, gpa, HOSTSOCK_RING_PAGES);
+			uk_mutex_unlock(&hs->tx_lock);
+			uk_mutex_unlock(&hs->rx_lock);
+			return;
+		}
+	}
+
+	hs->ring_gpa = (__u64)gpa;
+	__atomic_store_n(&hs->ring, ring, __ATOMIC_RELEASE);
+	flags = uk_smp_lock(&hs_list_lock);
+	if (hs->psock && uk_list_empty(&hs->ring_list))
+		uk_list_add_tail(&hs->ring_list, &hostsock_rings);
+	uk_smp_unlock(&hs_list_lock, flags);
+	uk_mutex_unlock(&hs->tx_lock);
+	uk_mutex_unlock(&hs->rx_lock);
+
+	hs_ring_sync_events(sock);
+#else
+	(void)sock;
+#endif
+}
+
+int hostsock_rings_have_pending(void)
+{
+	struct hostsock *hs;
+	unsigned long flags;
+	int pending = 0;
+
+	if (uk_list_empty(&hostsock_rings))
+		return 0;
+	flags = uk_smp_lock(&hs_list_lock);
+	uk_list_for_each_entry(hs, &hostsock_rings, ring_list) {
+		const struct hostsock_ring *ring =
+			__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
+
+		if (!ring || !hs->psock || hs->state == HS_DEAD)
+			continue;
+		if (hs_ring_compute_want(hs, ring) !=
+		    __atomic_load_n(&hs->revents, __ATOMIC_ACQUIRE)) {
+			pending = 1;
+			break;
+		}
+	}
+	uk_smp_unlock(&hs_list_lock, flags);
+	return pending;
+}
+
+int hostsock_poll_rings(int can_sleep)
+{
+	posix_sock *stack_files[16];
+	posix_sock **files = stack_files;
+	__sz cap = ARRAY_SIZE(stack_files), n = 0;
+	struct uk_thread *cur;
+	unsigned int before;
+
+	if (!hostsock_rings_have_pending())
+		return 0;
+
+	if (!can_sleep) {
+		struct uk_thread *rw =
+			__atomic_load_n(&hostsock_ring_worker,
+					__ATOMIC_ACQUIRE);
+
+		__atomic_store_n(&hs_ring_work_pending, 1, __ATOMIC_SEQ_CST);
+		if (rw)
+			uk_thread_wake(rw);
+		return 1;
+	}
+
+	for (;;) {
+		struct hostsock *hs;
+		unsigned long flags = uk_smp_lock(&hs_list_lock);
+		__sz need = 0;
+
+		uk_list_for_each_entry(hs, &hostsock_rings, ring_list) {
+			const struct hostsock_ring *ring =
+				__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
+
+			if (!ring || !hs->psock || hs->state == HS_DEAD)
+				continue;
+			if (hs_ring_compute_want(hs, ring) !=
+			    __atomic_load_n(&hs->revents, __ATOMIC_ACQUIRE))
+				need++;
+		}
+		if (need <= cap) {
+			int overflow = 0;
+
+			n = 0;
+			uk_list_for_each_entry(hs, &hostsock_rings, ring_list) {
+				const struct hostsock_ring *ring =
+					__atomic_load_n(&hs->ring,
+							__ATOMIC_ACQUIRE);
+
+				if (!ring || !hs->psock || hs->state == HS_DEAD)
+					continue;
+				if (hs_ring_compute_want(hs, ring) !=
+				    __atomic_load_n(&hs->revents,
+						    __ATOMIC_ACQUIRE)) {
+					if (unlikely(n == cap)) {
+						overflow = 1;
+						break;
+					}
+					if (uk_file_try_acquire(hs->psock))
+						files[n++] = hs->psock;
+				}
+			}
+			uk_smp_unlock(&hs_list_lock, flags);
+			if (unlikely(overflow)) {
+				while (n > 0)
+					uk_file_release(files[--n]);
+				need = cap * 2;
+			} else {
+				break;
+			}
+		} else {
+			uk_smp_unlock(&hs_list_lock, flags);
+		}
+		if (files != stack_files)
+			uk_free(uk_alloc_get_default(), files);
+		files = uk_calloc(uk_alloc_get_default(), need, sizeof(*files));
+		if (unlikely(!files))
+			return 0;
+		cap = need;
+	}
+
+	cur = uk_thread_current();
+	before = cur ? cur->poll_wakes : 0;
+	for (__sz i = 0; i < n; i++) {
+		hs_ring_sync_events(files[i]);
+		uk_file_release(files[i]);
+	}
+	if (files != stack_files)
+		uk_free(uk_alloc_get_default(), files);
+	return (cur && cur->poll_wakes != before) || n > 0;
+}
+
+static __noreturn void hostsock_ring_loop(void *arg __unused)
+{
+	struct uk_thread *self = uk_thread_current();
+
+	for (;;) {
+		__atomic_store_n(&hs_ring_work_pending, 0, __ATOMIC_SEQ_CST);
+		(void)hostsock_poll_rings(1);
+		if (__atomic_load_n(&hs_ring_work_pending, __ATOMIC_SEQ_CST) ||
+		    hostsock_rings_have_pending())
+			continue;
+		uk_thread_block(self);
+		if (__atomic_load_n(&hs_ring_work_pending, __ATOMIC_SEQ_CST) ||
+		    hostsock_rings_have_pending()) {
+			uk_thread_wake(self);
+			continue;
+		}
+		uk_sched_yield();
+	}
+}
 
 /* An error condition on a socket makes it "ready" in every direction:
  * poll(2) semantics, and what lets a blocked recv/send return the real
@@ -471,8 +1027,15 @@ static unsigned hostsock_publish_events(posix_sock *sock, int revents,
  */
 static int hostsock_ready(posix_sock *sock, int events)
 {
-#if CONFIG_LIBDEVFS
 	struct hostsock *hs = hs_of(sock);
+
+	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
+		hs_ring_sync_events(sock);
+		return __atomic_load_n(&hs->revents, __ATOMIC_ACQUIRE) &
+		       (events | HOSTSOCK_ERR);
+	}
+#if CONFIG_LIBDEVFS
+	{
 	int mask = events | HOSTSOCK_ERR;
 	int ready = __atomic_load_n(&hs->revents, __ATOMIC_ACQUIRE) & mask;
 	int stale = 0;
@@ -495,6 +1058,7 @@ static int hostsock_ready(posix_sock *sock, int events)
 	if (stale)
 		hostsock_wake_waiter();
 	return ready;
+	}
 #else
 	int revents;
 
@@ -860,11 +1424,15 @@ hostsock_connect(posix_sock *sock,
 	 * SO_ERROR still 0 and the caller would believe it connected.
 	 * Refresh from the host now: nothing is ready until it says so.
 	 */
-	if (err == -EINPROGRESS)
+	if (err == -EINPROGRESS) {
+		hs->connecting = 1;
 		hostsock_refresh(sock, POLLIN | POLLOUT);
-	else {
+	} else {
+		hs->connecting = 0;
 		hostsock_publish_events(sock, POLLOUT, POLLIN | POLLOUT);
-		hostsock_wake_waiter();
+		hs_try_bind_ring(sock);
+		if (!__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE))
+			hostsock_wake_waiter();
 	}
 	return err;
 }
@@ -872,11 +1440,27 @@ hostsock_connect(posix_sock *sock,
 static int
 hostsock_shutdown(posix_sock *sock, int how)
 {
+	struct hostsock *hs = hs_of(sock);
+	struct hostsock_ring *ring;
 	struct hl_param p[2];
 	__s32 ret;
 
 	if (sock_dead(sock))
 		return 0;
+
+	if (how == SHUT_RD || how == SHUT_RDWR) {
+		uk_mutex_lock(&hs->rx_lock);
+		hs->shut_rd = 1;
+		uk_mutex_unlock(&hs->rx_lock);
+	}
+	ring = __atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
+	if (ring && (how == SHUT_WR || how == SHUT_RDWR)) {
+		uk_mutex_lock(&hs->tx_lock);
+		__atomic_store_n(&ring->hdr.tx_shutdown, 1U, __ATOMIC_SEQ_CST);
+		if (hs->host_fd >= 0)
+			(void)hc_stream_kick(hs->host_fd);
+		uk_mutex_unlock(&hs->tx_lock);
+	}
 
 	p[0].type = HL_PV_HLINT; p[0].i32_val = sock_fd(sock);
 	p[1].type = HL_PV_HLINT; p[1].i32_val = how;
@@ -887,6 +1471,10 @@ hostsock_shutdown(posix_sock *sock, int how)
 	if (ret < 0)
 		return ret;
 
+	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
+		hs_ring_sync_events(sock);
+		return 0;
+	}
 	hostsock_refresh(sock, (how == SHUT_RD) ? POLLIN :
 			       (how == SHUT_WR) ? POLLOUT :
 			       (POLLIN | POLLOUT));
@@ -984,22 +1572,339 @@ hostsock_send_ready(posix_sock *sock, const void *buf, size_t len,
 	}
 }
 
+static void hs_maybe_finish_connect(posix_sock *sock)
+{
+	struct hostsock *hs = hs_of(sock);
+
+	if (unlikely(hs->connecting)) {
+		int rev = __atomic_load_n(&hs->revents, __ATOMIC_ACQUIRE);
+
+		if ((rev & POLLOUT) && !(rev & HOSTSOCK_ERR))
+			hs->connecting = 0;
+	}
+	if (!__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE) &&
+	    !hs->ring_tried && hs->state == HS_CONNECTED && !hs->connecting)
+		hs_try_bind_ring(sock);
+}
+
+static ssize_t
+hs_ring_send_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
+		 int flags)
+{
+	struct hostsock *hs = hs_of(sock);
+	struct hostsock_ring *ring;
+	size_t total_len = 0, rem_copy, i;
+	__u32 head, tail, used, space, new_tail, new_used, tx_active;
+	__s32 tx_err;
+	int need_kick = 0;
+
+	if (unlikely(flags & MSG_OOB))
+		return -EOPNOTSUPP;
+	for (i = 0; i < iovcnt; i++) {
+		if (iov[i].iov_len > 0 && unlikely(!iov[i].iov_base))
+			return -EFAULT;
+		if (unlikely(iov[i].iov_len > (__SZ_MAX - total_len)))
+			return -EINVAL;
+		total_len += iov[i].iov_len;
+	}
+	if (total_len == 0)
+		return 0;
+
+	uk_mutex_lock(&hs->tx_lock);
+retry_tx:
+	ring = __atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
+	if (unlikely(!ring)) {
+		uk_mutex_unlock(&hs->tx_lock);
+		return -ENOSYS;
+	}
+	if (unlikely(hs->state == HS_DEAD ||
+		     __atomic_load_n(&ring->hdr.tx_shutdown,
+				     __ATOMIC_ACQUIRE))) {
+		uk_mutex_unlock(&hs->tx_lock);
+		hs_maybe_sigpipe(flags);
+		return -EPIPE;
+	}
+
+	tx_err = __atomic_exchange_n(&ring->hdr.tx_err, 0, __ATOMIC_ACQ_REL);
+	if (unlikely(tx_err > 0)) {
+		hs_ring_sync_events(sock);
+		uk_mutex_unlock(&hs->tx_lock);
+		if (tx_err == EPIPE)
+			hs_maybe_sigpipe(flags);
+		return -tx_err;
+	}
+
+	head = __atomic_load_n(&ring->hdr.tx_head, __ATOMIC_ACQUIRE);
+	tail = __atomic_load_n(&ring->hdr.tx_tail, __ATOMIC_RELAXED);
+	used = tail - head;
+	if (unlikely(used > HOSTSOCK_RING_CAP)) {
+		uk_mutex_unlock(&hs->tx_lock);
+		return -EIO;
+	}
+	space = HOSTSOCK_RING_CAP - used;
+	if (space == 0) {
+		if ((!hl_smp_is_active() ||
+		     __atomic_load_n(&ring->hdr.host_tx_active,
+				     __ATOMIC_SEQ_CST) == 0) &&
+		    hs->host_fd >= 0) {
+			(void)hc_stream_kick(hs->host_fd);
+			head = __atomic_load_n(&ring->hdr.tx_head,
+					       __ATOMIC_ACQUIRE);
+			used = tail - head;
+			space = (used <= HOSTSOCK_RING_CAP) ?
+				(HOSTSOCK_RING_CAP - used) : 0;
+		}
+		if (space == 0) {
+			__s32 rx_err = __atomic_exchange_n(&ring->hdr.rx_err, 0,
+							   __ATOMIC_ACQ_REL);
+
+			if (unlikely(rx_err > 0)) {
+				hs_ring_sync_events(sock);
+				uk_mutex_unlock(&hs->tx_lock);
+				if (rx_err == EPIPE)
+					hs_maybe_sigpipe(flags);
+				return -rx_err;
+			}
+			hs_ring_sync_events(sock);
+			if ((tail - __atomic_load_n(&ring->hdr.tx_head,
+						    __ATOMIC_ACQUIRE)) <
+			    HOSTSOCK_RING_CAP ||
+			    __atomic_load_n(&ring->hdr.tx_err,
+					    __ATOMIC_ACQUIRE) > 0)
+				goto retry_tx;
+			uk_mutex_unlock(&hs->tx_lock);
+			return -EAGAIN;
+		}
+	}
+
+	rem_copy = MIN(total_len, (size_t)space);
+	new_tail = tail;
+	for (i = 0; i < iovcnt && rem_copy > 0; i++) {
+		const __u8 *src = (const __u8 *)iov[i].iov_base;
+		size_t chunk = MIN(iov[i].iov_len, rem_copy);
+
+		while (chunk > 0) {
+			__u32 idx = new_tail & HOSTSOCK_RING_MASK;
+			size_t span = MIN(chunk,
+					  (size_t)(HOSTSOCK_RING_CAP - idx));
+
+			memcpy(ring->tx_buf + idx, src, span);
+			src += span;
+			new_tail += (__u32)span;
+			chunk -= span;
+			rem_copy -= span;
+		}
+	}
+
+	__atomic_store_n(&ring->hdr.tx_tail, new_tail, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	tx_active = __atomic_load_n(&ring->hdr.host_tx_active,
+				    __ATOMIC_SEQ_CST);
+	new_used = new_tail - __atomic_load_n(&ring->hdr.tx_head,
+					      __ATOMIC_ACQUIRE);
+	if (hl_smp_is_active()) {
+		if (tx_active == 0)
+			need_kick = 1;
+	} else if (new_used >= (HOSTSOCK_RING_CAP / 2)) {
+		need_kick = 1;
+	}
+
+	if (new_used >= HOSTSOCK_RING_CAP ||
+	    !(__atomic_load_n(&hs->revents, __ATOMIC_RELAXED) & POLLOUT))
+		hs_ring_sync_events(sock);
+
+	uk_mutex_unlock(&hs->tx_lock);
+	if (need_kick && hs->host_fd >= 0) {
+		(void)hc_stream_kick(hs->host_fd);
+		if (new_used >= HOSTSOCK_RING_CAP)
+			hs_ring_sync_events(sock);
+	}
+	return (ssize_t)(new_tail - tail);
+}
+
+static ssize_t
+hs_ring_recv_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
+		 int flags)
+{
+	struct hostsock *hs = hs_of(sock);
+	struct hostsock_ring *ring;
+	size_t total_req = 0, rem_copy, copied, i;
+	__u32 head, tail, avail, pos;
+	__s32 rx_err;
+	int need_kick = 0;
+
+	if (unlikely(flags & MSG_OOB))
+		return -EOPNOTSUPP;
+	for (i = 0; i < iovcnt; i++) {
+		if (iov[i].iov_len > 0 && unlikely(!iov[i].iov_base))
+			return -EFAULT;
+		if (unlikely(iov[i].iov_len > (__SZ_MAX - total_req)))
+			return -EINVAL;
+		total_req += iov[i].iov_len;
+	}
+	if (total_req == 0)
+		return 0;
+
+	uk_mutex_lock(&hs->rx_lock);
+retry_rx:
+	ring = __atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
+	if (unlikely(!ring)) {
+		uk_mutex_unlock(&hs->rx_lock);
+		return -ENOSYS;
+	}
+	if (unlikely(hs->state == HS_DEAD)) {
+		uk_mutex_unlock(&hs->rx_lock);
+		return 0;
+	}
+
+	tail = __atomic_load_n(&ring->hdr.rx_tail, __ATOMIC_ACQUIRE);
+	head = __atomic_load_n(&ring->hdr.rx_head, __ATOMIC_RELAXED);
+	avail = tail - head;
+	if (unlikely(avail > HOSTSOCK_RING_CAP)) {
+		uk_mutex_unlock(&hs->rx_lock);
+		return -EIO;
+	}
+
+	/* On 1-vCPU, flush any coalesced TX burst before blocking on empty RX
+	 * so the host sends queued requests and opportunistically refills RX
+	 * in the same exit.
+	 */
+	if (avail == 0 && !hl_smp_is_active() && hs->host_fd >= 0 &&
+	    __atomic_load_n(&ring->hdr.tx_tail, __ATOMIC_ACQUIRE) !=
+	    __atomic_load_n(&ring->hdr.tx_head, __ATOMIC_ACQUIRE)) {
+		(void)hc_stream_kick(hs->host_fd);
+		tail = __atomic_load_n(&ring->hdr.rx_tail, __ATOMIC_ACQUIRE);
+		avail = tail - head;
+		if (unlikely(avail > HOSTSOCK_RING_CAP)) {
+			uk_mutex_unlock(&hs->rx_lock);
+			return -EIO;
+		}
+	}
+
+	if (avail > 0) {
+		copied = MIN(total_req, (size_t)avail);
+		rem_copy = copied;
+		pos = head;
+		for (i = 0; i < iovcnt && rem_copy > 0; i++) {
+			__u8 *dst = (__u8 *)iov[i].iov_base;
+			size_t chunk = MIN(iov[i].iov_len, rem_copy);
+
+			while (chunk > 0) {
+				__u32 idx = pos & HOSTSOCK_RING_MASK;
+				size_t span = MIN(chunk,
+					(size_t)(HOSTSOCK_RING_CAP - idx));
+
+				memcpy(dst, ring->rx_buf + idx, span);
+				dst += span;
+				pos += (__u32)span;
+				chunk -= span;
+				rem_copy -= span;
+			}
+		}
+
+		if (!(flags & MSG_PEEK)) {
+			__atomic_store_n(&ring->hdr.rx_head, pos,
+					 __ATOMIC_RELEASE);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			if (__atomic_load_n(&ring->hdr.host_rx_parked,
+					    __ATOMIC_SEQ_CST) != 0)
+				need_kick = 1;
+			if (pos == tail ||
+			    !(__atomic_load_n(&hs->revents, __ATOMIC_RELAXED) &
+			      POLLIN))
+				hs_ring_sync_events(sock);
+		}
+		uk_mutex_unlock(&hs->rx_lock);
+		if (need_kick && hs->host_fd >= 0)
+			(void)hc_stream_kick(hs->host_fd);
+		return (ssize_t)copied;
+	}
+
+	rx_err = __atomic_exchange_n(&ring->hdr.rx_err, 0, __ATOMIC_ACQ_REL);
+	if (unlikely(rx_err > 0)) {
+		hs_ring_sync_events(sock);
+		uk_mutex_unlock(&hs->rx_lock);
+		return -rx_err;
+	}
+
+	if (__atomic_load_n(&ring->hdr.rx_eof, __ATOMIC_ACQUIRE) != 0 ||
+	    hs->shut_rd) {
+		hs_ring_sync_events(sock);
+		uk_mutex_unlock(&hs->rx_lock);
+		return 0;
+	}
+
+	{
+		__s32 tx_err = __atomic_exchange_n(&ring->hdr.tx_err, 0,
+						   __ATOMIC_ACQ_REL);
+
+		if (unlikely(tx_err > 0)) {
+			hs_ring_sync_events(sock);
+			uk_mutex_unlock(&hs->rx_lock);
+			return -tx_err;
+		}
+	}
+
+	hs_ring_sync_events(sock);
+	if (__atomic_load_n(&ring->hdr.rx_tail, __ATOMIC_ACQUIRE) != head ||
+	    __atomic_load_n(&ring->hdr.rx_eof, __ATOMIC_ACQUIRE) != 0 ||
+	    __atomic_load_n(&ring->hdr.rx_err, __ATOMIC_ACQUIRE) > 0)
+		goto retry_rx;
+	uk_mutex_unlock(&hs->rx_lock);
+	return -EAGAIN;
+}
+
 static ssize_t
 hostsock_sendto(posix_sock *sock, const void *buf, size_t len,
-		int flags __unused, const struct sockaddr *addr, socklen_t addrlen)
+		int flags, const struct sockaddr *addr, socklen_t addrlen)
 {
-	int rc = hostsock_can_send(sock);
+	struct hostsock *hs = hs_of(sock);
+	ssize_t ret;
+	int rc;
 
-	return rc ? rc : hostsock_send_ready(sock, buf, len, addr, addrlen);
+	hs_maybe_finish_connect(sock);
+	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
+		struct iovec iov = {
+			.iov_base = DECONST(void *, buf),
+			.iov_len = len,
+		};
+
+		ret = hs_ring_send_iov(sock, &iov, 1, flags);
+		if (ret != -ENOSYS)
+			return ret;
+	}
+
+	rc = hostsock_can_send(sock);
+	if (rc) {
+		if (rc == -EPIPE)
+			hs_maybe_sigpipe(flags);
+		return rc;
+	}
+	ret = hostsock_send_ready(sock, buf, len, addr, addrlen);
+	if (ret == -EPIPE)
+		hs_maybe_sigpipe(flags);
+	return ret;
 }
 
 static ssize_t
 hostsock_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
-		  int flags __unused,
+		  int flags,
 		  struct sockaddr *from, socklen_t *restrict fromlen)
 {
 	struct hostsock *hs = hs_of(sock);
 	int was_ready_in;
+
+	hs_maybe_finish_connect(sock);
+	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
+		struct iovec iov = {
+			.iov_base = buf,
+			.iov_len = len,
+		};
+		ssize_t rret = hs_ring_recv_iov(sock, &iov, 1, flags);
+
+		if (rret != -ENOSYS)
+			return rret;
+	}
 
 	/* The host end went away with the process that was checkpointed:
 	 * end of file, the same as a peer that closed.
@@ -1087,14 +1992,27 @@ hostsock_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 
 static ssize_t
 hostsock_send_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
-		  const struct sockaddr *addr, socklen_t addrlen)
+		  int flags, const struct sockaddr *addr, socklen_t addrlen)
 {
+	struct hostsock *hs = hs_of(sock);
 	struct hostsock_scratch *sc;
 	size_t off = 0;
-	int err = hostsock_can_send(sock);
+	ssize_t ret;
+	int err;
 
-	if (err)
+	hs_maybe_finish_connect(sock);
+	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
+		ret = hs_ring_send_iov(sock, iov, iovcnt, flags);
+		if (ret != -ENOSYS)
+			return ret;
+	}
+
+	err = hostsock_can_send(sock);
+	if (err) {
+		if (err == -EPIPE)
+			hs_maybe_sigpipe(flags);
 		return err;
+	}
 	err = hostsock_bufs_init();
 	if (err)
 		return err;
@@ -1112,20 +2030,33 @@ hostsock_send_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
 		memcpy(sc->send + off, iov[i].iov_base, chunk);
 		off += chunk;
 	}
-	return hostsock_send_ready(sock, sc->send, off, addr, addrlen);
+	ret = hostsock_send_ready(sock, sc->send, off, addr, addrlen);
+	if (ret == -EPIPE)
+		hs_maybe_sigpipe(flags);
+	return ret;
 }
 
 static ssize_t
 hostsock_write(posix_sock *sock, const struct iovec *iov, size_t iovcnt)
 {
-	return hostsock_send_iov(sock, iov, iovcnt, NULL, 0);
+	return hostsock_send_iov(sock, iov, iovcnt, 0, NULL, 0);
 }
 
 static ssize_t
 hostsock_read(posix_sock *sock, const struct iovec *iov, size_t iovcnt)
 {
+	struct hostsock *hs = hs_of(sock);
+
 	if (iovcnt == 0)
 		return 0;
+
+	hs_maybe_finish_connect(sock);
+	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
+		ssize_t rret = hs_ring_recv_iov(sock, iov, iovcnt, 0);
+
+		if (rret != -ENOSYS)
+			return rret;
+	}
 
 	/* Read into the first iovec only, clamped to its actual size.
 	 * POSIX allows short reads, so the caller retries as needed. */
@@ -1137,11 +2068,54 @@ static int
 hostsock_close(posix_sock *sock)
 {
 	struct hostsock *hs = hs_of(sock);
+	struct hostsock_ring *ring = hs->ring;
+	__u64 ring_gpa = hs->ring_gpa;
 	int fd = hs->state == HS_DEAD ? -1 : hs->host_fd;
+	int revoked = (fd < 0);
+	int rc;
 
-	/* No guest resource or list entry may outlive a cancelled close. */
-	hs_free(hs);
-	return fd < 0 ? 0 : hc_close(fd);
+	__atomic_store_n(&hs->ring, NULL, __ATOMIC_RELEASE);
+	hs->ring_gpa = 0;
+
+	/* Unlink from guest lists first, then confirm synchronous host
+	 * StreamRing revocation BEFORE returning the 17 physical frames to
+	 * fallocbuddy so the host reactor can never touch reused frames.
+	 */
+	hs_unlink(hs);
+	if (ring && fd >= 0) {
+		if (hc_stream_ring_unbind(fd) == 0)
+			revoked = 1;
+	}
+	if (fd < 0) {
+		rc = 0;
+	} else if (ring && !revoked) {
+		struct hl_param p = { .type = HL_PV_HLINT, .i32_val = fd };
+		__s32 cret = -EIO;
+
+		rc = hl_hcall_int("net_close", &p, 1, &cret) < 0 ? -EIO : cret;
+		if (rc == 0)
+			revoked = 1;
+	} else {
+		rc = hc_close(fd);
+	}
+#if CONFIG_LIBUKPAGING
+	if (ring && ring_gpa) {
+		struct uk_pagetable *pt = uk_paging_pt_get_active();
+
+		if (pt) {
+			uk_paging_page_kunmap(pt, (__vaddr_t)ring,
+					      HOSTSOCK_RING_PAGES, 0);
+			if (revoked && pt->fa)
+				pt->fa->ffree(pt->fa, (__paddr_t)ring_gpa,
+					      HOSTSOCK_RING_PAGES);
+		}
+	}
+#else
+	(void)ring_gpa;
+	(void)revoked;
+#endif
+	uk_free(uk_alloc_get_default(), hs);
+	return rc;
 }
 
 static int
@@ -1222,6 +2196,8 @@ static int
 hostsock_getsockopt(posix_sock *sock, int level, int optname,
 		    void *restrict optval, socklen_t *restrict optlen)
 {
+	struct hostsock *hs = hs_of(sock);
+	struct hostsock_ring *ring;
 	struct hl_param p[3];
 	__s32 ret;
 
@@ -1234,6 +2210,24 @@ hostsock_getsockopt(posix_sock *sock, int level, int optname,
 		return 0;
 	}
 
+	ring = __atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
+	if (ring && level == SOL_SOCKET && optname == SO_ERROR) {
+		__s32 err = __atomic_exchange_n(&ring->hdr.tx_err, 0,
+						__ATOMIC_ACQ_REL);
+
+		if (err <= 0)
+			err = __atomic_exchange_n(&ring->hdr.rx_err, 0,
+						  __ATOMIC_ACQ_REL);
+		if (err > 0) {
+			if (optval && optlen && *optlen >= sizeof(int)) {
+				*(int *)optval = (int)err;
+				*optlen = sizeof(int);
+			}
+			hs_ring_sync_events(sock);
+			return 0;
+		}
+	}
+
 	p[0].type = HL_PV_HLINT; p[0].i32_val = sock_fd(sock);
 	p[1].type = HL_PV_HLINT; p[1].i32_val = level;
 	p[2].type = HL_PV_HLINT; p[2].i32_val = optname;
@@ -1244,6 +2238,13 @@ hostsock_getsockopt(posix_sock *sock, int level, int optname,
 
 	if (ret < 0)
 		return ret;
+
+	if (level == SOL_SOCKET && optname == SO_ERROR && hs->connecting) {
+		if (ret == 0) {
+			hs->connecting = 0;
+			hs_try_bind_ring(sock);
+		}
+	}
 
 	/* Write the option value back. */
 	if (optval && optlen && *optlen >= sizeof(int)) {
@@ -1288,22 +2289,38 @@ hostsock_setsockopt(posix_sock *sock, int level, int optname,
 }
 
 static ssize_t
-hostsock_sendmsg(posix_sock *sock, const struct msghdr *msg, int flags __unused)
+hostsock_sendmsg(posix_sock *sock, const struct msghdr *msg, int flags)
 {
 	/* Flatten msg_iov and delegate to sendto. */
 	if (msg->msg_iovlen == 0)
 		return 0;
 
-	return hostsock_send_iov(sock, msg->msg_iov, msg->msg_iovlen,
+	return hostsock_send_iov(sock, msg->msg_iov, msg->msg_iovlen, flags,
 				 msg->msg_name, msg->msg_namelen);
 }
 
 static ssize_t
 hostsock_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
 {
-	/* Receive into first iovec. */
+	struct hostsock *hs = hs_of(sock);
+
 	if (msg->msg_iovlen == 0)
 		return 0;
+
+	hs_maybe_finish_connect(sock);
+	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
+		ssize_t rret = hs_ring_recv_iov(sock, msg->msg_iov,
+						msg->msg_iovlen, flags);
+
+		if (rret != -ENOSYS) {
+			if (rret >= 0) {
+				msg->msg_namelen = 0;
+				msg->msg_controllen = 0;
+				msg->msg_flags = 0;
+			}
+			return rret;
+		}
+	}
 
 	socklen_t addrlen = msg->msg_namelen;
 
@@ -1400,6 +2417,15 @@ hostsock_poll_setup(posix_sock *sock)
 	uk_list_add_tail(&hs->list, &hostsock_all);
 	hs_list_len++;
 	uk_smp_unlock(&hs_list_lock, flags);
+	if (hs->state == HS_CONNECTED && (hs->type & 0xff) == SOCK_STREAM &&
+	    !hs->connecting) {
+		hostsock_publish_events(sock, POLLOUT, POLLIN | POLLOUT);
+		hs_try_bind_ring(sock);
+		if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE))
+			return;
+		hostsock_refresh(sock, POLLIN | POLLOUT);
+		return;
+	}
 #if CONFIG_LIBDEVFS
 	if ((hs->type & 0xff) == SOCK_DGRAM) {
 		hostsock_publish_events(sock, POLLOUT, POLLIN | POLLOUT);
@@ -1436,6 +2462,10 @@ static int hostsock_probe(void)
 		/* Dead: published once then, nothing more can happen to it. */
 		if (hs->state == HS_DEAD)
 			continue;
+		if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
+			hs_ring_sync_events(files[i]);
+			continue;
+		}
 		gen = __atomic_load_n(&hs->ev_gen, __ATOMIC_ACQUIRE);
 		revents = hostsock_check_ready(hs->host_fd, POLLIN | POLLOUT);
 		uk_mutex_lock(&hs->ev_lock);
@@ -1469,14 +2499,18 @@ static __noreturn void hostsock_wait_loop(void *arg __unused)
 
 int hostsock_rescan_events(void)
 {
+	int ring_woke = 0;
+
+	if (!hl_transport_barred())
+		ring_woke = hostsock_poll_rings(0);
 #if !CONFIG_LIBDEVFS
 	struct uk_thread *worker = __atomic_load_n(&hostsock_waiter, __ATOMIC_ACQUIRE);
 
 	if (!worker || hl_transport_barred())
-		return 0;
+		return ring_woke;
 	if (scan_state == SCAN_DONE) {
 		scan_state = SCAN_IDLE;
-		return scan_wakes;
+		return scan_wakes || ring_woke;
 	}
 	if (scan_state == SCAN_IDLE) {
 		scan_state = SCAN_PENDING;
@@ -1484,7 +2518,7 @@ int hostsock_rescan_events(void)
 		return 1;
 	}
 #endif
-	return 0;
+	return ring_woke;
 }
 
 #if CONFIG_LIBDEVFS
@@ -1522,6 +2556,10 @@ static int hostsock_scan(void)
 
 		if (hs->state == HS_DEAD)
 			continue;
+		if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
+			hs_ring_sync_events(files[i]);
+			continue;
+		}
 		__u32 fd = hs->host_fd;
 		__u8 entry[8] = { fd, fd >> 8, fd >> 16, fd >> 24,
 				  POLLIN | POLLOUT, 0, 0, 0 };
@@ -1687,13 +2725,31 @@ dead:
 void hostsock_resume(void)
 {
 	posix_sock **files;
+	unsigned long lflags;
 	__sz count;
+
+	lflags = uk_smp_lock(&hs_list_lock);
+	UK_INIT_LIST_HEAD(&hostsock_rings);
+	__atomic_store_n(&hs_ring_unsupported, 0, __ATOMIC_RELAXED);
+	uk_smp_unlock(&hs_list_lock, lflags);
 
 	if (hs_snapshot(&files, &count))
 		UK_CRASH("hostsock: cannot snapshot live sockets for restore\n");
 	hostsock_wake_waiter();
 	for (__sz i = 0; i < count; i++) {
 		struct hostsock *hs = hs_of(files[i]);
+
+		/* Scratch was zeroed on restore and hyperlight_paging_reinit()
+		 * built a fresh frame allocator: drop pre-snapshot ring GPAs
+		 * without calling ffree.
+		 */
+		lflags = uk_smp_lock(&hs_list_lock);
+		UK_INIT_LIST_HEAD(&hs->ring_list);
+		uk_smp_unlock(&hs_list_lock, lflags);
+		__atomic_store_n(&hs->ring, NULL, __ATOMIC_RELEASE);
+		hs->ring_gpa = 0;
+		hs->ring_tried = 0;
+		hs->connecting = 0;
 
 		switch (hs->state) {
 		case HS_CONNECTED:

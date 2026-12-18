@@ -70,6 +70,8 @@ extern void hostfs_resume_list(const char *mounts, __sz mounts_len);
  * yielded via uk_file_poll).  Defined in lib/hostsock.
  */
 extern int hostsock_rescan_events(void);
+extern int hostsock_poll_rings(int can_sleep);
+extern int hostsock_rings_have_pending(void);
 /* Re-create the guest's host sockets after a snapshot restore. */
 extern void hostsock_resume(void);
 #endif /* CONFIG_LIBHOSTSOCK */
@@ -156,7 +158,7 @@ static void hl_step_forget_pending(void)
  */
 #if CONFIG_LIBDEVFS
 static int hl_async_flush(void);
-static int hl_async_poll_completions(void);
+static int hl_async_poll_completions(int can_sleep);
 static int hl_async_can_yield(void);
 static void hl_async_return_yield(__u64 ns);
 static void hl_async_batch_init(void);
@@ -1418,7 +1420,7 @@ static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
 	if (unlikely(__atomic_load_n(&hl_async_poll_pending,
 				     __ATOMIC_ACQUIRE)) &&
 	    !hl_transport_barred() && !uk_lcpu_irqs_disabled()) {
-		if (hl_async_poll_completions() && self->sched &&
+		if (hl_async_poll_completions(1) && self->sched &&
 		    uk_sched_cpu_has_runnable(self->sched, 0)) {
 			hl_yield_due = 0;
 			uk_sched_yield();
@@ -1573,22 +1575,19 @@ static int hl_async_deliver(const __u8 *buf, __u64 len)
 	return 0;
 }
 
-static int hl_async_poll_completions(void)
+static int hl_async_poll_completions(int can_sleep)
 {
 	int delivered = 0;
 
 	if (hl_transport_barred())
 		return 0;
-	if (!__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST))
+	if (!__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST)) {
+#ifdef CONFIG_LIBHOSTSOCK
+		return hostsock_poll_rings(can_sleep);
+#else
+		(void)can_sleep;
 		return 0;
-	if (unlikely(!hl_poll_buf)) {
-		__sz cap = hyperlight_dispatch_max_call();
-
-		hl_poll_buf = cap ?
-			uk_malloc(uk_alloc_get_default(), cap) : NULL;
-		if (unlikely(!hl_poll_buf))
-			return 0;
-		hl_poll_cap = cap;
+#endif
 	}
 	for (;;) {
 		__sz len = 0;
@@ -1596,6 +1595,27 @@ static int hl_async_poll_completions(void)
 
 		(void)__atomic_exchange_n(&hl_async_poll_pending, 0,
 					  __ATOMIC_SEQ_CST);
+#ifdef CONFIG_LIBHOSTSOCK
+		if (hostsock_poll_rings(can_sleep))
+			delivered = 1;
+#else
+		(void)can_sleep;
+#endif
+		if (!__atomic_load_n(&hl_async_waiter_count, __ATOMIC_ACQUIRE)) {
+			if (!__atomic_load_n(&hl_async_poll_pending,
+					     __ATOMIC_SEQ_CST))
+				break;
+			continue;
+		}
+		if (unlikely(!hl_poll_buf)) {
+			__sz cap = hyperlight_dispatch_max_call();
+
+			hl_poll_buf = cap ?
+				uk_malloc(uk_alloc_get_default(), cap) : NULL;
+			if (unlikely(!hl_poll_buf))
+				break;
+			hl_poll_cap = cap;
+		}
 		if (hl_hcall_vecbytes("AsyncHostCallPoll", NULL, 0,
 				      hl_poll_buf, hl_poll_cap, &len) < 0 ||
 		    len == 0)
@@ -1607,6 +1627,10 @@ static int hl_async_poll_completions(void)
 		    !__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST))
 			break;
 	}
+#ifdef CONFIG_LIBHOSTSOCK
+	if (hostsock_poll_rings(can_sleep))
+		delivered = 1;
+#endif
 	return delivered;
 }
 
@@ -2227,12 +2251,15 @@ int hyperlight_step_halt(__nsec wakeup_time)
 	if (hl_transport_barred())
 		return 1;
 #if CONFIG_LIBDEVFS
-	if (hl_async_poll_completions())
+	if (hl_async_poll_completions(0))
 		return 1;
 	/* Immediate network replies make threads runnable again. Let the
 	 * existing idle loop schedule them before declaring the VM blocked.
 	 */
 	if (!hl_async_can_yield() && hl_async_flush())
+		return 1;
+#elif defined(CONFIG_LIBHOSTSOCK)
+	if (hostsock_poll_rings(0))
 		return 1;
 #endif
 #if CONFIG_HYPERLIGHT_SMP_SCHED
@@ -2254,14 +2281,19 @@ int hyperlight_step_halt(__nsec wakeup_time)
 #if CONFIG_LIBDEVFS
 			if (hl_async_flush())
 				return 1;
-			if (hl_async_poll_completions())
+			if (hl_async_poll_completions(0))
+				return 1;
+#elif defined(CONFIG_LIBHOSTSOCK)
+			if (hostsock_poll_rings(0))
 				return 1;
 #endif
 			if (hl_pump_active && cur == hl_pump_idle) {
 				uk_schedcoop_park_bsp(uk_sched_current(),
 						      wakeup_time);
 #if CONFIG_LIBDEVFS
-				(void)hl_async_poll_completions();
+				(void)hl_async_poll_completions(0);
+#elif defined(CONFIG_LIBHOSTSOCK)
+				(void)hostsock_poll_rings(0);
 #endif
 			}
 			ukplat_smp_poll();
@@ -2270,7 +2302,14 @@ int hyperlight_step_halt(__nsec wakeup_time)
 #if CONFIG_LIBDEVFS
 		if (__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST)) {
 			uk_schedcoop_release_idle();
-			(void)hl_async_poll_completions();
+			(void)hl_async_poll_completions(0);
+			return 1;
+		}
+#endif
+#ifdef CONFIG_LIBHOSTSOCK
+		if (hostsock_rings_have_pending()) {
+			uk_schedcoop_release_idle();
+			(void)hostsock_poll_rings(0);
 			return 1;
 		}
 #endif
