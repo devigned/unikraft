@@ -369,23 +369,39 @@ struct uk_ofile *uk_fdtab_get(int fd)
 	return (struct uk_ofile *)v.p;
 }
 
+#define FDTAB_CLEANUP_BATCH 64
+
 static void fdtab_cleanup(struct uk_fdtab *tab, int all)
 {
 	struct uk_fmap *fmap = &tab->fmap;
+	void *batch[FDTAB_CLEANUP_BATCH];
+	size_t idx = 0;
 
-	for (int i = 0; i < UK_FDTAB_SIZE; i++) {
-		void *p;
+	while (idx < UK_FDTAB_SIZE) {
 		unsigned long flags;
+		unsigned int n = 0;
 
 		uk_spin_lock_irqsave(&tab->lock, flags);
-		p = uk_fmap_lookup(fmap, i);
-		if (p && (all || (fdtab_decode(p).flags & UK_FDTAB_CLOEXEC)))
-			uk_fmap_set(fmap, i, NULL);
-		else
-			p = NULL;
+		for (idx = uk_bmap_find_next_set(&fmap->bmap, idx);
+		     idx < UK_FDTAB_SIZE;
+		     idx = uk_bmap_find_next_set(&fmap->bmap, idx + 1)) {
+			void *p = fmap->map[idx];
+
+			if (!p)
+				continue;
+			if (all || (fdtab_decode(p).flags & UK_FDTAB_CLOEXEC)) {
+				uk_fmap_set(fmap, (int)idx, NULL);
+				batch[n++] = p;
+				if (n == FDTAB_CLEANUP_BATCH) {
+					idx++;
+					break;
+				}
+			}
+		}
 		uk_spin_unlock_irqrestore(&tab->lock, flags);
-		if (p) {
-			struct fdval v = fdtab_decode(p);
+
+		for (unsigned int j = 0; j < n; j++) {
+			struct fdval v = fdtab_decode(batch[j]);
 
 			file_rel(v.p, v.flags);
 		}
@@ -407,8 +423,14 @@ static int fdtab_handle_execve(void *data)
 	struct posix_process_execve_event_data *edat = data;
 	struct uk_fdtab **slot = &uk_thread_uktls_var(edat->thread, active_fdtab);
 	struct uk_fdtab *old = *slot;
-	struct uk_fdtab *tab = fdtab_duplicate(old);
+	struct uk_fdtab *tab;
 
+	if (uk_refcount_read(&old->refcnt) == 1) {
+		fdtab_cleanup(old, 0);
+		return UK_EVENT_HANDLED_CONT;
+	}
+
+	tab = fdtab_duplicate(old);
 	if (!tab)
 		return -ENOMEM;
 	*slot = tab;
@@ -474,13 +496,17 @@ static struct uk_fdtab *fdtab_duplicate(struct uk_fdtab *tab)
 	uk_spin_init(&ret->lock);
 	uk_fmap_init(&ret->fmap);
 	uk_spin_lock_irqsave(&tab->lock, flags);
-	for (int i = 0; i < UK_FDTAB_SIZE; i++) {
-		struct fdval v = _fdtab_get(tab, i);
-		const void *entry = NULL;
+	for (size_t i = uk_bmap_find_next_set(&tab->fmap.bmap, 0);
+	     i < UK_FDTAB_SIZE;
+	     i = uk_bmap_find_next_set(&tab->fmap.bmap, i + 1)) {
+		void *p = tab->fmap.map[i];
 
-		if (v.p)
-			entry = fdtab_encode(v.p, v.flags);
-		uk_fmap_set(&ret->fmap, i, entry);
+		if (p) {
+			struct fdval v = fdtab_decode(p);
+
+			file_acq(v.p, v.flags);
+			uk_fmap_set(&ret->fmap, (int)i, p);
+		}
 	}
 	uk_spin_unlock_irqrestore(&tab->lock, flags);
 	return ret;
