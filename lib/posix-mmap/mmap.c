@@ -71,8 +71,21 @@ static inline unsigned long prot_to_attr(int prot)
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS
 #include <uk/process.h>
 #define MMAP_OWNER() uk_process_mmap_owner()
+#define MMAP_CACHE_TRY_GET(vas, l, fl, out) \
+	uk_process_mmap_cache_try_get((vas), (l), (fl), (out))
+#define MMAP_CACHE_TRY_PUT(vas, va, l) \
+	uk_process_mmap_cache_try_put((vas), (va), (l))
+#define MMAP_EVICT_ZOMBIES_LOCKED(vas, va, l) \
+	uk_process_mmap_evict_range_locked((vas), (va), (l))
+#define MMAP_RECLAIM_CACHES(vas) \
+	uk_process_mmap_reclaim_caches(vas)
 #else
 #define MMAP_OWNER() NULL
+#define MMAP_CACHE_TRY_GET(vas, l, fl, out) 0
+#define MMAP_CACHE_TRY_PUT(vas, va, l) 0
+#define MMAP_EVICT_ZOMBIES_LOCKED(vas, va, l) \
+	do { (void)(vas); (void)(va); (void)(l); } while (0)
+#define MMAP_RECLAIM_CACHES(vas) ((void)(vas), 0UL)
 #endif
 
 /* The Linux ELF loader maps executables and libraries privately from
@@ -313,6 +326,14 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	/* Linux will always align len to the selected page size */
 	len = UK_PAGING_PAGE_Lx_ALIGN_UP(len, lvl);
 
+	if ((flags & MAP_ANONYMOUS) && !(flags & MAP_HUGETLB) &&
+	    !(vflags & UK_VMA_MAP_SHARED) && vaddr == UK_PAGING_VADDR_ANY &&
+	    align_order == 0 && vattr == UK_PAGING_PAGE_ATTR_PROT_RW &&
+	    MMAP_CACHE_TRY_GET(vas, len, flags, &vaddr)) {
+		*addr = (void *)vaddr;
+		return 0;
+	}
+
 	if (flags & MAP_POPULATE)
 		vflags |= UK_VMA_MAP_POPULATE;
 
@@ -320,8 +341,16 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	/* MAP_NONBLOCKED: Ignored for now */
 	/* MAP_NORESERVE : Ignored for now */
 
-	rc = uk_vma_map_owned(vas, &vaddr, len, vattr, vflags, NULL, vops,
-			      vargs, MMAP_OWNER());
+	if (vaddr != UK_PAGING_VADDR_ANY) {
+		uk_vas_lock(vas);
+		MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, len);
+		rc = uk_vma_map_owned(vas, &vaddr, len, vattr, vflags, NULL,
+				      vops, vargs, MMAP_OWNER());
+		uk_vas_unlock(vas);
+	} else {
+		rc = uk_vma_map_owned(vas, &vaddr, len, vattr, vflags, NULL,
+				      vops, vargs, MMAP_OWNER());
+	}
 	if (unlikely(rc && !(flags & MAP_FIXED) &&
 		     vaddr != UK_PAGING_VADDR_ANY)) {
 		/* If addr was meant as a hint and we fail to map, we retry
@@ -376,7 +405,11 @@ UK_SYSCALL_R_DEFINE(int, munmap, void *, addr, size_t, len)
 	if (unlikely(len == 0 || mmap_align_len(vaddr, len, &alen)))
 		return -EINVAL;
 
+	if (MMAP_CACHE_TRY_PUT(vas, vaddr, alen))
+		return 0;
+
 	uk_vas_lock(vas);
+	MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, alen);
 	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
 	if (likely(!rc))
 		rc = uk_vma_unmap(vas, vaddr, alen, 0);
@@ -427,6 +460,7 @@ static int do_mremap_locked(struct uk_vas *vas, void *addr, size_t old_len,
 			return -EINVAL;
 	}
 
+	MMAP_EVICT_ZOMBIES_LOCKED(vas, start, MAX(old_len, new_len));
 	vma = uk_vma_find(vas, start);
 	if (!vma)
 		return -EFAULT;
@@ -553,6 +587,7 @@ UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 #endif /* MMAP_ROSHARE */
 
 	uk_vas_lock(vas);
+	MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, alen);
 	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
 	if (likely(!rc))
 		rc = uk_vma_set_attr(vas, vaddr, alen, vattr,
@@ -598,6 +633,7 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 	}
 
 	uk_vas_lock(vas);
+	MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, alen);
 	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
 	if (likely(!rc))
 		rc = uk_vma_advise(vas, vaddr, alen, vadvice,
@@ -867,6 +903,8 @@ static void mmap_roshare_reclaim(struct uk_pagetable *pt,
 	}
 	uk_smp_unlock(&roshare_lock, irqf);
 	roshare_free_list(reap);
+	if (freed < want_pages)
+		freed += MMAP_RECLAIM_CACHES(uk_vas_get_active());
 	if (freed < want_pages && pt)
 		(void)uk_paging_pt_reclaim_empty(pt, want_pages - freed);
 }
@@ -1672,6 +1710,8 @@ static int do_mmap_private_copy(void **addr, size_t len, int prot, int flags,
 				rc = -ENOMEM;
 				goto out_roshare;
 			}
+			if (vaddr != UK_PAGING_VADDR_ANY)
+				MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, len);
 			if (replace) {
 				rc = uk_vma_check_owner(vas, vaddr, len, owner);
 				if (unlikely(rc))
@@ -1721,6 +1761,8 @@ out_roshare:
 		rc = -ENOMEM;
 		goto err_free_all;
 	}
+	if (vaddr != UK_PAGING_VADDR_ANY)
+		MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, len);
 	if (replace) {
 		rc = uk_vma_check_owner(vas, vaddr, len, owner);
 		if (unlikely(rc))

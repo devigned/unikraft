@@ -51,6 +51,9 @@ void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 			   unsigned long nr_pages, int full_flush);
 void ukplat_smp_poll(void);
 void ukplat_smp_poll_cpu(unsigned int me);
+__u64 ukplat_smp_full_flush_seq(unsigned int cpu);
+__u64 ukplat_smp_full_flush_leave_seq(unsigned int cpu);
+void ukplat_smp_note_local_full_flush(unsigned int cpu);
 #if !defined(__aarch64__)
 void ukplat_smp_spin_hint(unsigned int me, unsigned int spins);
 #endif
@@ -161,6 +164,13 @@ static inline void ukplat_smp_sync_range(__u64 cpumask __unused,
 }
 static inline void ukplat_smp_poll(void) {}
 static inline void ukplat_smp_poll_cpu(unsigned int me __unused) {}
+static inline __u64 ukplat_smp_full_flush_seq(unsigned int cpu __unused)
+{
+	return 0;
+}
+static inline void ukplat_smp_note_local_full_flush(unsigned int cpu __unused)
+{
+}
 static inline void ukplat_smp_kick(unsigned int cpu __unused) {}
 static inline int ukplat_smp_pt_bound(const struct uk_pagetable *pt __unused)
 {

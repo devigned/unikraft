@@ -2098,6 +2098,117 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 	return rc;
 }
 
+int uk_paging_page_harvest_anon(struct uk_pagetable *pt, __vaddr_t vaddr,
+				unsigned long pages, __paddr_t *frames_out,
+				unsigned long *present_out)
+{
+	unsigned long i, present = 0;
+	int rc = 0;
+
+	if (unlikely(!pt || !frames_out || !present_out || pages == 0))
+		return -EINVAL;
+	UK_ASSERT(UK_PAL_PAGE_ALIGNED(vaddr));
+
+	uk_paging_pt_lock(pt);
+	for (i = 0; i < pages; i++) {
+		__vaddr_t cur = vaddr + (i << UK_PAL_PAGE_SHIFT);
+		__vaddr_t pt_v = pt->pt_vbase;
+		unsigned int lvl = UK_PAL_PT_LEVELS - 1;
+		__pte_t pte;
+
+		rc = pg_pt_walk(pt, &pt_v, cur, &lvl, UK_PAL_PAGE_LEVEL, &pte);
+		if (unlikely(rc))
+			goto out;
+		if (lvl > UK_PAL_PAGE_LEVEL) {
+			if (UK_PAL_PT_Lx_PTE_PRESENT(pte, lvl)) {
+				rc = -EBUSY;
+				goto out;
+			}
+			frames_out[i] = UK_PAL_PADDR_INV;
+			continue;
+		}
+		if (!UK_PAL_PT_Lx_PTE_PRESENT(pte, UK_PAL_PAGE_LEVEL)) {
+			frames_out[i] = UK_PAL_PADDR_INV;
+			continue;
+		}
+		frames_out[i] = UK_PAL_PT_Lx_PTE_PADDR(pte, UK_PAL_PAGE_LEVEL);
+		present++;
+	}
+
+	for (i = 0; i < pages; i++) {
+		__vaddr_t cur, pt_v;
+		unsigned int lvl;
+		__pte_t pte;
+
+		if (frames_out[i] == UK_PAL_PADDR_INV)
+			continue;
+		cur = vaddr + (i << UK_PAL_PAGE_SHIFT);
+		pt_v = pt->pt_vbase;
+		lvl = UK_PAL_PT_LEVELS - 1;
+		rc = pg_pt_walk(pt, &pt_v, cur, &lvl, UK_PAL_PAGE_LEVEL, &pte);
+		UK_ASSERT(rc == 0 && lvl == UK_PAL_PAGE_LEVEL);
+		rc = uk_pal_pte_write(
+			pt_v, UK_PAL_PAGE_LEVEL,
+			UK_PAL_PT_Lx_IDX(cur, UK_PAL_PAGE_LEVEL),
+			UK_PAL_PT_Lx_PTE_INVALID(UK_PAL_PAGE_LEVEL));
+		if (unlikely(rc))
+			break;
+		pg_mark_stale_range(pt, cur, UK_PAL_PAGE_LEVEL);
+#ifndef CONFIG_UKPLAT_SMP_SYNC
+		if (pt == pg_active_pt)
+			uk_pal_tlb_flush_entry(cur);
+#endif
+#ifdef CONFIG_LIBUKPAGING_STATS
+		UK_ASSERT(pt->nr_lx_pages[UK_PAL_PAGE_LEVEL] > 0);
+		pt->nr_lx_pages[UK_PAL_PAGE_LEVEL]--;
+#endif
+	}
+	*present_out = present;
+out:
+	uk_paging_pt_unlock(pt);
+	return rc;
+}
+
+int uk_paging_page_reinstall_anon(struct uk_pagetable *pt, __vaddr_t vaddr,
+				  unsigned long pages, const __paddr_t *frames,
+				  unsigned long attr)
+{
+	unsigned long i;
+	int rc = 0;
+
+	if (unlikely(!pt || !frames || pages == 0))
+		return -EINVAL;
+	UK_ASSERT(UK_PAL_PAGE_ALIGNED(vaddr));
+
+	uk_paging_pt_lock(pt);
+	for (i = 0; i < pages; i++) {
+		if (frames[i] == UK_PAL_PADDR_INV)
+			continue;
+		rc = pg_page_mapx(
+			pt, pt->pt_vbase, UK_PAL_PT_LEVELS - 1,
+			vaddr + (i << UK_PAL_PAGE_SHIFT), frames[i],
+			UK_PAL_PAGE_SIZE, attr,
+			UK_PAGING_PAGE_FLAG_SIZE(UK_PAL_PAGE_LEVEL) |
+			UK_PAGING_PAGE_FLAG_FORCE_SIZE,
+			UK_PAL_PT_Lx_PTE_INVALID(UK_PAL_PAGE_LEVEL),
+			UK_PAL_PAGE_LEVEL, __NULL);
+		if (unlikely(rc)) {
+			if (i > 0) {
+				(void)pg_page_unmap(
+					pt, pt->pt_vbase, UK_PAL_PT_LEVELS - 1,
+					vaddr, i << UK_PAL_PAGE_SHIFT,
+					UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+				pg_sync_tlb(pt);
+#endif
+			}
+			break;
+		}
+	}
+	uk_paging_pt_unlock(pt);
+	return rc;
+}
+
 __paddr_t uk_paging_virt_to_phys(__vaddr_t address)
 {
 	struct uk_pagetable *pt = uk_paging_pt_get_active();

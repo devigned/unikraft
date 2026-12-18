@@ -276,14 +276,36 @@ static struct uk_vma *vmem_vma_find(struct uk_vas *vas, __vaddr_t vaddr,
 	return __NULL;
 }
 
+static unsigned long (*vmem_reclaim_locked)(struct uk_vas *vas);
+
+void uk_vmem_set_reclaim_locked(unsigned long (*fn)(struct uk_vas *vas))
+{
+	__atomic_store_n(&vmem_reclaim_locked, fn, __ATOMIC_RELEASE);
+}
+
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr)
 {
 	const struct uk_vma *vma;
 
 	vmem_lock(vas);
 	vma = vmem_vma_find(vas, vaddr, 0);
+	if (vma && (vma->flags & UK_VMA_FLAG_ZOMBIE))
+		vma = __NULL;
 	vmem_unlock(vas);
 	return vma;
+}
+
+struct uk_vma *uk_vma_find_mut_locked(struct uk_vas *vas, __vaddr_t vaddr,
+				      __sz len)
+{
+	return vmem_vma_find(vas, vaddr, len);
+}
+
+void uk_vma_drop_zombie_locked(struct uk_vas *vas, struct uk_vma *vma)
+{
+	UK_ASSERT(vas && vma && vma->vas == vas);
+	UK_ASSERT(vma->flags & UK_VMA_FLAG_ZOMBIE);
+	vmem_vma_unlink_and_free(vma);
 }
 
 void uk_vas_lock(struct uk_vas *vas)
@@ -471,6 +493,9 @@ static inline int vmem_vma_can_merge(struct uk_vma *vma, struct uk_vma *next)
 	UK_ASSERT(vma);
 	UK_ASSERT(next);
 	UK_ASSERT(vma->vas == next->vas);
+
+	if ((vma->flags | next->flags) & UK_VMA_FLAG_ZOMBIE)
+		return 0;
 
 	return ((vma->end == next->start) &&
 		(vma->ops == next->ops) &&
@@ -1316,6 +1341,26 @@ found_va:
 					 });
 		if (rc == VMEM_POPULATE_STOP)
 			rc = 0;
+		if (unlikely(rc == -ENOMEM)) {
+			unsigned long (*reclaim)(struct uk_vas *) =
+				__atomic_load_n(&vmem_reclaim_locked,
+						__ATOMIC_ACQUIRE);
+
+			if (reclaim && reclaim(vas) > 0) {
+				VMA_UNMAP(vma, vma->start, uk_vma_len(vma));
+				uk_paging_pt_flush(vas->pt);
+				rc = uk_paging_page_mapx(
+					vas->pt, vma->start, 0,
+					len >> UK_PAGING_PAGE_Lx_SHIFT(algn_lvl),
+					vma->attr, flgs,
+					&(struct uk_paging_page_mapx){
+						.map = vmem_mapx_populate,
+						.ctx = vma,
+					});
+				if (rc == VMEM_POPULATE_STOP)
+					rc = 0;
+			}
+		}
 		if (unlikely(rc)) {
 			/* If the address range replaces existing mappings, we
 			 * have an unrecoverable error and the address range
@@ -1700,6 +1745,15 @@ int uk_vma_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 
 	vmem_lock(vas);
 	rc = vmem_do_advise(vas, vaddr, len, advice, flags);
+	if (unlikely(rc == -ENOMEM)) {
+		unsigned long (*reclaim)(struct uk_vas *) =
+			__atomic_load_n(&vmem_reclaim_locked, __ATOMIC_ACQUIRE);
+
+		if (reclaim && reclaim(vas) > 0) {
+			uk_paging_pt_flush(vas->pt);
+			rc = vmem_do_advise(vas, vaddr, len, advice, flags);
+		}
+	}
 	vmem_unlock(vas);
 	return rc;
 }
@@ -1987,7 +2041,7 @@ static int vmem_do_pagefault(struct uk_vas *vas, __vaddr_t vaddr,
 	 * a virtual memory area, fail early.
 	 */
 	ctx.vma = vmem_vma_find(vas, vaddr, 0);
-	if (unlikely(!ctx.vma))
+	if (unlikely(!ctx.vma || (ctx.vma->flags & UK_VMA_FLAG_ZOMBIE)))
 		return -EFAULT;
 
 	UK_ASSERT(vaddr >= ctx.vma->start && vaddr < ctx.vma->end);
@@ -2103,6 +2157,15 @@ int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 
 	vmem_lock(vas);
 	rc = vmem_do_pagefault(vas, vaddr, type, regs);
+	if (unlikely(rc == -ENOMEM)) {
+		unsigned long (*reclaim)(struct uk_vas *) =
+			__atomic_load_n(&vmem_reclaim_locked, __ATOMIC_ACQUIRE);
+
+		if (reclaim && reclaim(vas) > 0) {
+			uk_paging_pt_flush(vas->pt);
+			rc = vmem_do_pagefault(vas, vaddr, type, regs);
+		}
+	}
 	vmem_unlock(vas);
 	return rc;
 }

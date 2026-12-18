@@ -68,6 +68,12 @@ extern unsigned long sched_have_pending_events;
 
 static __u64 smp_online __align(8) = 1;	/* the BSP */
 
+struct smp_flush_seq {
+	__u64 seq;
+} __align(64);
+struct smp_flush_seq smp_full_flush_seq[MAXCPU];
+UK_CTASSERT(sizeof(smp_full_flush_seq[0]) == 64);
+
 UK_CTASSERT(MAXCPU <= 64);
 
 /* Guest features: FEATURE_SMP (bit 0) for fresh boot, up to MAXCPU vCPUs. */
@@ -111,15 +117,39 @@ void ukplat_smp_poll(void)
 {
 }
 
+__u64 ukplat_smp_full_flush_seq(unsigned int cpu)
+{
+	if (unlikely(cpu >= MAXCPU))
+		return 0;
+	return __atomic_load_n(&smp_full_flush_seq[cpu].seq, __ATOMIC_SEQ_CST);
+}
+
+__u64 ukplat_smp_full_flush_leave_seq(unsigned int cpu)
+{
+	return ukplat_smp_full_flush_seq(cpu);
+}
+
+void ukplat_smp_note_local_full_flush(unsigned int cpu)
+{
+	if (likely(cpu < MAXCPU))
+		__atomic_add_fetch(&smp_full_flush_seq[cpu].seq, 1,
+				   __ATOMIC_SEQ_CST);
+}
+
 #define SMP_TLBI_MAX_PAGES	64UL
 
 void ukplat_smp_sync(void)
 {
+	unsigned int me = ukplat_smp_idx();
+
 	__asm__ __volatile__("dsb ish\n\t"
 			     "tlbi vmalle1is\n\t"
 			     "dsb ish\n\t"
 			     "isb"
 			     ::: "memory");
+	if (likely(me < MAXCPU))
+		__atomic_add_fetch(&smp_full_flush_seq[me].seq, 1,
+				   __ATOMIC_SEQ_CST);
 }
 
 void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
@@ -158,6 +188,9 @@ void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 				     "dsb nsh\n\t"
 				     "isb"
 				     ::: "memory");
+		if (likely(me < MAXCPU))
+			__atomic_add_fetch(&smp_full_flush_seq[me].seq, 1,
+					   __ATOMIC_SEQ_CST);
 	} else {
 		ukplat_smp_sync();
 	}

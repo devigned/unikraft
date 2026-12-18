@@ -56,6 +56,10 @@ ENTRY(\name)
 	movq	%cr3, %rcx
 	movq	%rcx, %cr3
 .Lflush_done_\@:
+	movq	%rdi, %rcx
+	shlq	$6, %rcx
+	leaq	smp_full_flush_seq(%rip), %rdx
+	lock addq $1, (%rdx, %rcx)
 .endif
 	movq	%cr4, %rax
 	orq	$(UK_ARCH_X86_64_CR4_OSFXSR | UK_ARCH_X86_64_CR4_OSXMMEXCPT | UK_ARCH_X86_64_CR4_FSGSBASE), %rax

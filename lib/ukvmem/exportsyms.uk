@@ -7,6 +7,9 @@ uk_vas_unlock
 uk_vas_nopaging_cpu
 
 uk_vma_find
+uk_vma_find_mut_locked
+uk_vma_drop_zombie_locked
+uk_vmem_set_reclaim_locked
 uk_vma_retype
 uk_vma_map
 uk_vma_map_owned

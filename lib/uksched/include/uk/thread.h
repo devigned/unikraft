@@ -93,6 +93,7 @@ struct uk_thread {
 	struct uk_thread *reap_next;
 	__u64 reap_ticket;
 	__u64 cpu_seen;
+	__nsec rq_since;		/**< Timestamp queued on run_queue */
 	unsigned int migrate_to;	/**< Target CPU + 1 for uk_sched_migrate_self */
 #endif
 };

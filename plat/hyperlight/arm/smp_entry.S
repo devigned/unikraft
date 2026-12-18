@@ -90,6 +90,17 @@ ENTRY(hl_smp_ap_resume)
 	tlbi	vmalle1
 	dsb	ish
 	isb
+	mrs	x9, tpidrro_el0
+	cmp	x9, #MAXCPU
+	b.hs	.Lresume_noflush
+	adrp	x10, smp_full_flush_seq
+	add	x10, x10, #:lo12:smp_full_flush_seq
+	add	x10, x10, x9, lsl #6
+1:	ldxr	x11, [x10]
+	add	x11, x11, #1
+	stlxr	w12, x11, [x10]
+	cbnz	w12, 1b
+	dmb	ish
 	b	.Lresume_noflush
 END(hl_smp_ap_resume)
 

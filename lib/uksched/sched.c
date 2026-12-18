@@ -558,16 +558,19 @@ static inline void sched_flush_local_tlb(void)
 		__asm__ __volatile__("mov %0, %%cr4"
 				     : : "r"(r & ~0x80UL) : "memory");
 		__asm__ __volatile__("mov %0, %%cr4" : : "r"(r) : "memory");
+		ukplat_smp_note_local_full_flush(uk_sched_cpu_idx());
 		return;
 	}
 	__asm__ __volatile__("mov %%cr3, %0\n\tmov %0, %%cr3"
 			     : "=r"(r) : : "memory");
+	ukplat_smp_note_local_full_flush(uk_sched_cpu_idx());
 #elif defined(__aarch64__)
 	__asm__ __volatile__("dsb nshst\n\t"
 			     "tlbi vmalle1\n\t"
 			     "dsb nsh\n\t"
 			     "isb"
 			     : : : "memory");
+	ukplat_smp_note_local_full_flush(uk_sched_cpu_idx());
 #endif
 }
 

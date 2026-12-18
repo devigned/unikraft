@@ -853,6 +853,14 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 			    unsigned long pages, unsigned long new_attr,
 			    unsigned long flags);
 
+int uk_paging_page_harvest_anon(struct uk_pagetable *pt, __vaddr_t vaddr,
+				unsigned long pages, __paddr_t *frames_out,
+				unsigned long *present_out);
+
+int uk_paging_page_reinstall_anon(struct uk_pagetable *pt, __vaddr_t vaddr,
+				  unsigned long pages, const __paddr_t *frames,
+				  unsigned long attr);
+
 /**
  * Translates a virtual address to the corresponding physical address on
  * the currently active page table.

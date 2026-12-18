@@ -57,9 +57,12 @@ static void sq_del(struct schedcoop_cpu *q, struct uk_thread *t)
 #if CONFIG_UKPLAT_SMP_SYNC
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
 extern void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
+extern void uk_process_leave_thread_cpu(struct uk_thread *t, unsigned int cpu);
 #define schedcoop_note_cpu(t, cpu)	uk_process_note_thread_cpu((t), (cpu))
+#define schedcoop_leave_cpu(t, cpu)	uk_process_leave_thread_cpu((t), (cpu))
 #else
 #define schedcoop_note_cpu(t, cpu)	do { (void)(t); (void)(cpu); } while (0)
+#define schedcoop_leave_cpu(t, cpu)	do { (void)(t); (void)(cpu); } while (0)
 #endif
 
 struct schedcoop_hold_slot {
@@ -72,6 +75,7 @@ static __u64 schedcoop_busy_cpus __align(64);
 extern unsigned long sched_have_pending_events;
 
 #define SCHEDCOOP_PREPARK_SPIN_NS	4000ULL
+#define SCHEDCOOP_STEAL_MIN_WAIT_NS	10000ULL
 
 static inline int schedcoop_all_aps_parked_seq_cst(unsigned int count)
 {
@@ -162,8 +166,9 @@ static unsigned int schedcoop_assist_ap(struct uk_sched *s, unsigned int cpu)
 	return 0;
 }
 
-static unsigned int schedcoop_find_victim(struct schedcoop *c,
-					  unsigned int cpu)
+static unsigned int schedcoop_find_victim_ex(struct schedcoop *c,
+					     unsigned int cpu, __nsec now,
+					     __nsec *retry_until)
 {
 	unsigned int count = ukplat_smp_count();
 	unsigned int best_v = ~0U, best_load = 1;
@@ -172,6 +177,7 @@ static unsigned int schedcoop_find_victim(struct schedcoop *c,
 		unsigned int v = (cpu + 1 + k) % count;
 		struct schedcoop_cpu *qv;
 		unsigned int load;
+		__nsec since;
 
 		if (!uk_sched_cpu_is_ready(v))
 			continue;
@@ -180,12 +186,31 @@ static unsigned int schedcoop_find_victim(struct schedcoop *c,
 			continue;
 		load = __atomic_load_n(&qv->rq_len, __ATOMIC_RELAXED) +
 		       __atomic_load_n(&qv->active_nonidle, __ATOMIC_RELAXED);
+		if (load <= 1)
+			continue;
+		since = __atomic_load_n(&qv->rq_head_since, __ATOMIC_RELAXED);
+		if (since && (now <= since ||
+			      (__u64)(now - since) <
+			      SCHEDCOOP_STEAL_MIN_WAIT_NS)) {
+			__nsec due = since + SCHEDCOOP_STEAL_MIN_WAIT_NS;
+
+			if (retry_until && (!*retry_until || due < *retry_until))
+				*retry_until = due;
+			continue;
+		}
 		if (load > best_load) {
 			best_load = load;
 			best_v = v;
 		}
 	}
 	return best_v;
+}
+
+static unsigned int schedcoop_find_victim(struct schedcoop *c,
+					  unsigned int cpu)
+{
+	return schedcoop_find_victim_ex(c, cpu, ukplat_monotonic_clock(),
+					__NULL);
 }
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
 
@@ -279,7 +304,8 @@ static void schedcoop_schedule(struct uk_sched *s)
 	} else {
 #if CONFIG_UKPLAT_SMP_SYNC
 		if (!(cpu && __atomic_load_n(&ap_hold(cpu), __ATOMIC_RELAXED))) {
-			unsigned int v = schedcoop_find_victim(c, cpu);
+			unsigned int v = schedcoop_find_victim_ex(c, cpu, now,
+								  __NULL);
 
 			if (v != ~0U) {
 				unsigned int lo = MIN(cpu, v), hi = MAX(cpu, v);
@@ -324,6 +350,11 @@ static void schedcoop_schedule(struct uk_sched *s)
 						    uk_thread_is_stopped(t) ||
 						    uk_thread_is_exited(t))
 							continue;
+						if (t->rq_since &&
+						    ((__nsec)now <= t->rq_since ||
+						     ((__nsec)now - t->rq_since) <
+						     SCHEDCOOP_STEAL_MIN_WAIT_NS))
+							continue;
 						if (__atomic_load_n(&t->oncpu,
 							__ATOMIC_ACQUIRE) ||
 						    schedcoop_is_current(t))
@@ -351,6 +382,8 @@ static void schedcoop_schedule(struct uk_sched *s)
 				if (next != q->idle)
 					q->dispatch_seq++;
 				if (next != prev) {
+					if (prev != q->idle)
+						schedcoop_leave_cpu(prev, cpu);
 					if (mig_raw &&
 					    uk_thread_is_runnable(prev) &&
 					    !uk_thread_is_stopped(prev))
@@ -407,6 +440,8 @@ static void schedcoop_schedule(struct uk_sched *s)
 	 */
 	if (next != prev) {
 #if CONFIG_UKPLAT_SMP_SYNC
+		if (prev != q->idle)
+			schedcoop_leave_cpu(prev, cpu);
 		if (mig_raw && uk_thread_is_runnable(prev) &&
 		    !uk_thread_is_stopped(prev))
 			uk_sched_stage_migrate(
@@ -746,11 +781,17 @@ void uk_schedcoop_park_bsp(struct uk_sched *s, __nsec until)
 	q->idle_return_time = until;
 	uk_sched_cpu_unlock(0, flags);
 
-	if (schedcoop_find_victim(c, 0) != ~0U) {
-		flags = uk_sched_cpu_lock(0);
-		__atomic_store_n(&uk_sched_cpu_parked[0], 0, __ATOMIC_SEQ_CST);
-		uk_sched_cpu_unlock(0, flags);
-		return;
+	{
+		__nsec steal_due = until;
+
+		if (schedcoop_find_victim_ex(c, 0, now, &steal_due) != ~0U) {
+			flags = uk_sched_cpu_lock(0);
+			__atomic_store_n(&uk_sched_cpu_parked[0], 0,
+					 __ATOMIC_SEQ_CST);
+			uk_sched_cpu_unlock(0, flags);
+			return;
+		}
+		until = steal_due;
 	}
 
 	ukplat_smp_idle(until);
@@ -845,36 +886,44 @@ static __noreturn void ap_idle_thread_fn(void *argp)
 					    __ATOMIC_SEQ_CST));
 		uk_sched_cpu_unlock(cpu, flags);
 
-		if (!__atomic_load_n(&ap_hold(cpu), __ATOMIC_RELAXED) &&
-		    schedcoop_find_victim(c, cpu) != ~0U) {
-			flags = uk_sched_cpu_lock(cpu);
-			if (!ap_hold(cpu)) {
-				unsigned int seq = q->dispatch_seq;
+		if (!__atomic_load_n(&ap_hold(cpu), __ATOMIC_RELAXED)) {
+			__nsec steal_due = until;
 
-				__atomic_store_n(&uk_sched_cpu_parked[cpu], 0,
-						 __ATOMIC_SEQ_CST);
-				uk_sched_cpu_unlock(cpu, flags);
-				schedcoop_yield(&c->sched);
-				if (q->dispatch_seq != seq)
-					continue;
+			if (schedcoop_find_victim_ex(c, cpu, now,
+						     &steal_due) != ~0U) {
 				flags = uk_sched_cpu_lock(cpu);
-				if (UK_TAILQ_FIRST(&q->run_queue)) {
+				if (!ap_hold(cpu)) {
+					unsigned int seq = q->dispatch_seq;
+
+					__atomic_store_n(
+						&uk_sched_cpu_parked[cpu], 0,
+						__ATOMIC_SEQ_CST);
 					uk_sched_cpu_unlock(cpu, flags);
 					schedcoop_yield(&c->sched);
-					continue;
+					if (q->dispatch_seq != seq)
+						continue;
+					flags = uk_sched_cpu_lock(cpu);
+					if (UK_TAILQ_FIRST(&q->run_queue)) {
+						uk_sched_cpu_unlock(cpu, flags);
+						schedcoop_yield(&c->sched);
+						continue;
+					}
+					__atomic_store_n(
+						&uk_sched_cpu_parked[cpu], 1,
+						__ATOMIC_SEQ_CST);
+					kick_bsp = (__atomic_load_n(
+							&schedcoop_busy_cpus,
+							__ATOMIC_SEQ_CST) == 0 &&
+						    schedcoop_all_aps_parked_seq_cst(
+							count) &&
+						    __atomic_load_n(
+							&uk_sched_cpu_parked[0],
+							__ATOMIC_SEQ_CST));
 				}
-				__atomic_store_n(&uk_sched_cpu_parked[cpu], 1,
-						 __ATOMIC_SEQ_CST);
-				kick_bsp = (__atomic_load_n(
-						    &schedcoop_busy_cpus,
-						    __ATOMIC_SEQ_CST) == 0 &&
-					    schedcoop_all_aps_parked_seq_cst(
-						    count) &&
-					    __atomic_load_n(
-						    &uk_sched_cpu_parked[0],
-						    __ATOMIC_SEQ_CST));
+				uk_sched_cpu_unlock(cpu, flags);
+			} else {
+				until = steal_due;
 			}
-			uk_sched_cpu_unlock(cpu, flags);
 		}
 
 		if (kick_bsp)

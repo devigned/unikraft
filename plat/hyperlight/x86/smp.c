@@ -84,6 +84,14 @@ __u64 smp_gen __align(8);
 __u64 smp_online __align(8) = 1;	/* the BSP */
 struct smp_cpu smp_cpu[MAXCPU];
 
+struct smp_flush_seq {
+	__u64 seq;
+	__u64 inflight;
+} __align(64);
+struct smp_flush_seq smp_full_flush_seq[MAXCPU];
+UK_CTASSERT(__offsetof(struct smp_flush_seq, seq) == 0);
+UK_CTASSERT(sizeof(smp_full_flush_seq[0]) == 64);
+
 #define SMP_INVLPG_MAX_PAGES	32UL
 static uk_smp_lock_t smp_sync_lock = UK_SMP_LOCK_INITIALIZER();
 static __u64 smp_range_gen;
@@ -491,11 +499,43 @@ __u64 ukplat_smp_online(void)
 	return __atomic_load_n(&smp_online, __ATOMIC_ACQUIRE);
 }
 
+__u64 ukplat_smp_full_flush_seq(unsigned int cpu)
+{
+	if (unlikely(cpu >= MAXCPU))
+		return 0;
+	return __atomic_load_n(&smp_full_flush_seq[cpu].seq, __ATOMIC_SEQ_CST);
+}
+
+__u64 ukplat_smp_full_flush_leave_seq(unsigned int cpu)
+{
+	__u64 s1, inf, s2;
+
+	if (unlikely(cpu >= MAXCPU))
+		return 0;
+	do {
+		s1 = __atomic_load_n(&smp_full_flush_seq[cpu].seq,
+				     __ATOMIC_SEQ_CST);
+		inf = __atomic_load_n(&smp_full_flush_seq[cpu].inflight,
+				      __ATOMIC_SEQ_CST);
+		s2 = __atomic_load_n(&smp_full_flush_seq[cpu].seq,
+				     __ATOMIC_SEQ_CST);
+	} while (unlikely(s1 != s2));
+	return s2 + inf;
+}
+
+void ukplat_smp_note_local_full_flush(unsigned int cpu)
+{
+	if (likely(cpu < MAXCPU))
+		__atomic_add_fetch(&smp_full_flush_seq[cpu].seq, 1,
+				   __ATOMIC_SEQ_CST);
+}
+
 /* Discard this CPU's translations and paging-structure caches.  Both
  * writes are serialising, so they are also full barriers.
  */
 static void smp_flush_local(void)
 {
+	unsigned int me = ukplat_smp_idx();
 	unsigned long r;
 
 	__asm__ __volatile__("mov %%cr4, %0" : "=r"(r));
@@ -503,10 +543,16 @@ static void smp_flush_local(void)
 		__asm__ __volatile__("mov %0, %%cr4"
 				     : : "r"(r & ~CR4_PGE) : "memory");
 		__asm__ __volatile__("mov %0, %%cr4" : : "r"(r) : "memory");
+		if (likely(me < MAXCPU))
+			__atomic_add_fetch(&smp_full_flush_seq[me].seq, 1,
+					   __ATOMIC_SEQ_CST);
 		return;
 	}
 	__asm__ __volatile__("mov %%cr3, %0\n\tmov %0, %%cr3"
 			     : "=r"(r) : : "memory");
+	if (likely(me < MAXCPU))
+		__atomic_add_fetch(&smp_full_flush_seq[me].seq, 1,
+				   __ATOMIC_SEQ_CST);
 }
 
 /* Acknowledge @gen; never move backwards, even when an IPI handler
@@ -651,9 +697,35 @@ void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 			ok = ((status & 0xffffULL) == 0 &&
 			      ((status >> 32) & 0xfffULL) == 1);
 		} else {
+			__u64 rem = target_mask;
+
+			while (rem) {
+				unsigned int tc = __builtin_ctzll(rem);
+
+				rem &= rem - 1;
+				if (tc < MAXCPU)
+					__atomic_add_fetch(
+						&smp_full_flush_seq[tc].inflight,
+						1, __ATOMIC_SEQ_CST);
+			}
 			status = hv_do_hypercall(HVCALL_FLUSH_VA_SPACE,
 						 hv_flush_gpa[me], 0);
 			ok = ((status & 0xffffULL) == 0);
+			rem = target_mask;
+			while (rem) {
+				unsigned int tc = __builtin_ctzll(rem);
+
+				rem &= rem - 1;
+				if (tc < MAXCPU) {
+					if (likely(ok))
+						__atomic_add_fetch(
+							&smp_full_flush_seq[tc].seq,
+							1, __ATOMIC_SEQ_CST);
+					__atomic_sub_fetch(
+						&smp_full_flush_seq[tc].inflight,
+						1, __ATOMIC_SEQ_CST);
+				}
+			}
 		}
 		uk_pal_restore_irqf(hv_flags);
 		if (likely(ok))

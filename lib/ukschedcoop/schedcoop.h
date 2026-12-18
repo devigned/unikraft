@@ -6,6 +6,7 @@
 #ifndef __UK_SCHEDCOOP_SCHEDCOOP_H__
 #define __UK_SCHEDCOOP_SCHEDCOOP_H__
 
+#include <uk/plat/time.h>
 #include <uk/schedcoop.h>
 
 /*
@@ -19,6 +20,7 @@ struct schedcoop_cpu {
 	struct uk_thread *idle;
 	__nsec idle_return_time;
 	__nsec ts_prev_switch;
+	__nsec rq_head_since;
 	unsigned int rq_len;
 	unsigned int rq_stealable;
 	unsigned int active_nonidle;
@@ -42,13 +44,26 @@ static inline struct schedcoop *uksched2schedcoop(struct uk_sched *s)
 static inline void schedcoop_rq_add(struct schedcoop_cpu *q,
 				    struct uk_thread *t)
 {
+	__nsec now = 0;
+
 	UK_ASSERT(!(uk_thread_flags(t) & UK_THREADF_INRQ));
 	UK_TAILQ_INSERT_TAIL(&q->run_queue, t, queue);
 	uk_thread_flags_set(t, UK_THREADF_INRQ);
-	__atomic_store_n(&q->rq_len, q->rq_len + 1, __ATOMIC_RELAXED);
-	if (!uk_thread_is_pinned(t))
+	if (!uk_thread_is_pinned(t)) {
+#if CONFIG_UKPLAT_SMP_SYNC
+		now = ukplat_monotonic_clock();
+		__atomic_store_n(&t->rq_since, now, __ATOMIC_RELAXED);
+		if (q->rq_stealable == 0)
+			__atomic_store_n(&q->rq_head_since, now,
+					 __ATOMIC_RELAXED);
+#endif
+		__atomic_store_n(&q->rq_len, q->rq_len + 1, __ATOMIC_RELAXED);
 		__atomic_store_n(&q->rq_stealable, q->rq_stealable + 1,
 				 __ATOMIC_SEQ_CST);
+	} else {
+		(void)now;
+		__atomic_store_n(&q->rq_len, q->rq_len + 1, __ATOMIC_RELAXED);
+	}
 }
 
 static inline void schedcoop_rq_del(struct schedcoop_cpu *q,
@@ -63,6 +78,24 @@ static inline void schedcoop_rq_del(struct schedcoop_cpu *q,
 			UK_ASSERT(q->rq_stealable > 0);
 			__atomic_store_n(&q->rq_stealable, q->rq_stealable - 1,
 					 __ATOMIC_RELAXED);
+#if CONFIG_UKPLAT_SMP_SYNC
+			if (q->rq_stealable == 0) {
+				__atomic_store_n(&q->rq_head_since, 0,
+						 __ATOMIC_RELAXED);
+			} else {
+				struct uk_thread *it;
+
+				UK_TAILQ_FOREACH(it, &q->run_queue, queue) {
+					if (!uk_thread_is_pinned(it)) {
+						__atomic_store_n(
+							&q->rq_head_since,
+							it->rq_since,
+							__ATOMIC_RELAXED);
+						break;
+					}
+				}
+			}
+#endif
 		}
 	}
 }

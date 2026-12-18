@@ -1,9 +1,11 @@
 uk_paging_init
+uk_paging_page_harvest_anon
 uk_paging_page_kmap
 uk_paging_page_kunmap
 uk_paging_page_largest_level
 uk_paging_page_map
 uk_paging_page_mapx
+uk_paging_page_reinstall_anon
 uk_paging_page_set_attr
 uk_paging_page_split
 uk_paging_page_unmap

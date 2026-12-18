@@ -170,6 +170,7 @@ struct uk_vma {
 #define UK_VMA_FLAG_SHARED		0x2 /* Shared across processes */
 #define UK_VMA_FLAG_HUGEPAGE		0x4 /* Prefer opportunistic 2 MiB THP */
 #define UK_VMA_FLAG_NOHUGEPAGE		0x8 /* Forbid opportunistic 2 MiB THP */
+#define UK_VMA_FLAG_ZOMBIE		0x10 /* Unmapped cached VMA slot */
 	unsigned long flags;
 
 	/** Desired page level (-1 = no preference) */
@@ -506,6 +507,10 @@ void uk_vas_destroy(struct uk_vas *vas);
  *   Performing any operations on the virtual address space may free the VMA.
  */
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
+struct uk_vma *uk_vma_find_mut_locked(struct uk_vas *vas, __vaddr_t vaddr,
+				      __sz len);
+void uk_vma_drop_zombie_locked(struct uk_vas *vas, struct uk_vma *vma);
+void uk_vmem_set_reclaim_locked(unsigned long (*fn)(struct uk_vas *vas));
 
 /**
  * Gives the VMA that starts at @vaddr new operations and a new name, and
