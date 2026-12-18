@@ -34,6 +34,14 @@
 #define MAP_UNINITIALIZED 0x4000000
 #endif /* !MAP_UNINITIALIZED */
 
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#endif /* !MADV_HUGEPAGE */
+
+#ifndef MADV_NOHUGEPAGE
+#define MADV_NOHUGEPAGE 15
+#endif /* !MADV_NOHUGEPAGE */
+
 #ifndef MAP_ALIGNMENT_SHIFT
 #define MAP_ALIGNMENT_SHIFT 21
 #define MAP_ALIGNMENT_MASK  (0x1fU << MAP_ALIGNMENT_SHIFT)
@@ -484,6 +492,10 @@ static int do_mremap_locked(struct uk_vas *vas, void *addr, size_t old_len,
 		vflags |= UK_VMA_MAP_UNINITIALIZED;
 	if (vma->flags & UK_VMA_FLAG_SHARED)
 		vflags |= UK_VMA_MAP_SHARED;
+	if (vma->flags & UK_VMA_FLAG_HUGEPAGE)
+		vflags |= UK_VMA_MAP_HUGEPAGE;
+	if (vma->flags & UK_VMA_FLAG_NOHUGEPAGE)
+		vflags |= UK_VMA_MAP_NOHUGEPAGE;
 	if (vma->page_lvl >= 0)
 		vflags |= UK_VMA_MAP_SIZE(UK_PAGING_PAGE_Lx_SHIFT(vma->page_lvl));
 	rc = uk_vma_map_owned(vas, &extension, new_len - old_len, vma->attr,
@@ -570,6 +582,12 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 	switch (advice) {
 	case MADV_DONTNEED:
 		vadvice |= UK_VMA_ADV_DONTNEED;
+		break;
+	case MADV_HUGEPAGE:
+		vadvice |= UK_VMA_ADV_HUGEPAGE;
+		break;
+	case MADV_NOHUGEPAGE:
+		vadvice |= UK_VMA_ADV_NOHUGEPAGE;
 		break;
 	default:
 		/* Just ignore unsupported advices for now. The call to

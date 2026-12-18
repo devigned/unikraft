@@ -228,7 +228,7 @@ static int bfa_do_free(struct buddy_framealloc *bfa, __paddr_t paddr, __sz len);
 #define BITS_PER_ZBIT_WORD		(sizeof(bfa_zbit_word_t) << 3)
 
 #define BFA_Lx_ZBIT_BITS(frames, lvl)				\
-	(BFA_Lx_ALIGN_UP(frames << UK_PAGING_PAGE_SHIFT, lvl) >> BFA_Lx_SHIFT(lvl))
+	((BFA_Lx_ALIGN_UP((frames) << UK_PAGING_PAGE_SHIFT, lvl) >> BFA_Lx_SHIFT(lvl)) + 1)
 
 #define BFA_Lx_ZBIT_SIZE(frames, lvl)				\
 	DIV_ROUND_UP(BFA_Lx_ZBIT_BITS(frames, lvl), 8)
@@ -1776,7 +1776,8 @@ static struct bfa_memblock *bfa_try_merge(struct buddy_framealloc *bfa,
 		UK_ASSERT(BFA_Lx_ALIGNED(paddr, lvl));
 		UK_ASSERT(BFA_Lx_ALIGNED(buddy, lvl));
 
-		if ((buddy < zone->start) || (buddy >= zone->end))
+		if ((buddy < zone->start) ||
+		    (buddy > zone->end - BFA_Lx_SIZE(lvl)))
 			break;
 
 		tmp_lvl = lvl;

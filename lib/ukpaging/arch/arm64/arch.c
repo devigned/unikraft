@@ -14,12 +14,15 @@
 int pgarch_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len)
 {
 	unsigned long pages = len >> UK_PAL_PAGE_SHIFT;
+	__paddr_t end;
 	void *fa_meta;
 	__sz fa_meta_size;
 	__vaddr_t dm_off;
 
 	UK_ASSERT(start <= __PADDR_MAX - len);
 	UK_ASSERT(uk_pal_paddr_range_isvalid(start, len));
+
+	end = start + len;
 
 	/* Reserve space for the metadata at the beginning of the area. Note
 	 * that the metadata area will be a bit too large because we eat away
@@ -32,7 +35,9 @@ int pgarch_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len)
 		return -ENOMEM;
 
 	start = UK_PAL_PAGE_ALIGN_UP(start + fa_meta_size);
-	pages = (len - fa_meta_size) >> UK_PAL_PAGE_SHIFT;
+	if (unlikely(start >= end))
+		return -ENOMEM;
+	pages = (end - start) >> UK_PAL_PAGE_SHIFT;
 
 	dm_off = pgarch_directmap_paddr_to_vaddr(start);
 

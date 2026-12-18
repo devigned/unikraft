@@ -74,6 +74,11 @@ struct uk_pagetable *uk_paging_pt_get_active(void)
 	return pg_active_pt;
 }
 
+unsigned int uk_paging_page_largest_level(void)
+{
+	return pg_page_largest_level;
+}
+
 #ifdef CONFIG_UKPLAT_SMP_SYNC
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
 extern __u64 uk_process_mmap_owner_cpumask(const void *owner);
@@ -534,8 +539,8 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 
 		/* Find out largest supported level that can map a page.
 		 * Hyperlight SMP supports 2 MiB L2 leaves; 1-vCPU snapshot
-		 * configurations remain 4 KiB-only so post-restore scratch
-		 * growth stays bounded to HL_FA_CHUNK.
+		 * configurations remain 4 KiB-only so snapshot dirtiness and
+		 * post-restore scratch growth stay bounded to HL_FA_CHUNK.
 		 */
 #ifndef CONFIG_PLAT_HYPERLIGHT
 		for (lvl = UK_PAL_PT_LEVELS - 1; lvl > UK_PAL_PAGE_LEVEL; lvl--)
@@ -1080,8 +1085,9 @@ static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 		if (UK_PAL_PT_Lx_PTE_PRESENT(pte, lvl)) {
 			/* If an empty retained L1 page table occupies a slot
-			 * where we want to map a large page, unlink it via
-			 * Break-Before-Make instead of demoting to 4 KiB.
+			 * where we want to map a large page, allocate/prepare
+			 * the large leaf first and unlink the empty L1 table
+			 * via Break-Before-Make only once backing succeeds.
 			 */
 			if (!UK_PAL_PAGE_Lx_IS(pte, lvl) &&
 			    lvl == UK_PAL_PAGE_LEVEL + 1) {
@@ -1105,11 +1111,58 @@ static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 					}
 				}
 				if (empty) {
+					__pte_t new_pte;
+
+					if (alloc_pmem) {
+						paddr = UK_PAL_PADDR_INV;
+						rc = pg_falloc(pt, &paddr, lvl);
+						if (unlikely(rc))
+							goto TOO_BIG;
+					}
+					UK_ASSERT(UK_PAL_PAGE_Lx_ALIGNED(vaddr,
+									 lvl));
+					UK_ASSERT(UK_PAL_PAGE_Lx_ALIGNED(paddr,
+									 lvl));
+					new_pte = (flags &
+						   UK_PAGING_PAGE_FLAG_KEEP_PTES) ?
+						uk_pal_pte_create(paddr, attr,
+								  lvl, orig_pte,
+								  lvl) :
+						uk_pal_pte_create(paddr, attr,
+								  lvl, tmpl,
+								  tmpl_level);
+					if (mapx) {
+						UK_ASSERT(mapx->map);
+						rc = mapx->map(pt, vaddr,
+							       pt_vaddr, lvl,
+							       &new_pte,
+							       mapx->ctx);
+						if (unlikely(rc)) {
+							if (alloc_pmem)
+								pg_ffree(pt,
+									 paddr,
+									 lvl);
+							if (rc ==
+							    UK_PAGING_PAGE_MAPX_ESKIP)
+								goto NEXT_PTE;
+							if (rc ==
+							    UK_PAGING_PAGE_MAPX_ETOOBIG) {
+								rc = -ENOMEM;
+								goto TOO_BIG;
+							}
+							UK_ASSERT(rc < 0);
+							return rc;
+						}
+					}
 					rc = uk_pal_pte_write(
 						pt_vaddr, lvl, pte_idx,
 						UK_PAL_PT_Lx_PTE_INVALID(lvl));
-					if (unlikely(rc))
+					if (unlikely(rc)) {
+						if (alloc_pmem)
+							pg_ffree(pt, paddr,
+								 lvl);
 						return rc;
+					}
 					pg_mark_stale_global(pt);
 					if (pt == pg_active_pt) {
 						uk_pal_tlb_flush_entry(vaddr);
@@ -1122,18 +1175,21 @@ static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 					}
 					pg_pt_free(pt, child_v,
 						   UK_PAL_PAGE_LEVEL);
-					orig_pte = pte =
+					pte = new_pte;
+					orig_pte =
 						UK_PAL_PT_Lx_PTE_INVALID(lvl);
-					goto map_nonpresent;
+					goto write_target_pte;
 				}
 			}
 
 			/* It could be that there is a page table linked at
-			 * this PTE. In this case, we descent further down to
-			 * the next level that allows to map pages.
+			 * this PTE. In this case, descend further down unless
+			 * the caller forced this page size.
 			 */
-			if (!UK_PAL_PAGE_Lx_IS(pte, lvl) &&
-			    (!(flags & UK_PAGING_PAGE_FLAG_FORCE_SIZE))) {
+			if (!UK_PAL_PAGE_Lx_IS(pte, lvl)) {
+				if (flags & UK_PAGING_PAGE_FLAG_FORCE_SIZE)
+					return -EEXIST;
+
 				UK_ASSERT(lvl > UK_PAL_PAGE_LEVEL);
 				to_lvl = pg_largest_level(0, 0, __SZ_MAX,
 							  lvl - 1);
@@ -1152,9 +1208,6 @@ static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 			paddr = UK_PAL_PT_Lx_PTE_PADDR(pte, lvl);
 		} else if (alloc_pmem) {
-map_nonpresent:
-			if (!alloc_pmem)
-				goto have_target_pte;
 			UK_ASSERT(!UK_PAL_PT_Lx_PTE_PRESENT(pte, lvl));
 
 			paddr = UK_PAL_PADDR_INV;
@@ -1186,7 +1239,6 @@ TOO_BIG:
 			 */
 		}
 
-have_target_pte:
 		UK_ASSERT(UK_PAL_PAGE_Lx_ALIGNED(vaddr, lvl));
 		UK_ASSERT(UK_PAL_PAGE_Lx_ALIGNED(paddr, lvl));
 
@@ -1224,6 +1276,7 @@ have_target_pte:
 			}
 		}
 
+write_target_pte:
 		UK_ASSERT(UK_PAL_PAGE_Lx_ALIGNED(UK_PAL_PT_Lx_PTE_PADDR(pte, lvl), lvl));
 
 		rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx, pte);

@@ -836,4 +836,76 @@ UK_TESTCASE(ukvmem, test_rbtree_max_gap_randomized)
 	uk_vmem_test_vas_clean(vas);
 }
 
+#ifdef UK_PAGING_PAGE_LARGE_LEVEL
+UK_TESTCASE(ukvmem, test_anon_thp_fault_and_split)
+{
+	struct uk_vas *vas = uk_vmem_test_vas_init();
+	__vaddr_t va = UK_PAGING_VADDR_ANY;
+	unsigned int lvl;
+	__pte_t pte;
+	__sz len;
+	int rc;
+
+	rc = uk_vma_map_anon(vas, &va, 2 * UK_PAGING_PAGE_LARGE_SIZE, PROT_RW,
+			     UK_VMA_MAP_ALIGN(UK_PAGING_PAGE_LARGE_SHIFT),
+			     "thp");
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_TRUE(UK_PAGING_PAGE_LARGE_ALIGNED(va));
+
+	rc = uk_vma_advise(vas, va, UK_PAGING_PAGE_LARGE_SIZE,
+			   UK_VMA_ADV_HUGEPAGE, UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_TEST_EXPECT_ZERO(rc);
+	rc = uk_vma_advise(vas, va + UK_PAGING_PAGE_LARGE_SIZE,
+			   UK_PAGING_PAGE_LARGE_SIZE,
+			   UK_VMA_ADV_NOHUGEPAGE, UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_TEST_EXPECT_ZERO(rc);
+
+	*(volatile __u64 *)(va + 0x5000) = 0xcafe12345678ULL;
+	UK_TEST_EXPECT_ZERO(*(volatile __u64 *)(va + 0x1ff000));
+
+	lvl = UK_PAGING_PAGE_LEVEL;
+	rc = uk_paging_pt_walk(vas->pt, va + 0x5000, &lvl, __NULL, &pte);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_TRUE(UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl));
+	if (uk_paging_page_largest_level() >= UK_PAGING_PAGE_LARGE_LEVEL &&
+	    vas->pt->fa->free_memory >= 2 * UK_PAGING_PAGE_LARGE_SIZE)
+		UK_TEST_EXPECT_SNUM_EQ(lvl, UK_PAGING_PAGE_LARGE_LEVEL);
+
+	/* Second 2 MiB half has NOHUGEPAGE and must fault in at 4 KiB */
+	*(volatile __u64 *)(va + UK_PAGING_PAGE_LARGE_SIZE + 0x3000) = 0x42ULL;
+	lvl = UK_PAGING_PAGE_LEVEL;
+	rc = uk_paging_pt_walk(vas->pt,
+			       va + UK_PAGING_PAGE_LARGE_SIZE + 0x3000,
+			       &lvl, __NULL, &pte);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_SNUM_EQ(lvl, UK_PAGING_PAGE_LEVEL);
+
+	/* Partial attribute change splits the 2 MiB leaf via BBM */
+	rc = uk_vma_set_attr(vas, va + 0x1000, 2 * UK_PAGING_PAGE_SIZE,
+			     PROT_R, UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_TEST_EXPECT_ZERO(rc);
+	lvl = UK_PAGING_PAGE_LEVEL;
+	rc = uk_paging_pt_walk(vas->pt, va + 0x5000, &lvl, __NULL, &pte);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_SNUM_EQ(lvl, UK_PAGING_PAGE_LEVEL);
+	UK_TEST_EXPECT_SNUM_EQ(*(volatile __u64 *)(va + 0x5000),
+			       0xcafe12345678ULL);
+	len = uk_vmem_test_probe_w(va + 0x1000, 2 * UK_PAGING_PAGE_SIZE);
+	UK_TEST_EXPECT_ZERO(len);
+	len = uk_vmem_test_probe_r(va + 0x1000, 2 * UK_PAGING_PAGE_SIZE);
+	UK_TEST_EXPECT_SNUM_EQ(len, 2 * UK_PAGING_PAGE_SIZE);
+
+	/* Partial unmap punches a 4 KiB hole without disturbing neighbors */
+	rc = uk_vma_unmap(vas, va + 0x4000, UK_PAGING_PAGE_SIZE,
+			  UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_TEST_EXPECT_ZERO(rc);
+	len = uk_vmem_test_probe_r(va + 0x4000, UK_PAGING_PAGE_SIZE);
+	UK_TEST_EXPECT_ZERO(len);
+	UK_TEST_EXPECT_SNUM_EQ(*(volatile __u64 *)(va + 0x5000),
+			       0xcafe12345678ULL);
+
+	uk_vmem_test_vas_clean(vas);
+}
+#endif /* UK_PAGING_PAGE_LARGE_LEVEL */
+
 uk_testsuite_register(ukvmem, NULL);

@@ -490,6 +490,11 @@ void uk_paging_tlb_flush(void)
 struct uk_pagetable *uk_paging_pt_get_active(void);
 
 /**
+ * Returns the largest page table level supported for leaf mappings.
+ */
+unsigned int uk_paging_page_largest_level(void);
+
+/**
  * Switches the active page table to the specified one.
  *
  * @param pt

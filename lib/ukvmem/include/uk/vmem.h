@@ -168,6 +168,8 @@ struct uk_vma {
 	/** VMA flags - high word bits are from mapping flags */
 #define UK_VMA_FLAG_UNINITIALIZED	0x1 /* Do not initialize memory */
 #define UK_VMA_FLAG_SHARED		0x2 /* Shared across processes */
+#define UK_VMA_FLAG_HUGEPAGE		0x4 /* Prefer opportunistic 2 MiB THP */
+#define UK_VMA_FLAG_NOHUGEPAGE		0x8 /* Forbid opportunistic 2 MiB THP */
 	unsigned long flags;
 
 	/** Desired page level (-1 = no preference) */
@@ -576,6 +578,8 @@ static inline const struct uk_vma *uk_vma_next(const struct uk_vma *vma)
 #define UK_VMA_MAP_UNINITIALIZED	0x02 /* Do not zero anonymous memory */
 #define UK_VMA_MAP_REPLACE		0x04 /* Replace existing VMAs */
 #define UK_VMA_MAP_SHARED		0x08 /* Shared across processes */
+#define UK_VMA_MAP_HUGEPAGE		0x2000 /* Prefer 2 MiB THP */
+#define UK_VMA_MAP_NOHUGEPAGE		0x4000 /* Forbid 2 MiB THP */
 
 #define UK_VMA_MAP_SIZE_SHIFT		5
 #define UK_VMA_MAP_SIZE_BITS		6
@@ -772,6 +776,8 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 /* VMA advices */
 #define UK_VMA_ADV_DONTNEED		0x01 /* Physical memory can be freed */
 #define UK_VMA_ADV_WILLNEED		0x02 /* Area should be prefaulted */
+#define UK_VMA_ADV_HUGEPAGE		0x04 /* Enable opportunistic 2 MiB THP */
+#define UK_VMA_ADV_NOHUGEPAGE		0x08 /* Disable opportunistic 2 MiB THP */
 
 /* The high word bits of the advice are usable for VMA-type specific advices */
 #define UK_VMA_ADV_EXTF_SHIFT		(sizeof(unsigned long) * 4)
