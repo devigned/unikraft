@@ -123,17 +123,16 @@ static void vmem_vma_tree_link_after(struct uk_vas *vas,
 		UK_INIT_LIST_HEAD(&vma->owner_list);
 	}
 
-	/* Force initial leaf augmentation walk up to ancestors */
-	vma->rb_max_gap = ~(__sz)0;
-	if (prev_vma)
-		UK_RB_INSERT_NEXT(uk_vma_tree, vmem_tree(vas), prev_vma, vma);
-	else
-		UK_RB_INSERT(uk_vma_tree, vmem_tree(vas), vma);
-
 	if (vma->vma_list.next != &vas->vma_list) {
 		next = uk_list_next_entry(vma, vma_list);
 		UK_RB_UPDATE_AUGMENT(next, rb_entry);
 	}
+
+	vma->rb_max_gap = 0;
+	if (prev_vma)
+		UK_RB_INSERT_NEXT(uk_vma_tree, vmem_tree(vas), prev_vma, vma);
+	else
+		UK_RB_INSERT(uk_vma_tree, vmem_tree(vas), vma);
 }
 
 static void vmem_vma_tree_unlink(struct uk_vas *vas, struct uk_vma *vma)
@@ -141,10 +140,10 @@ static void vmem_vma_tree_unlink(struct uk_vas *vas, struct uk_vma *vma)
 	struct uk_vma *next = (vma->vma_list.next != &vas->vma_list) ?
 		uk_list_next_entry(vma, vma_list) : __NULL;
 
+	UK_RB_REMOVE(uk_vma_tree, vmem_tree(vas), vma);
 	uk_list_del_init(&vma->vma_list);
 	if (!uk_list_empty(&vma->owner_list))
 		uk_list_del_init(&vma->owner_list);
-	UK_RB_REMOVE(uk_vma_tree, vmem_tree(vas), vma);
 	if (next)
 		UK_RB_UPDATE_AUGMENT(next, rb_entry);
 }

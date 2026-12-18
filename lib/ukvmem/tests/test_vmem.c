@@ -746,4 +746,94 @@ UK_TESTCASE(ukvmem, test_vma_replace)
 	uk_vmem_test_vas_clean(vas);
 }
 
+static __sz vmem_test_check_rb_node(struct uk_vas *vas, struct uk_vma *n,
+				    int *bad)
+{
+	struct uk_vma *prev, *left, *right;
+	__vaddr_t gap_start;
+	__sz exp_gap, lgap, rgap;
+
+	if (!n)
+		return 0;
+
+	prev = (n->vma_list.prev == &vas->vma_list) ?
+		__NULL : uk_list_prev_entry(n, vma_list);
+	gap_start = prev ? prev->end : 0;
+	exp_gap = (n->start > gap_start) ? (n->start - gap_start) : 0;
+
+	left = UK_RB_LEFT(n, rb_entry);
+	if (left) {
+		if (UK_RB_PARENT(left, rb_entry) != n || left->end > n->start)
+			*bad = 1;
+		lgap = vmem_test_check_rb_node(vas, left, bad);
+		if (lgap > exp_gap)
+			exp_gap = lgap;
+	}
+	right = UK_RB_RIGHT(n, rb_entry);
+	if (right) {
+		if (UK_RB_PARENT(right, rb_entry) != n || n->end > right->start)
+			*bad = 1;
+		rgap = vmem_test_check_rb_node(vas, right, bad);
+		if (rgap > exp_gap)
+			exp_gap = rgap;
+	}
+	if (n->rb_max_gap != exp_gap)
+		*bad = 1;
+	return exp_gap;
+}
+
+UK_TESTCASE(ukvmem, test_rbtree_max_gap_randomized)
+{
+	struct uk_vas *vas = uk_vmem_test_vas_init();
+	__vaddr_t high_va = MAPPING_BASE + (1ULL << 36);
+	__u64 rng = 0x9e3779b97f4a7c15ULL;
+	int bad = 0, rc;
+	unsigned int step;
+
+	/* Anchor a high VMA (mirroring a high stack) so first-fit allocations
+	 * must search interior RB-tree gaps rather than trailing free space.
+	 */
+	rc = uk_vma_reserve(vas, &high_va, 0x200000);
+	UK_TEST_EXPECT_ZERO(rc);
+
+	for (step = 0; step < 512; step++) {
+		unsigned int op;
+		__sz pages, len;
+		__vaddr_t va;
+
+		rng ^= rng >> 12;
+		rng ^= rng << 25;
+		rng ^= rng >> 27;
+		op = (unsigned int)((rng * 0x2545f4914f6cdd1dULL) >> 56);
+		pages = 1 + (op & 7);
+		len = pages * UK_PAGING_PAGE_SIZE;
+
+		if ((op % 3) != 2) {
+			unsigned long flags = ((op & 0x10) && pages >= 4) ?
+				UK_VMA_MAP_ALIGN(UK_PAGING_PAGE_SHIFT + 2) : 0;
+
+			va = UK_PAGING_VADDR_ANY;
+			rc = uk_vma_map(vas, &va, len,
+					(op & 0x20) ? PROT_R : 0,
+					flags, __NULL, &uk_vma_rsvd_ops,
+					__NULL);
+			UK_TEST_EXPECT_ZERO(rc);
+			UK_TEST_EXPECT_TRUE(va >= MAPPING_BASE &&
+					    va + len <= high_va);
+		} else {
+			__vaddr_t off = ((rng >> 16) % 96) *
+					UK_PAGING_PAGE_SIZE;
+
+			(void)uk_vma_unmap(vas, MAPPING_BASE + off, len, 0);
+		}
+
+		(void)vmem_test_check_rb_node(vas, vas->vma_tree_root, &bad);
+		if (bad)
+			break;
+	}
+
+	UK_TEST_EXPECT_ZERO(bad);
+	uk_vmem_test_vas_clean(vas);
+}
+
 uk_testsuite_register(ukvmem, NULL);

@@ -617,10 +617,6 @@ name##_RB_DO_INSERT_COLOR(struct name *head,				\
 				UK__RB_BITSUP(elm, field) ^= UK__RB_LR;	\
 			else						\
 				UK__RB_BITSUP(elm, field) ^= elmdir;	\
-			/* if child is a leaf, don't augment elm,	\
-			 * since it is restored to be a leaf again. */	\
-			if ((UK__RB_BITS(child_up) & UK__RB_LR) == 0)	\
-				elm = child;				\
 		} else							\
 			child = elm;					\
 									\
@@ -837,22 +833,24 @@ name##_RB_REMOVE(struct name *head, struct type *out)			\
 		UK__RB_UP(child, field) = parent;			\
 	if (parent != __NULL) {						\
 		opar = name##_RB_REMOVE_COLOR(head, parent, child);	\
-		/* if rotation has made 'parent' the root of the same	\
-		 * subtree as before, don't re-augment it. */		\
-		if (parent == in && UK_RB_LEFT(parent, field) == __NULL) {\
-			opar = __NULL;					\
-			parent = UK_RB_PARENT(parent, field);		\
-		}							\
-		UK__RB_AUGMENT_WALK(parent, opar, field);		\
+		UK_RB_UPDATE_AUGMENT(parent, field);			\
 		if (opar != __NULL) {					\
-			/*						\
-			 * Elements rotated into the search path have	\
-			 * changed subtrees, so update augmentation for	\
-			 * them if AUGMENT_WALK didn't.			\
-			 */						\
+			struct type *_top = UK_RB_PARENT(opar, field);	\
 			(void)UK_RB_AUGMENT_CHECK(opar);		\
-			(void)UK_RB_AUGMENT_CHECK(UK_RB_PARENT(opar, field));\
+			if (_top != __NULL) {				\
+				(void)UK_RB_AUGMENT_CHECK(_top);	\
+				if (UK_RB_PARENT(_top, field) != __NULL)\
+					UK_RB_UPDATE_AUGMENT(		\
+					    UK_RB_PARENT(_top, field),	\
+					    field);			\
+			}						\
 		}							\
+	}								\
+	if (in != __NULL && in != child) {				\
+		(void)UK_RB_AUGMENT_CHECK(in);				\
+		if (UK_RB_PARENT(in, field) != __NULL)			\
+			UK_RB_UPDATE_AUGMENT(UK_RB_PARENT(in, field),	\
+					     field);			\
 	}								\
 	return (out);							\
 }
@@ -869,14 +867,15 @@ name##_RB_INSERT_FINISH(struct name *head, struct type *parent,		\
 	*pptr = elm;							\
 	if (parent != __NULL)						\
 		tmp = name##_RB_DO_INSERT_COLOR(head, parent, elm);	\
-	UK__RB_AUGMENT_WALK(elm, tmp, field);				\
-	if (tmp != __NULL)						\
-		/*							\
-		 * An element rotated into the search path has a	\
-		 * changed subtree, so update augmentation for it if	\
-		 * AUGMENT_WALK didn't.					\
-		 */							\
+	(void)UK_RB_AUGMENT_CHECK(elm);					\
+	if (UK_RB_PARENT(elm, field) != __NULL)				\
+		UK_RB_UPDATE_AUGMENT(UK_RB_PARENT(elm, field), field);	\
+	if (tmp != __NULL) {						\
 		(void)UK_RB_AUGMENT_CHECK(tmp);				\
+		if (UK_RB_PARENT(tmp, field) != __NULL)			\
+			UK_RB_UPDATE_AUGMENT(UK_RB_PARENT(tmp, field),	\
+					     field);			\
+	}								\
 	return (__NULL);						\
 }
 
