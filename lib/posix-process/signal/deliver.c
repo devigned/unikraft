@@ -389,10 +389,30 @@ static void uk_signal_enter(struct uk_syscall_enter_ctx *enter_ctx)
 						  __syscall_rret0);
 	pthread->sys_sp = uk_lcpu_regs_get(enter_ctx->execenv->regs, SP);
 	__atomic_store_n(&pthread->sys_restart, false, __ATOMIC_RELAXED);
-	__atomic_store_n(&pthread->sys_nr,
-			 _UK_EXECENV_REGS_GET(enter_ctx->execenv,
-					      __syscall_rsyscall) + 1,
-			 __ATOMIC_RELEASE);
+	{
+		long nr = _UK_EXECENV_REGS_GET(enter_ctx->execenv,
+					       __syscall_rsyscall);
+		struct posix_process *pproc = pthread->process;
+
+		__atomic_store_n(&pthread->sys_nr, nr + 1, __ATOMIC_SEQ_CST);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (pproc && pproc->signal && pthread->signal) {
+			uk_sigset_t pend =
+				__atomic_load_n(&pproc->signal->sigqueue.pending,
+						__ATOMIC_RELAXED) |
+				__atomic_load_n(
+					&pthread->signal->sigqueue.pending,
+					__ATOMIC_RELAXED);
+			uk_sigset_t mask =
+				__atomic_load_n(&pthread->signal->mask,
+						__ATOMIC_RELAXED);
+
+			if (unlikely((pend & ~mask) ||
+				     __atomic_load_n(&pproc->term_signal,
+						     __ATOMIC_RELAXED)))
+				pthread_signal_check_entry(pproc, pthread, nr);
+		}
+	}
 }
 
 uk_syscall_entertab_prio(uk_signal_enter, UK_PRIO_EARLIEST);

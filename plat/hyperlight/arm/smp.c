@@ -50,6 +50,7 @@
 #include <hyperlight/outb.h>
 #include <hyperlight/setup.h>
 #include <hyperlight/smp.h>
+#include <hyperlight/time.h>
 #include <hyperlight/transport.h>
 
 #define PORT_START_VCPU		110
@@ -58,6 +59,10 @@
 
 #define WAKE_VECTOR		0xf3U
 #define WAKE_EXT2_BIT		(WAKE_VECTOR - 224U)
+#define ASYNC_COMPLETE_VECTOR	0xf4U
+#define ASYNC_EXT2_BIT		(ASYNC_COMPLETE_VECTOR - 224U)
+
+extern unsigned long sched_have_pending_events;
 
 #define MAXCPU			CONFIG_UKPLAT_CPU_MAXCOUNT
 
@@ -177,11 +182,17 @@ static int smp_irq_handler(void *data)
 	if (unlikely(!ctl))
 		return UK_EVENT_HANDLED;
 
-	/* WAKE_VECTOR (0xf3) and fallback wake bit 0 exist to unpark an AP
-	 * so its idle loop inspects its run queue; dispatch any registered
-	 * IRQ vectors (including LIBUKLCPU_RUN_IRQ if configured).
+	/* WAKE_VECTOR (0xf3) and fallback wake bit 0 exist to unpark a vCPU
+	 * so its idle loop inspects its run queue; ASYNC_COMPLETE_VECTOR
+	 * (0xf4) marks host async completions ready for CPU 0's poll.
 	 */
 	words[3] &= ~(1ULL << WAKE_EXT2_BIT);
+	if (words[3] & (1ULL << ASYNC_EXT2_BIT)) {
+		words[3] &= ~(1ULL << ASYNC_EXT2_BIT);
+		__atomic_store_n(&hl_async_poll_pending, 1, __ATOMIC_SEQ_CST);
+		__atomic_fetch_or(&sched_have_pending_events, 1,
+				  __ATOMIC_SEQ_CST);
+	}
 
 	for (unsigned int w = 0; w < 4; w++) {
 		__u64 bits = words[w];
@@ -209,6 +220,27 @@ int uk_plat_native_except_send_ipi(__u64 id, __u32 irq)
 		return -1;
 	smp_send_ipi((unsigned int)id, 32 + irq);
 	return 0;
+}
+
+void hl_bsp_park(__u64 deadline_ns)
+{
+	volatile __u64 *ctl = hl_transport_ipi_control(0);
+	unsigned long flags;
+
+	UK_ASSERT(ukplat_smp_idx() == 0);
+	if (unlikely(!ctl))
+		return;
+	flags = uk_pal_save_irqf();
+	if (__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST) ||
+	    __atomic_load_n(&sched_have_pending_events, __ATOMIC_SEQ_CST)) {
+		uk_pal_restore_irqf(flags);
+		return;
+	}
+	ctl[2] = deadline_ns;
+	__atomic_fetch_and(&smp_online, ~1ULL, __ATOMIC_SEQ_CST);
+	hyperlight_out32(PORT_PARK_VCPU, 0);
+	__atomic_fetch_or(&smp_online, 1ULL, __ATOMIC_SEQ_CST);
+	uk_pal_restore_irqf(flags);
 }
 
 void __noreturn hl_smp_park(__u64 deadline_ns)
@@ -366,7 +398,6 @@ void ukplat_smp_idle(__nsec until)
 	__nsec now;
 	__u64 rel = 0;
 
-	UK_ASSERT(me != 0 && ap_cpu[me].idle == uk_thread_current());
 	flags = uk_lcpu_save_irqf();
 	if (until) {
 		now = ukplat_monotonic_clock();
@@ -376,6 +407,12 @@ void ukplat_smp_idle(__nsec until)
 		}
 		rel = until - now;
 	}
+	if (me == 0) {
+		hl_bsp_park(rel);
+		uk_lcpu_restore_irqf(flags);
+		return;
+	}
+	UK_ASSERT(ap_cpu[me].idle == uk_thread_current());
 	hl_smp_park_switch(&ap_cpu[me].saved_sp,
 			   &ap_boot_stack[me][AP_BOOT_STACK_SIZE], rel);
 	uk_lcpu_restore_irqf(flags);
@@ -386,6 +423,9 @@ void ukplat_smp_kick(unsigned int cpu)
 	if (cpu == 0) {
 		__atomic_fetch_or(&sched_have_pending_events, 1,
 				  __ATOMIC_SEQ_CST);
+		if (ukplat_smp_count() > 1 &&
+		    __atomic_load_n(&uk_sched_cpu_parked[0], __ATOMIC_SEQ_CST))
+			smp_send_ipi(0, WAKE_VECTOR);
 		return;
 	}
 	if (cpu < MAXCPU && __atomic_load_n(&ap_cpu[cpu].started,

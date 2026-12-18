@@ -291,6 +291,9 @@ static inline void pprocess_signal_sigaction_release(struct uk_sigaction *sa)
 /* Clears the fields of an instance of struct uk_sigaction */
 void pprocess_signal_sigaction_clear(struct kern_sigaction *ks);
 
+void pthread_signal_check_entry(struct posix_process *pproc,
+				struct posix_thread *pthread, long nr);
+
 /* Clear pending signal(s) from process. If the signum corresponds to
  * an std-signal, it clears that an signal from pending. Otherwise,
  * if signum corresponding an rt-signal it clears all instances from

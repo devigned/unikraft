@@ -314,10 +314,9 @@ int _uk_pollq_wait(struct uk_pollq *q, uk_pollevent req, __nsec deadline)
 	(void)uk_or(&q->waitmask, req);
 	/* Set events as cookie & wait */
 	uk_waitq_set_cookie(req);
-	return !uk_waitq_wait_deadline_locked(&q->waitq, deadline,
-					      uk_rwlock_rlock,
-					      uk_rwlock_runlock,
-					      &q->waitlock);
+	return !uk_waitq_wait_interruptible_deadline_locked(
+		&q->waitq, deadline, uk_rwlock_rlock, uk_rwlock_runlock,
+		&q->waitlock);
 }
 
 /**

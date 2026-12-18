@@ -197,6 +197,43 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 	_uk_waitq_wait((wq), deadline, ukplat_monotonic_clock(),	\
 		       lock_fn, unlock_fn, (lock))
 
+#define _uk_waitq_wait_interruptible(wq, deadline, clock_expr,		\
+				     lock_fn, unlock_fn, lock)		\
+({									\
+	struct uk_thread *_uk_waitq_current = uk_thread_current();	\
+	int _uk_waitq_stopped = 0;					\
+	unsigned long _uk_waitq_flags;					\
+									\
+	_uk_waitq_lock((wq), _uk_waitq_flags);				\
+	_uk_waitq_add((wq), _uk_waitq_current);				\
+	if (unlikely(uk_thread_block_interruptible_until(		\
+			     _uk_waitq_current, (deadline)) != 0)) {	\
+		_uk_waitq_remove(_uk_waitq_current);			\
+		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
+		_uk_waitq_stopped = 1;					\
+	} else {							\
+		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
+		if ((lock))						\
+			unlock_fn((lock));				\
+		uk_sched_yield();					\
+		_uk_waitq_lock((wq), _uk_waitq_flags);			\
+		if ((deadline) && ((clock_expr) >= (deadline)))		\
+			_uk_waitq_stopped = 1;				\
+		_uk_waitq_remove(_uk_waitq_current);			\
+		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
+		if ((lock))						\
+			lock_fn((lock));				\
+	}								\
+									\
+	_uk_waitq_stopped;						\
+})
+
+#define uk_waitq_wait_interruptible_deadline_locked(wq, deadline,	\
+						    lock_fn, unlock_fn, lock) \
+	_uk_waitq_wait_interruptible((wq), deadline,			\
+				     ukplat_monotonic_clock(),		\
+				     lock_fn, unlock_fn, (lock))
+
 static inline void _uk_waitq_noplock(int lock __unused) {}
 
 #define uk_waitq_wait_event(wq, condition)				\

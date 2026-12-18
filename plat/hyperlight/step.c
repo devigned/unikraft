@@ -551,6 +551,8 @@ static uk_smp_lock_t hl_async_lock = UK_SMP_LOCK_INITIALIZER();
 static struct hl_async_wait *hl_batch_waiters[HL_ASYNC_BATCH_COUNT];
 static __u8 *hl_batch_buf;
 static __u8 *hl_halt_report;
+static __u8 *hl_poll_buf;
+static __sz hl_poll_cap;
 static __sz hl_halt_len;
 static __u64 hl_guest_request_id = 1ULL << 63;
 static __u64 hl_batch_cap, hl_batch_len = 12;
@@ -1272,8 +1274,7 @@ static int hl_ending_unwind(struct hl_ending *e)
 							      hl_ending_stop),
 					 1, __ATOMIC_RELEASE);
 			uk_thread_set_interrupted(t);
-			if (!uk_thread_is_runnable(t))
-				uk_thread_wake(t);
+			uk_thread_wake(t);
 		}
 		if (uk_thread_is_runnable(t))
 			unwinding = 1;
@@ -1523,8 +1524,16 @@ static int hl_async_deliver(const __u8 *buf, __u64 len)
 			return -1;
 		for (w = hl_async_waiters; w && w->id != id; w = w->next)
 			;
-		if (!w || w->done)
-			return -1;
+		if (!w || w->done) {
+			/* Concurrent waiter cancellation/teardown on an AP:
+			 * skip this entry without dropping sibling completions.
+			 */
+			waiters[i] = NULL;
+			replies[i] = NULL;
+			lengths[i] = 0;
+			pos += n;
+			continue;
+		}
 		for (j = 0; j < i; j++)
 			if (waiters[j] == w)
 				return -1;
@@ -1537,9 +1546,47 @@ static int hl_async_deliver(const __u8 *buf, __u64 len)
 		return -1;
 	for (i = 0; i < count; i++) {
 		w = waiters[i];
-		hl_async_finish(w, replies[i], lengths[i]);
+		if (w)
+			hl_async_finish(w, replies[i], lengths[i]);
 	}
 	return 0;
+}
+
+static int hl_async_poll_completions(void)
+{
+	int delivered = 0;
+
+	if (hl_transport_barred())
+		return 0;
+	if (!__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST))
+		return 0;
+	if (unlikely(!hl_poll_buf)) {
+		__sz cap = hyperlight_dispatch_max_call();
+
+		hl_poll_buf = cap ?
+			uk_malloc(uk_alloc_get_default(), cap) : NULL;
+		if (unlikely(!hl_poll_buf))
+			return 0;
+		hl_poll_cap = cap;
+	}
+	for (;;) {
+		__sz len = 0;
+		__u32 batch_cnt;
+
+		(void)__atomic_exchange_n(&hl_async_poll_pending, 0,
+					  __ATOMIC_SEQ_CST);
+		if (hl_hcall_vecbytes("AsyncHostCallPoll", NULL, 0,
+				      hl_poll_buf, hl_poll_cap, &len) < 0 ||
+		    len == 0)
+			break;
+		batch_cnt = (len >= 8) ? hl_async_u32(hl_poll_buf + 4) : 0;
+		if (hl_async_deliver(hl_poll_buf, len) == 0)
+			delivered = 1;
+		if (batch_cnt < HL_ASYNC_BATCH_COUNT &&
+		    !__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST))
+			break;
+	}
+	return delivered;
 }
 
 /* The decoded Postcard call carries one contiguous completion batch. */
@@ -2159,6 +2206,8 @@ int hyperlight_step_halt(__nsec wakeup_time)
 	if (hl_transport_barred())
 		return 1;
 #if CONFIG_LIBDEVFS
+	if (hl_async_poll_completions())
+		return 1;
 	/* Immediate network replies make threads runnable again. Let the
 	 * existing idle loop schedule them before declaring the VM blocked.
 	 */
@@ -2179,12 +2228,34 @@ int hyperlight_step_halt(__nsec wakeup_time)
 	if (ukplat_smp_count() > 1 &&
 	    ((hl_pump_active && cur == hl_pump_idle) ||
 	     (!hyperlight_booted() && hl_yield_thread &&
-	      !uk_thread_is_runnable(hl_yield_thread))) &&
-	    !uk_schedcoop_hold_idle(uk_sched_current(), &wakeup_time)) {
-		ukplat_smp_poll();
-		return 1;
+	      !uk_thread_is_runnable(hl_yield_thread)))) {
+		if (!uk_schedcoop_hold_idle(uk_sched_current(), &wakeup_time)) {
+#if CONFIG_LIBDEVFS
+			if (hl_async_flush())
+				return 1;
+			if (hl_async_poll_completions())
+				return 1;
+#endif
+			if (hl_pump_active && cur == hl_pump_idle) {
+				uk_schedcoop_park_bsp(uk_sched_current(),
+						      wakeup_time);
+#if CONFIG_LIBDEVFS
+				(void)hl_async_poll_completions();
+#endif
+			}
+			ukplat_smp_poll();
+			return 1;
+		}
+#if CONFIG_LIBDEVFS
+		if (__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST)) {
+			uk_schedcoop_release_idle();
+			(void)hl_async_poll_completions();
+			return 1;
+		}
+#endif
 	}
 #endif
+	hyperlight_time_fold_cpus();
 	/* A pump is driving the scheduler and its idle thread reached a
 	 * halt: the run queue has drained.  Record the deadline and hand
 	 * the vCPU back; the next pump switches into us again right here.

@@ -62,6 +62,7 @@ struct uk_thread *uk_schedcoop_idle_create(struct uk_sched *s,
 /* BSP only. On success no AP leaves idle until release. */
 int uk_schedcoop_hold_idle(struct uk_sched *s, __nsec *deadline);
 void uk_schedcoop_release_idle(void);
+void uk_schedcoop_park_bsp(struct uk_sched *s, __nsec until);
 #endif
 
 #ifdef __cplusplus

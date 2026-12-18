@@ -36,6 +36,7 @@ uk_thread_release
 uk_thread_get
 uk_thread_put
 uk_thread_block_until
+uk_thread_block_interruptible_until
 uk_thread_block_timeout
 uk_thread_block
 uk_thread_wake

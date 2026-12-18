@@ -43,6 +43,7 @@ static __u64 wall_clock_boot_ns;
 
 /* Used by lib/ukintctlr to signal pending events to the scheduler */
 unsigned long sched_have_pending_events;
+unsigned long hl_async_poll_pending;
 
 /*
  * Try CPUID leaf 0x15: TSC / core-crystal clock ratio.

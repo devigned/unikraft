@@ -32,6 +32,7 @@
 #include <uk/assert.h>
 #include <uk/arch/time.h>
 #include <uk/atomic.h>
+#include <uk/plat/smp.h>
 #include <uk/plat/time.h>
 #include <uk/print.h>
 
@@ -40,15 +41,21 @@
 #include <hyperlight/time.h>
 
 static __u64 cnt_freq;	/* Hz */
-static __u64 cnt_start;	/* counter value at monotonic time 0 */
+static __u64 cnt_start;	/* raw counter anchor for mono_base */
+static __nsec mono_base; /* monotonic ns at cnt_start */
 
 /* The last monotonic time returned, to carry on from after a restore. */
 static __nsec mono_last;
+struct mono_cpu_slot {
+	__nsec last;
+} __align(64);
+static struct mono_cpu_slot mono_cpu[CONFIG_UKPLAT_CPU_MAXCOUNT];
 
 /* What hyperlight_time_restore() replaced, for hyperlight_time_continue(),
  * and whether it is there to put back.
  */
 static __u64 cnt_start_kept;
+static __nsec mono_base_kept;
 static int cnt_reanchored;
 
 /* Wall-clock epoch: ns since Unix epoch at boot, from host */
@@ -56,6 +63,7 @@ static __u64 wall_clock_boot_ns;
 
 /* Used by lib/ukintctlr to signal pending events to the scheduler */
 unsigned long sched_have_pending_events;
+unsigned long hl_async_poll_pending;
 
 static inline __u64 cnt_read(void)
 {
@@ -77,25 +85,29 @@ static inline __u64 cnt_to_ns(__u64 cnt)
 	       ((cnt % cnt_freq) * UKARCH_NSEC_PER_SEC) / cnt_freq;
 }
 
-/* Rounded up, so that cnt_to_ns() of the result is never below `ns`: the
- * clock a restore re-anchors on must not step back from the last reading.
- */
-static inline __u64 ns_to_cnt(__u64 ns)
-{
-	return (ns / UKARCH_NSEC_PER_SEC) * cnt_freq +
-	       ((ns % UKARCH_NSEC_PER_SEC) * cnt_freq +
-		UKARCH_NSEC_PER_SEC - 1) / UKARCH_NSEC_PER_SEC;
-}
-
 __nsec ukplat_monotonic_clock(void)
 {
-	__nsec now, prev;
+	unsigned int cpu;
+	__u64 cnt, start;
+	__nsec base, now, prev;
 
 	if (unlikely(!cnt_freq))
 		return 0;
 
-	now = cnt_to_ns(cnt_read() - __atomic_load_n(&cnt_start,
-						     __ATOMIC_RELAXED));
+	cnt = cnt_read();
+	start = __atomic_load_n(&cnt_start, __ATOMIC_ACQUIRE);
+	base = __atomic_load_n(&mono_base, __ATOMIC_ACQUIRE);
+	now = base + ((cnt > start) ? cnt_to_ns(cnt - start) : 0);
+
+	cpu = ukplat_smp_idx();
+	if (likely(cpu < CONFIG_UKPLAT_CPU_MAXCOUNT)) {
+		prev = __atomic_load_n(&mono_cpu[cpu].last, __ATOMIC_RELAXED);
+		if (now <= prev)
+			return prev;
+		__atomic_store_n(&mono_cpu[cpu].last, now, __ATOMIC_RELAXED);
+		return now;
+	}
+
 	prev = __atomic_load_n(&mono_last, __ATOMIC_RELAXED);
 	for (;;) {
 		if (now <= prev)
@@ -112,16 +124,35 @@ __nsec ukplat_wall_clock(void)
 	return wall_clock_boot_ns + ukplat_monotonic_clock();
 }
 
+void hyperlight_time_fold_cpus(void)
+{
+	__nsec max_last = __atomic_load_n(&mono_last, __ATOMIC_RELAXED);
+	unsigned int i;
+
+	for (i = 0; i < CONFIG_UKPLAT_CPU_MAXCOUNT; i++) {
+		__nsec v = __atomic_load_n(&mono_cpu[i].last, __ATOMIC_RELAXED);
+
+		if (v > max_last)
+			max_last = v;
+	}
+	__atomic_store_n(&mono_last, max_last, __ATOMIC_RELEASE);
+	for (i = 0; i < CONFIG_UKPLAT_CPU_MAXCOUNT; i++)
+		__atomic_store_n(&mono_cpu[i].last, max_last, __ATOMIC_RELEASE);
+}
+
 void hyperlight_time_restore(void)
 {
 	__nsec last;
 
 	if (!cnt_freq)
 		return;
+	hyperlight_time_fold_cpus();
 	last = __atomic_load_n(&mono_last, __ATOMIC_RELAXED);
 	cnt_start_kept = cnt_start;
+	mono_base_kept = mono_base;
 	cnt_reanchored = 1;
-	cnt_start = cnt_read() - ns_to_cnt(last);
+	__atomic_store_n(&mono_base, last, __ATOMIC_RELEASE);
+	__atomic_store_n(&cnt_start, cnt_read(), __ATOMIC_RELEASE);
 }
 
 void hyperlight_time_continue(int restored)
@@ -138,11 +169,14 @@ void hyperlight_time_continue(int restored)
 	if (restored)
 		return;
 	/* Not behind the last reading, the re-anchored clock's included */
+	hyperlight_time_fold_cpus();
 	last = __atomic_load_n(&mono_last, __ATOMIC_RELAXED);
 	cnt = cnt_read();
 	if (cnt >= cnt_start_kept &&
-	    cnt - cnt_start_kept >= ns_to_cnt(last))
-		cnt_start = cnt_start_kept;
+	    mono_base_kept + cnt_to_ns(cnt - cnt_start_kept) >= last) {
+		__atomic_store_n(&mono_base, mono_base_kept, __ATOMIC_RELEASE);
+		__atomic_store_n(&cnt_start, cnt_start_kept, __ATOMIC_RELEASE);
+	}
 }
 
 void hyperlight_time_resync_to(__u64 now)

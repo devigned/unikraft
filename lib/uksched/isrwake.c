@@ -27,6 +27,6 @@ void uk_thread_wake_isr(struct uk_thread *thread)
 	uk_sched_cpu_unlock(cpu, flags);
 	if (kick)
 		ukplat_smp_kick(cpu);
-	if (assist && (!kick || assist != cpu))
-		ukplat_smp_kick(assist);
+	if (assist && (!kick || assist - 1 != cpu))
+		ukplat_smp_kick(assist - 1);
 }

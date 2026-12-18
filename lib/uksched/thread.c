@@ -1096,6 +1096,29 @@ void uk_thread_block_until(struct uk_thread *thread, __snsec until)
 	uk_sched_cpu_unlock(cpu, flags);
 }
 
+int uk_thread_block_interruptible_until(struct uk_thread *thread,
+					__snsec until)
+{
+	unsigned int cpu;
+	unsigned long flags;
+
+	UK_ASSERT(thread);
+
+	flags = uk_sched_thread_lock(thread, &cpu);
+	if (unlikely(uk_thread_is_interrupted(thread))) {
+		uk_sched_cpu_unlock(cpu, flags);
+		return -EINTR;
+	}
+	thread->wakeup_time = until;
+	if (uk_thread_is_runnable(thread)) {
+		uk_thread_set_blocked(thread);
+		if (thread->sched)
+			uk_sched_thread_blocked(thread);
+	}
+	uk_sched_cpu_unlock(cpu, flags);
+	return 0;
+}
+
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec)
 {
 	__snsec until = (__snsec) ukplat_monotonic_clock() + nsec;
@@ -1136,8 +1159,8 @@ int uk_thread_wake_count(struct uk_thread *thread)
 	uk_sched_cpu_unlock(cpu, flags);
 	if (kick)
 		ukplat_smp_kick(cpu);
-	if (assist && (!kick || assist != cpu))
-		ukplat_smp_kick(assist);
+	if (assist && (!kick || assist - 1 != cpu))
+		ukplat_smp_kick(assist - 1);
 	return woke;
 }
 

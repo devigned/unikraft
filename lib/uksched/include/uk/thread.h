@@ -791,6 +791,7 @@ void uk_thread_release(struct uk_thread *t);
 void uk_thread_get(struct uk_thread *t);
 void uk_thread_put(struct uk_thread *t);
 void uk_thread_block_until(struct uk_thread *thread, __snsec until);
+int uk_thread_block_interruptible_until(struct uk_thread *thread, __snsec until);
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec);
 void uk_thread_block(struct uk_thread *thread);
 void uk_thread_wake(struct uk_thread *thread);

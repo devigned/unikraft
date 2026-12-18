@@ -205,14 +205,14 @@ err_out:
 }
 
 #if CONFIG_UKPLAT_SMP_SYNC
-uk_smp_lock_t uk_sched_rq_lock[UK_SCHED_NCPU];
+struct uk_sched_rq_lock_slot uk_sched_rq_lock[UK_SCHED_NCPU];
 uk_smp_lock_t uk_sched_list_lock = UK_SMP_LOCK_INITIALIZER();
 unsigned int uk_sched_quiesce_count;
 #define sched_list_lock uk_sched_list_lock
 #else
 static uk_smp_lock_t sched_list_lock = UK_SMP_LOCK_INITIALIZER();
 #endif
-__u8 uk_sched_cpu_parked[UK_SCHED_NCPU];
+__u8 uk_sched_cpu_parked[UK_SCHED_NCPU] __align(64);
 
 static __u64 sched_cpu_ready = 1;
 static unsigned int sched_cpu_rr;
@@ -857,8 +857,8 @@ int uk_sched_thread_add_cpu(struct uk_sched *s, struct uk_thread *t,
 	}
 	if (kick)
 		ukplat_smp_kick(cpu);
-	if (assist && (!kick || assist != cpu))
-		ukplat_smp_kick(assist);
+	if (assist && (!kick || assist - 1 != cpu))
+		ukplat_smp_kick(assist - 1);
 	return rc;
 }
 

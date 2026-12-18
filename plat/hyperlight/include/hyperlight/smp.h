@@ -27,6 +27,7 @@
  * AP only.  The AP comes back at its resume entry, on a fresh stack.
  */
 void __noreturn hl_smp_park(__u64 deadline_ns);
+void hl_bsp_park(__u64 deadline_ns);
 
 #if CONFIG_HYPERLIGHT_SMP && defined(__x86_64__)
 void hl_smp_notify_virtq(void);

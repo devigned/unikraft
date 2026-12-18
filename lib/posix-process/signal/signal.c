@@ -87,6 +87,7 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 
 	pproc->signal->queued_count++;
 	uk_smp_unlock(&pproc->signal->queue_lock, flags);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 
 	return 0;
 }
@@ -350,7 +351,7 @@ static bool pthread_signal_interrupt(struct posix_process *pproc,
 		return false;
 	if (thread->state == POSIX_THREAD_BLOCKED_VFORK)
 		return false;
-	nr = __atomic_load_n(&thread->sys_nr, __ATOMIC_ACQUIRE);
+	nr = __atomic_load_n(&thread->sys_nr, __ATOMIC_SEQ_CST);
 	if (!nr || !pthread_signal_interrupts(nr - 1, &restarts))
 		return false;
 	/* Already asked: the first request decides how the call ends */
@@ -365,7 +366,7 @@ static bool pthread_signal_interrupt(struct posix_process *pproc,
 	uk_thread_set_interrupted_signal(t);
 	if (thread->state == POSIX_THREAD_BLOCKED_WAIT)
 		uk_semaphore_up(&thread->wait_semaphore);
-	else if (!uk_thread_is_runnable(t))
+	else
 		uk_thread_wake(t);
 	return true;
 }
@@ -549,7 +550,7 @@ void pprocess_signal_interrupt(struct posix_process *pproc)
 		/* Paused, possibly with the fatal signal blocked */
 		else if (thread->state == POSIX_THREAD_BLOCKED_SIGNAL)
 			uk_semaphore_up(&thread->signal->deliver_semaphore);
-		else if (!uk_thread_is_runnable(t))
+		else
 			uk_thread_wake(t);
 next:
 		put_thread(thread);
@@ -567,9 +568,49 @@ static void pprocess_signal_end(struct posix_process *pproc, int signum)
 	int expected = 0;
 
 	if (!__atomic_compare_exchange_n(&pproc->term_signal, &expected,
-			signum, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			signum, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
 		return;
 	pprocess_signal_interrupt(pproc);
+}
+
+void pthread_signal_check_entry(struct posix_process *pproc,
+				struct posix_thread *pthread, long nr)
+{
+	struct uk_thread *t = pthread->thread;
+	__bool restarts = false;
+	int signum;
+
+	if (!t || uk_thread_is_interrupted(t))
+		return;
+	if (__atomic_load_n(&pproc->term_signal, __ATOMIC_ACQUIRE) ||
+	    IS_PENDING(pproc->signal->sigqueue, SIGKILL)) {
+		uk_thread_set_interrupted(t);
+		return;
+	}
+	if (!pthread_signal_interrupts(nr, &restarts))
+		return;
+
+	pprocess_signal_foreach(signum) {
+		if (IS_MASKED(pthread, signum))
+			continue;
+		if (!IS_PENDING(pthread->signal->sigqueue, signum) &&
+		    !IS_PENDING(pproc->signal->sigqueue, signum))
+			continue;
+		if (pprocess_signal_is_fatal(pproc, signum)) {
+			uk_thread_set_interrupted(t);
+			return;
+		}
+		if (pprocess_signal_is_caught(pproc, signum)) {
+			__atomic_store_n(
+				&pthread->sys_restart,
+				restarts && (pprocess_sigaction_get(
+						     pproc, signum, false)
+						     .ks_flags & SA_RESTART),
+				__ATOMIC_RELEASE);
+			uk_thread_set_interrupted_signal(t);
+			return;
+		}
+	}
 }
 
 /* As Linux spares a namespace's init the signals it has no handler for

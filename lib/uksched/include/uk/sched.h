@@ -74,7 +74,10 @@ static inline unsigned int uk_sched_cpu_idx(void)
 }
 
 #if CONFIG_UKPLAT_SMP_SYNC
-extern uk_smp_lock_t uk_sched_rq_lock[UK_SCHED_NCPU];
+struct uk_sched_rq_lock_slot {
+	uk_smp_lock_t lock;
+} __align(64);
+extern struct uk_sched_rq_lock_slot uk_sched_rq_lock[UK_SCHED_NCPU];
 /* Guards every scheduler's thread_list; may precede one run-queue lock */
 extern uk_smp_lock_t uk_sched_list_lock;
 #endif
@@ -89,7 +92,7 @@ extern uk_smp_lock_t uk_sched_list_lock;
 static inline unsigned long uk_sched_cpu_lock(unsigned int cpu __maybe_unused)
 {
 #if CONFIG_UKPLAT_SMP_SYNC
-	return uk_smp_lock(&uk_sched_rq_lock[cpu]);
+	return uk_smp_lock(&uk_sched_rq_lock[cpu].lock);
 #else
 	return uk_lcpu_save_irqf();
 #endif
@@ -99,7 +102,7 @@ static inline void uk_sched_cpu_unlock(unsigned int cpu __maybe_unused,
 				       unsigned long flags)
 {
 #if CONFIG_UKPLAT_SMP_SYNC
-	uk_smp_unlock(&uk_sched_rq_lock[cpu], flags);
+	uk_smp_unlock(&uk_sched_rq_lock[cpu].lock, flags);
 #else
 	uk_lcpu_restore_irqf(flags);
 #endif
@@ -146,7 +149,8 @@ static inline int uk_sched_cpu_needs_kick(unsigned int cpu __maybe_unused)
 #if CONFIG_UKPLAT_SMP_SYNC
 	if (cpu == uk_sched_cpu_idx())
 		return 0;
-	return cpu == 0 || uk_sched_cpu_parked[cpu];
+	return cpu == 0 ||
+	       __atomic_load_n(&uk_sched_cpu_parked[cpu], __ATOMIC_SEQ_CST);
 #else
 	return 0;
 #endif
