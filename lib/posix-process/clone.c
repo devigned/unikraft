@@ -115,11 +115,13 @@ static void _clone_child_gc(struct uk_thread *t)
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
 	if (release->clear_tid && release->owner)
-		pprocess_mmap_note_cpu(release->owner, uk_sched_cpu_idx());
+		pprocess_mmap_touch_begin(release->owner);
 #endif
 	if (pfutex_child_released)
 		pfutex_child_released(release->clear_tid);
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+	if (release->clear_tid && release->owner)
+		pprocess_mmap_touch_end(release->owner);
 	pprocess_mmap_drop(release->owner);
 #endif
 	uk_free(uk_alloc_get_default(), release);

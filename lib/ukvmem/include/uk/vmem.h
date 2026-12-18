@@ -511,6 +511,8 @@ struct uk_vma *uk_vma_find_mut_locked(struct uk_vas *vas, __vaddr_t vaddr,
 				      __sz len);
 void uk_vma_drop_zombie_locked(struct uk_vas *vas, struct uk_vma *vma);
 void uk_vmem_set_reclaim_locked(unsigned long (*fn)(struct uk_vas *vas));
+void uk_vmem_set_evict_locked(void (*fn)(struct uk_vas *vas, __vaddr_t vaddr,
+					 __sz len));
 
 /**
  * Gives the VMA that starts at @vaddr new operations and a new name, and

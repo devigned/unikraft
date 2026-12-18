@@ -56,13 +56,13 @@ static void sq_del(struct schedcoop_cpu *q, struct uk_thread *t)
 
 #if CONFIG_UKPLAT_SMP_SYNC
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
-extern void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
-extern void uk_process_leave_thread_cpu(struct uk_thread *t, unsigned int cpu);
-#define schedcoop_note_cpu(t, cpu)	uk_process_note_thread_cpu((t), (cpu))
-#define schedcoop_leave_cpu(t, cpu)	uk_process_leave_thread_cpu((t), (cpu))
+extern int uk_process_switch_prep_cpu(struct uk_thread *next,
+				      unsigned int cpu);
+#define schedcoop_prep_switch(next, cpu) \
+	uk_process_switch_prep_cpu((next), (cpu))
 #else
-#define schedcoop_note_cpu(t, cpu)	do { (void)(t); (void)(cpu); } while (0)
-#define schedcoop_leave_cpu(t, cpu)	do { (void)(t); (void)(cpu); } while (0)
+#define schedcoop_prep_switch(next, cpu) \
+	((void)(next), (void)(cpu), 0)
 #endif
 
 struct schedcoop_hold_slot {
@@ -382,8 +382,13 @@ static void schedcoop_schedule(struct uk_sched *s)
 				if (next != q->idle)
 					q->dispatch_seq++;
 				if (next != prev) {
-					if (prev != q->idle)
-						schedcoop_leave_cpu(prev, cpu);
+					if (schedcoop_prep_switch(
+						    next == q->idle ?
+						    __NULL : next, cpu))
+						__atomic_fetch_or(
+							&prev->oncpu,
+							UK_SCHED_ONCPU_POST,
+							__ATOMIC_RELEASE);
 					if (mig_raw &&
 					    uk_thread_is_runnable(prev) &&
 					    !uk_thread_is_stopped(prev))
@@ -393,14 +398,11 @@ static void schedcoop_schedule(struct uk_sched *s)
 							 ~UK_SCHED_MIGRATE_EXEC_FLAG) - 1,
 							!!(mig_raw &
 							   UK_SCHED_MIGRATE_EXEC_FLAG));
-					if (next != q->idle) {
-						if (cpu < 64)
-							__atomic_fetch_or(
-								&next->cpu_seen,
-								1ULL << cpu,
-								__ATOMIC_SEQ_CST);
-						schedcoop_note_cpu(next, cpu);
-					}
+					if (next != q->idle && cpu < 64)
+						__atomic_fetch_or(
+							&next->cpu_seen,
+							1ULL << cpu,
+							__ATOMIC_SEQ_CST);
 					uk_pcpuvar_current_set(
 						__uk_sched_thread_current,
 						next);
@@ -440,21 +442,18 @@ static void schedcoop_schedule(struct uk_sched *s)
 	 */
 	if (next != prev) {
 #if CONFIG_UKPLAT_SMP_SYNC
-		if (prev != q->idle)
-			schedcoop_leave_cpu(prev, cpu);
+		if (schedcoop_prep_switch(next == q->idle ? __NULL : next, cpu))
+			__atomic_fetch_or(&prev->oncpu, UK_SCHED_ONCPU_POST,
+					  __ATOMIC_RELEASE);
 		if (mig_raw && uk_thread_is_runnable(prev) &&
 		    !uk_thread_is_stopped(prev))
 			uk_sched_stage_migrate(
 				prev, cpu,
 				(mig_raw & ~UK_SCHED_MIGRATE_EXEC_FLAG) - 1,
 				!!(mig_raw & UK_SCHED_MIGRATE_EXEC_FLAG));
-		if (next != q->idle) {
-			if (cpu < 64)
-				__atomic_fetch_or(&next->cpu_seen,
-						  1ULL << cpu,
-						  __ATOMIC_SEQ_CST);
-			schedcoop_note_cpu(next, cpu);
-		}
+		if (next != q->idle && cpu < 64)
+			__atomic_fetch_or(&next->cpu_seen, 1ULL << cpu,
+					  __ATOMIC_SEQ_CST);
 #endif
 		uk_pcpuvar_current_set(__uk_sched_thread_current, next);
 		next->oncpu = 1;

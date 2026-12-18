@@ -240,13 +240,16 @@ static void sched_nthr_sub(unsigned int cpu)
 #if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
     CONFIG_LIBPOSIX_MMAP
 extern void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
+extern void uk_process_post_switch_cpu(unsigned int cpu);
 extern void uk_process_reset_thread_cpumask(struct uk_thread *t,
 					    unsigned int cpu);
 #define sched_note_thread_cpu(t, cpu)	uk_process_note_thread_cpu((t), (cpu))
+#define sched_post_switch_cpu(cpu)	uk_process_post_switch_cpu(cpu)
 #define sched_reset_thread_cpumask(t, cpu) \
 	uk_process_reset_thread_cpumask((t), (cpu))
 #else
 #define sched_note_thread_cpu(t, cpu)	do { (void)(t); (void)(cpu); } while (0)
+#define sched_post_switch_cpu(cpu)	do { (void)(cpu); } while (0)
 #define sched_reset_thread_cpumask(t, cpu) \
 	do { (void)(t); (void)(cpu); } while (0)
 #endif
@@ -621,6 +624,7 @@ void uk_sched_post_switch(__u32 *prev_oncpu)
 	unsigned int me = uk_sched_cpu_idx();
 	struct uk_thread *mig = sched_mig_thread[me];
 
+	sched_post_switch_cpu(me);
 	if (mig) {
 		unsigned int to_cpu = sched_mig_target[me];
 		bool reset_exec = sched_mig_reset_exec[me];

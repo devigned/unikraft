@@ -189,6 +189,7 @@ struct hostsock {
 	int revents;
 	struct hostsock_ring *ring;	/* lazy 68 KiB scratch stream ring */
 	__u64 ring_gpa;
+	__s32 so_error;			/* deferred async connect error */
 	__u8 connecting;		/* non-blocking connect in flight */
 	__u8 ring_tried;		/* bind already attempted */
 	__u8 shut_rd;			/* local SHUT_RD applied */
@@ -782,14 +783,16 @@ static void hs_try_bind_ring(posix_sock *sock)
 
 	uk_mutex_lock(&hs->rx_lock);
 	uk_mutex_lock(&hs->tx_lock);
-	if (hs->state != HS_CONNECTED || hs->connecting || hs->ring ||
-	    hs->ring_tried || hs->host_fd < 0 ||
+	if (hs->state != HS_CONNECTED ||
+	    __atomic_load_n(&hs->connecting, __ATOMIC_ACQUIRE) || hs->ring ||
+	    __atomic_load_n(&hs->ring_tried, __ATOMIC_ACQUIRE) ||
+	    hs->host_fd < 0 ||
 	    __atomic_load_n(&hs_ring_unsupported, __ATOMIC_RELAXED)) {
 		uk_mutex_unlock(&hs->tx_lock);
 		uk_mutex_unlock(&hs->rx_lock);
 		return;
 	}
-	hs->ring_tried = 1;
+	__atomic_store_n(&hs->ring_tried, 1, __ATOMIC_RELEASE);
 
 	uk_mutex_lock(&hs_init_lock);
 	if (!__atomic_load_n(&hostsock_ring_worker, __ATOMIC_ACQUIRE)) {
@@ -844,6 +847,9 @@ static void hs_try_bind_ring(posix_sock *sock)
 					(hc_stream_ring_unbind(hs->host_fd) ==
 					 0);
 
+			if (err == -EINPROGRESS || err == -EAGAIN)
+				__atomic_store_n(&hs->ring_tried, 0,
+						 __ATOMIC_RELEASE);
 			uk_paging_page_kunmap(pt, rva, HOSTSOCK_RING_PAGES, 0);
 			if (safe_free)
 				pt->fa->ffree(pt->fa, gpa, HOSTSOCK_RING_PAGES);
@@ -1424,11 +1430,12 @@ hostsock_connect(posix_sock *sock,
 	 * SO_ERROR still 0 and the caller would believe it connected.
 	 * Refresh from the host now: nothing is ready until it says so.
 	 */
+	__atomic_store_n(&hs->so_error, 0, __ATOMIC_RELEASE);
 	if (err == -EINPROGRESS) {
-		hs->connecting = 1;
+		__atomic_store_n(&hs->connecting, 1, __ATOMIC_RELEASE);
 		hostsock_refresh(sock, POLLIN | POLLOUT);
 	} else {
-		hs->connecting = 0;
+		__atomic_store_n(&hs->connecting, 0, __ATOMIC_RELEASE);
 		hostsock_publish_events(sock, POLLOUT, POLLIN | POLLOUT);
 		hs_try_bind_ring(sock);
 		if (!__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE))
@@ -1572,19 +1579,56 @@ hostsock_send_ready(posix_sock *sock, const void *buf, size_t len,
 	}
 }
 
-static void hs_maybe_finish_connect(posix_sock *sock)
+static int hs_maybe_finish_connect(posix_sock *sock)
 {
 	struct hostsock *hs = hs_of(sock);
+	__s32 pending_err;
 
-	if (unlikely(hs->connecting)) {
+	if (unlikely(__atomic_load_n(&hs->connecting, __ATOMIC_ACQUIRE))) {
 		int rev = __atomic_load_n(&hs->revents, __ATOMIC_ACQUIRE);
 
-		if ((rev & POLLOUT) && !(rev & HOSTSOCK_ERR))
-			hs->connecting = 0;
+		if ((rev & POLLOUT) && !(rev & HOSTSOCK_ERR)) {
+			uk_mutex_lock(&hs->tx_lock);
+			if (__atomic_load_n(&hs->connecting,
+					    __ATOMIC_ACQUIRE) &&
+			    hs->host_fd >= 0) {
+				struct hl_param p[3];
+				__s32 so_err = -EINPROGRESS;
+
+				p[0].type = HL_PV_HLINT;
+				p[0].i32_val = hs->host_fd;
+				p[1].type = HL_PV_HLINT;
+				p[1].i32_val = SOL_SOCKET;
+				p[2].type = HL_PV_HLINT;
+				p[2].i32_val = SO_ERROR;
+				if (hl_hcall_net_int("net_getsockopt", p, 3,
+						     &so_err) == 0) {
+					if (so_err == 0) {
+						__atomic_store_n(
+							&hs->connecting, 0,
+							__ATOMIC_RELEASE);
+					} else if (so_err > 0) {
+						__atomic_store_n(
+							&hs->so_error, so_err,
+							__ATOMIC_RELEASE);
+						__atomic_store_n(
+							&hs->connecting, 0,
+							__ATOMIC_RELEASE);
+					}
+				}
+			}
+			uk_mutex_unlock(&hs->tx_lock);
+		}
 	}
+	pending_err = __atomic_exchange_n(&hs->so_error, 0, __ATOMIC_ACQ_REL);
+	if (unlikely(pending_err > 0))
+		return -pending_err;
 	if (!__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE) &&
-	    !hs->ring_tried && hs->state == HS_CONNECTED && !hs->connecting)
+	    !__atomic_load_n(&hs->ring_tried, __ATOMIC_ACQUIRE) &&
+	    hs->state == HS_CONNECTED &&
+	    !__atomic_load_n(&hs->connecting, __ATOMIC_ACQUIRE))
 		hs_try_bind_ring(sock);
+	return 0;
 }
 
 static ssize_t
@@ -1598,8 +1642,6 @@ hs_ring_send_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
 	__s32 tx_err;
 	int need_kick = 0;
 
-	if (unlikely(flags & MSG_OOB))
-		return -EOPNOTSUPP;
 	for (i = 0; i < iovcnt; i++) {
 		if (iov[i].iov_len > 0 && unlikely(!iov[i].iov_base))
 			return -EFAULT;
@@ -1734,7 +1776,7 @@ hs_ring_recv_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
 	int need_kick = 0;
 
 	if (unlikely(flags & MSG_OOB))
-		return -EOPNOTSUPP;
+		return -EINVAL;
 	for (i = 0; i < iovcnt; i++) {
 		if (iov[i].iov_len > 0 && unlikely(!iov[i].iov_base))
 			return -EFAULT;
@@ -1862,7 +1904,12 @@ hostsock_sendto(posix_sock *sock, const void *buf, size_t len,
 	ssize_t ret;
 	int rc;
 
-	hs_maybe_finish_connect(sock);
+	rc = hs_maybe_finish_connect(sock);
+	if (unlikely(rc)) {
+		if (rc == -EPIPE)
+			hs_maybe_sigpipe(flags);
+		return rc;
+	}
 	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
 		struct iovec iov = {
 			.iov_base = DECONST(void *, buf),
@@ -1894,7 +1941,12 @@ hostsock_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 	struct hostsock *hs = hs_of(sock);
 	int was_ready_in;
 
-	hs_maybe_finish_connect(sock);
+	{
+		int crc = hs_maybe_finish_connect(sock);
+
+		if (unlikely(crc))
+			return crc;
+	}
 	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
 		struct iovec iov = {
 			.iov_base = buf,
@@ -2000,7 +2052,12 @@ hostsock_send_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
 	ssize_t ret;
 	int err;
 
-	hs_maybe_finish_connect(sock);
+	err = hs_maybe_finish_connect(sock);
+	if (unlikely(err)) {
+		if (err == -EPIPE)
+			hs_maybe_sigpipe(flags);
+		return err;
+	}
 	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
 		ret = hs_ring_send_iov(sock, iov, iovcnt, flags);
 		if (ret != -ENOSYS)
@@ -2050,7 +2107,12 @@ hostsock_read(posix_sock *sock, const struct iovec *iov, size_t iovcnt)
 	if (iovcnt == 0)
 		return 0;
 
-	hs_maybe_finish_connect(sock);
+	{
+		int crc = hs_maybe_finish_connect(sock);
+
+		if (unlikely(crc))
+			return crc;
+	}
 	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
 		ssize_t rret = hs_ring_recv_iov(sock, iov, iovcnt, 0);
 
@@ -2210,6 +2272,19 @@ hostsock_getsockopt(posix_sock *sock, int level, int optname,
 		return 0;
 	}
 
+	if (level == SOL_SOCKET && optname == SO_ERROR) {
+		__s32 perr = __atomic_exchange_n(&hs->so_error, 0,
+						 __ATOMIC_ACQ_REL);
+
+		if (perr > 0) {
+			if (optval && optlen && *optlen >= sizeof(int)) {
+				*(int *)optval = (int)perr;
+				*optlen = sizeof(int);
+			}
+			return 0;
+		}
+	}
+
 	ring = __atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
 	if (ring && level == SOL_SOCKET && optname == SO_ERROR) {
 		__s32 err = __atomic_exchange_n(&ring->hdr.tx_err, 0,
@@ -2239,10 +2314,13 @@ hostsock_getsockopt(posix_sock *sock, int level, int optname,
 	if (ret < 0)
 		return ret;
 
-	if (level == SOL_SOCKET && optname == SO_ERROR && hs->connecting) {
+	if (level == SOL_SOCKET && optname == SO_ERROR &&
+	    __atomic_load_n(&hs->connecting, __ATOMIC_ACQUIRE)) {
 		if (ret == 0) {
-			hs->connecting = 0;
+			__atomic_store_n(&hs->connecting, 0, __ATOMIC_RELEASE);
 			hs_try_bind_ring(sock);
+		} else if (ret > 0) {
+			__atomic_store_n(&hs->connecting, 0, __ATOMIC_RELEASE);
 		}
 	}
 
@@ -2307,7 +2385,12 @@ hostsock_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
 	if (msg->msg_iovlen == 0)
 		return 0;
 
-	hs_maybe_finish_connect(sock);
+	{
+		int crc = hs_maybe_finish_connect(sock);
+
+		if (unlikely(crc))
+			return crc;
+	}
 	if (__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE)) {
 		ssize_t rret = hs_ring_recv_iov(sock, msg->msg_iov,
 						msg->msg_iovlen, flags);
@@ -2748,8 +2831,9 @@ void hostsock_resume(void)
 		uk_smp_unlock(&hs_list_lock, lflags);
 		__atomic_store_n(&hs->ring, NULL, __ATOMIC_RELEASE);
 		hs->ring_gpa = 0;
-		hs->ring_tried = 0;
-		hs->connecting = 0;
+		__atomic_store_n(&hs->so_error, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&hs->ring_tried, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&hs->connecting, 0, __ATOMIC_RELEASE);
 
 		switch (hs->state) {
 		case HS_CONNECTED:

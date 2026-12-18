@@ -289,6 +289,7 @@ static inline bool uk_sched_cpu_has_runnable(struct uk_sched *s,
 }
 
 #define UK_SCHED_MIGRATE_EXEC_FLAG	0x8000U
+#define UK_SCHED_ONCPU_POST		8U
 
 void uk_sched_migrate_self(unsigned int target_cpu);
 void uk_sched_migrate_self_exec(unsigned int target_cpu);

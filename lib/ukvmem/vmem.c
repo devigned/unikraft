@@ -58,6 +58,22 @@ static struct uk_vas *vmem_active_vas;
 static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len);
 static void vmem_vma_destroy(struct uk_vma *vma);
 static void vmem_vma_unlink_and_free(struct uk_vma *vma);
+static unsigned long (*vmem_reclaim_locked)(struct uk_vas *vas);
+static void (*vmem_evict_locked)(struct uk_vas *vas, __vaddr_t vaddr, __sz len);
+
+static inline void vmem_evict_zombies_locked(struct uk_vas *vas,
+					     __vaddr_t vaddr, __sz len)
+{
+	void (*evict)(struct uk_vas *, __vaddr_t, __sz) =
+		__atomic_load_n(&vmem_evict_locked, __ATOMIC_ACQUIRE);
+
+	if (!evict || !vas || len == 0)
+		return;
+	if (unlikely(vaddr > __VADDR_MAX - len))
+		len = __VADDR_MAX - vaddr;
+	if (len > 0)
+		evict(vas, vaddr, len);
+}
 
 UK_RB_HEAD(uk_vma_tree, uk_vma);
 UK_CTASSERT(__offsetof(struct uk_vma_tree, rbh_root) == 0);
@@ -206,6 +222,13 @@ void uk_vas_destroy(struct uk_vas *vas)
 	UK_LIST_HEAD(reap);
 
 	vmem_lock(vas);
+	{
+		unsigned long (*reclaim)(struct uk_vas *) =
+			__atomic_load_n(&vmem_reclaim_locked, __ATOMIC_ACQUIRE);
+
+		if (reclaim)
+			(void)reclaim(vas);
+	}
 	vas->vma_tree_root = __NULL;
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
 		uk_list_del(&vma->vma_list);
@@ -276,11 +299,15 @@ static struct uk_vma *vmem_vma_find(struct uk_vas *vas, __vaddr_t vaddr,
 	return __NULL;
 }
 
-static unsigned long (*vmem_reclaim_locked)(struct uk_vas *vas);
-
 void uk_vmem_set_reclaim_locked(unsigned long (*fn)(struct uk_vas *vas))
 {
 	__atomic_store_n(&vmem_reclaim_locked, fn, __ATOMIC_RELEASE);
+}
+
+void uk_vmem_set_evict_locked(void (*fn)(struct uk_vas *vas, __vaddr_t vaddr,
+					 __sz len))
+{
+	__atomic_store_n(&vmem_evict_locked, fn, __ATOMIC_RELEASE);
 }
 
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr)
@@ -329,11 +356,13 @@ static int vmem_check_owner_locked(struct uk_vas *vas, __vaddr_t vaddr,
 		return 0;
 	if (unlikely(vaddr > __VADDR_MAX - len))
 		return -EINVAL;
+	vmem_evict_zombies_locked(vas, vaddr, len);
 	vend = vaddr + len;
 
 	vma = vmem_vma_find(vas, vaddr, len);
 	while (vma && vma->start < vend) {
-		if (vma->end > vaddr && vma->owner != owner)
+		if (vma->end > vaddr && !(vma->flags & UK_VMA_FLAG_ZOMBIE) &&
+		    vma->owner != owner)
 			return -EPERM;
 		if (vma->vma_list.next == &vas->vma_list)
 			break;
@@ -498,6 +527,7 @@ static inline int vmem_vma_can_merge(struct uk_vma *vma, struct uk_vma *next)
 		return 0;
 
 	return ((vma->end == next->start) &&
+		!((vma->flags | next->flags) & UK_VMA_FLAG_ZOMBIE) &&
 		(vma->ops == next->ops) &&
 		(vma->attr == next->attr) &&
 		(vma->flags == next->flags) &&
@@ -567,8 +597,10 @@ int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
 	UK_ASSERT(!ops->new && !ops->destroy);
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, 1);
 	vma = vmem_vma_find(vas, vaddr, 0);
-	if (unlikely(!vma || vma->start != vaddr))
+	if (unlikely(!vma || vma->start != vaddr ||
+		     (vma->flags & UK_VMA_FLAG_ZOMBIE)))
 		rc = -ENOENT;
 	else {
 		/* Neither type keeps state of its own in the VMA */
@@ -897,6 +929,7 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		return 0;
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_vma_split_vmas(vas, vaddr, len, __NULL,
 				 &vma_start, &vma_end, strict);
 	if (unlikely(rc)) {
@@ -911,6 +944,7 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	int rc;
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_do_unmap(vas, vaddr, len, flags);
 	vmem_unlock(vas);
 	return rc;
@@ -924,7 +958,7 @@ int uk_vma_unmap_stack(struct uk_vas *vas, __vaddr_t sp_base, __u64 cpumask)
 	UK_ASSERT(vas);
 	vmem_lock(vas);
 	vma = vmem_vma_find(vas, sp_base, 0);
-	if (unlikely(!vma)) {
+	if (unlikely(!vma || (vma->flags & UK_VMA_FLAG_ZOMBIE))) {
 		vmem_unlock(vas);
 		return -ENOENT;
 	}
@@ -1212,6 +1246,8 @@ found_va:
 			return -EINVAL;
 		if (unlikely(va > __VADDR_MAX - len))
 			return -ENOMEM;
+
+		vmem_evict_zombies_locked(vas, va, len);
 
 		/* The caller specified an exact address to map to. We only
 		 * allow this if the mapping does not collide with other
@@ -1536,6 +1572,7 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	int rc;
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_do_set_attr(vas, vaddr, len, attr, flags);
 	vmem_unlock(vas);
 	return rc;
@@ -1744,6 +1781,7 @@ int uk_vma_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	int rc;
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_do_advise(vas, vaddr, len, advice, flags);
 	if (unlikely(rc == -ENOMEM)) {
 		unsigned long (*reclaim)(struct uk_vas *) =
@@ -1962,7 +2000,7 @@ static int vmem_try_anon_thp_fault(struct uk_vas *vas, struct uk_pagetable *pt,
 	vmem_lock(vas);
 
 	ctx->vma = vmem_vma_find(vas, vaddr, 0);
-	if (unlikely(!ctx->vma ||
+	if (unlikely(!ctx->vma || (ctx->vma->flags & UK_VMA_FLAG_ZOMBIE) ||
 		     !vmem_access_allowed(ctx->vma->attr, type) ||
 		     !ctx->vma->ops->fault)) {
 		if (rc == 0) {
@@ -2009,6 +2047,7 @@ static int vmem_try_anon_thp_fault(struct uk_vas *vas, struct uk_pagetable *pt,
 		vmem_lock(vas);
 		ctx->vma = vmem_vma_find(vas, vaddr, 0);
 		if (unlikely(!ctx->vma ||
+			     (ctx->vma->flags & UK_VMA_FLAG_ZOMBIE) ||
 			     !vmem_access_allowed(ctx->vma->attr, type) ||
 			     !ctx->vma->ops->fault))
 			return -EFAULT;
