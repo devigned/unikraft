@@ -75,7 +75,7 @@ struct uk_futex {
 static struct futex_bucket {
 	uk_spinlock lock;
 	struct uk_list_head waiters;
-} futex_ht[64];
+} __align(64) futex_ht[64] __align(64);
 
 static __uk_tls struct uk_futex futex_waiter;
 

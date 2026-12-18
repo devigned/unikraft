@@ -39,9 +39,20 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigpending,
 	sigset = __atomic_load_n(&proc->signal->sigqueue.pending, __ATOMIC_ACQUIRE) |
 		 __atomic_load_n(&pthread->signal->sigqueue.pending, __ATOMIC_ACQUIRE);
 
-	pprocess_stdsig_foreach(signum)
-		if (IS_MASKED(pthread, signum) && IS_IGNORED(proc, signum))
-			uk_sigdelset(&sigset, signum);
+	if (unlikely(sigset)) {
+		uk_sigset_t std_mask = (SIGRTMIN > 1) ?
+			((1UL << (SIGRTMIN - 1)) - 1) : 0UL;
+		uk_sigset_t check = sigset &
+			__atomic_load_n(&pthread->signal->mask,
+					__ATOMIC_ACQUIRE) & std_mask;
+
+		while (check) {
+			signum = __builtin_ctzl(check) + 1;
+			check &= check - 1;
+			if (IS_IGNORED(proc, signum))
+				uk_sigdelset(&sigset, signum);
+		}
+	}
 
 	*set = sigset;
 

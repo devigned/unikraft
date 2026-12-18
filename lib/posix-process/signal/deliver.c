@@ -113,7 +113,7 @@ bool pprocess_signal_is_deliverable(struct posix_thread *pthread, int signum)
 	UK_ASSERT(pthread);
 	UK_ASSERT(signum);
 
-	proc = tid2pprocess(pthread->tid);
+	proc = pthread->process;
 	UK_ASSERT(proc);
 
 	return (!IS_MASKED(pthread, signum) && !IS_IGNORED(proc, signum));
@@ -297,6 +297,7 @@ static int deliver_pending_proc(struct posix_process *proc,
 {
 	struct posix_thread *this_thread;
 	struct uk_signal *sig;
+	uk_sigset_t pend;
 	int handled_cnt = 0;
 	int signum;
 
@@ -306,17 +307,35 @@ static int deliver_pending_proc(struct posix_process *proc,
 	this_thread = uk_pthread_current();
 	UK_ASSERT(this_thread);
 
-	pprocess_signal_foreach(signum) {
+	pend = __atomic_load_n(&proc->signal->sigqueue.pending,
+			       __ATOMIC_ACQUIRE) &
+	       ~__atomic_load_n(&this_thread->signal->mask, __ATOMIC_ACQUIRE);
+	if (likely(!pend))
+		return 0;
+
+	while (pend) {
+		signum = __builtin_ctzl(pend) + 1;
+		pend &= pend - 1;
+		if (unlikely(signum >= SIG_ARRAY_COUNT))
+			break;
 		/* Only the current thread owns execenv. Leave a masked
 		 * process signal pending for another eligible thread.
 		 */
-		if (IS_IGNORED(proc, signum) || IS_MASKED(this_thread, signum))
+		if (IS_MASKED(this_thread, signum) || IS_IGNORED(proc, signum))
 			continue;
 		sig = pprocess_signal_dequeue(proc, NULL, signum);
 		if (sig) {
+			uk_sigset_t rem =
+				(signum < (int)(sizeof(uk_sigset_t) * 8)) ?
+				(~0UL << signum) : 0UL;
+
 			do_deliver(this_thread, sig, execenv, suspended);
 			uk_signal_free(proc->_a, sig);
 			handled_cnt++;
+			pend = (__atomic_load_n(&proc->signal->sigqueue.pending,
+						__ATOMIC_ACQUIRE) &
+				~__atomic_load_n(&this_thread->signal->mask,
+						 __ATOMIC_ACQUIRE)) & rem;
 		}
 	}
 
@@ -329,26 +348,46 @@ static int deliver_pending_thread(struct posix_thread *thread,
 {
 	struct posix_process *proc;
 	struct uk_signal *sig;
+	uk_sigset_t pend;
 	int handled = 0;
 	int signum;
 
 	proc = thread->process;
 	UK_ASSERT(proc);
 
+	pend = __atomic_load_n(&thread->signal->sigqueue.pending,
+			       __ATOMIC_ACQUIRE) &
+	       ~__atomic_load_n(&thread->signal->mask, __ATOMIC_ACQUIRE);
+	if (likely(!pend))
+		return 0;
+
 	/* Deliver this thread's signals. SUS requires that RT signals
 	 * must be delivered starting from the lowest signal number.
 	 * Delivery order of standard signals is undefined. We deliver
 	 * all signals in order, one of each number (see above).
 	 */
-	pprocess_signal_foreach(signum) {
+	while (pend) {
+		signum = __builtin_ctzl(pend) + 1;
+		pend &= pend - 1;
+		if (unlikely(signum >= SIG_ARRAY_COUNT))
+			break;
 		if (!pprocess_signal_is_deliverable(thread, signum))
 			continue;
 
 		sig = pprocess_signal_dequeue(proc, thread, signum);
 		if (sig) {
+			uk_sigset_t rem =
+				(signum < (int)(sizeof(uk_sigset_t) * 8)) ?
+				(~0UL << signum) : 0UL;
+
 			do_deliver(thread, sig, execenv, suspended);
 			uk_signal_free(thread->_a, sig);
 			handled++;
+			pend = (__atomic_load_n(
+					&thread->signal->sigqueue.pending,
+					__ATOMIC_ACQUIRE) &
+				~__atomic_load_n(&thread->signal->mask,
+						 __ATOMIC_ACQUIRE)) & rem;
 		}
 	}
 

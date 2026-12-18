@@ -171,12 +171,16 @@ static inline void smp_flush_range_local(__vaddr_t va, unsigned long npages)
 	}
 }
 
-void ukplat_smp_poll(void)
+void ukplat_smp_poll_cpu(unsigned int me)
 {
-	unsigned int me = ukplat_smp_idx();
-	__u64 gen = __atomic_load_n(&smp_gen, __ATOMIC_SEQ_CST);
 	__u64 ack = __atomic_load_n(&smp_cpu[me].ack, __ATOMIC_RELAXED);
+	__u64 gen = __atomic_load_n(&smp_gen, __ATOMIC_ACQUIRE);
 
+	if (likely(ack >= gen))
+		return;
+
+	gen = __atomic_load_n(&smp_gen, __ATOMIC_SEQ_CST);
+	ack = __atomic_load_n(&smp_cpu[me].ack, __ATOMIC_RELAXED);
 	if (ack >= gen)
 		return;
 
@@ -199,6 +203,11 @@ void ukplat_smp_poll(void)
 	__atomic_store_n(&smp_force_full[me], 0, __ATOMIC_RELAXED);
 	smp_flush_local();
 	smp_ack(me, gen);
+}
+
+void ukplat_smp_poll(void)
+{
+	ukplat_smp_poll_cpu(ukplat_smp_idx());
 }
 
 #if CONFIG_HYPERLIGHT_SMP_TEST
@@ -311,7 +320,7 @@ void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 			if (!(__atomic_load_n(&smp_online, __ATOMIC_SEQ_CST) &
 			      (1ULL << c)))
 				break;
-			ukplat_smp_poll();
+			ukplat_smp_poll_cpu(me);
 			__asm__ __volatile__("pause" ::: "memory");
 #if CONFIG_HYPERLIGHT_SMP_TEST
 			if (t0 && smp_rdtsc() - t0 > SMP_TEST_STALL) {
@@ -345,7 +354,7 @@ void hl_smp_notify_virtq(void)
 	if (prev & bit) {
 		__atomic_store_n(&smp_force_full[me], 1, __ATOMIC_RELAXED);
 		__atomic_fetch_or(&smp_online, bit, __ATOMIC_SEQ_CST);
-		ukplat_smp_poll();
+		ukplat_smp_poll_cpu(me);
 	}
 	uk_pal_restore_irqf(flags);
 }
@@ -377,7 +386,7 @@ static int smp_ipi_handler(void *data)
 
 	me = ukplat_smp_idx();
 	__atomic_store_n(&smp_cpu[me].pending, 0, __ATOMIC_SEQ_CST);
-	ukplat_smp_poll();
+	ukplat_smp_poll_cpu(me);
 	*(volatile __u32 *)XAPIC_EOI = 0;
 	return UK_EVENT_HANDLED;
 }
@@ -413,7 +422,7 @@ void hl_bsp_park(__u64 deadline_ns)
 	__atomic_store_n(&smp_cpu[0].pending, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&smp_force_full[0], 1, __ATOMIC_RELAXED);
 	__atomic_fetch_or(&smp_online, 1ULL, __ATOMIC_SEQ_CST);
-	ukplat_smp_poll();
+	ukplat_smp_poll_cpu(0);
 	uk_pal_restore_irqf(flags);
 }
 

@@ -29,13 +29,20 @@
 #ifndef __UKPLAT_SPINLOCK_H__
 #define __UKPLAT_SPINLOCK_H__
 
+#include <uk/config.h>
 #include <uk/arch/spinlock.h>
 #include <uk/lcpu.h>
+#if CONFIG_UKPLAT_SMP_SYNC && !defined(__aarch64__)
+#include <uk/plat/smp.h>
+#define _ukplat_spin_lock_disabled(lock)	uk_smp_spin_lock_raw(lock)
+#else
+#define _ukplat_spin_lock_disabled(lock)	ukarch_spin_lock(lock)
+#endif
 
 #define ukplat_spin_lock_irq(lock) \
 	do { \
 		uk_lcpu_disable_irq(); \
-		ukarch_spin_lock(lock); \
+		_ukplat_spin_lock_disabled(lock); \
 	} while (0)
 
 #define ukplat_spin_unlock_irq(lock) \
@@ -47,7 +54,7 @@
 #define ukplat_spin_lock_irqsave(lock, flags) \
 	do { \
 		flags = uk_lcpu_save_irqf(); \
-		ukarch_spin_lock(lock); \
+		_ukplat_spin_lock_disabled(lock); \
 	} while (0)
 
 #define ukplat_spin_unlock_irqrestore(lock, flags) \

@@ -138,12 +138,20 @@ struct uk_signal *pprocess_signal_next_pending_t(struct posix_thread *pthread)
 {
 	struct posix_process *pproc;
 	struct uk_signal *sig;
+	uk_sigset_t pend;
 	int signum;
 
-	pproc = tid2pprocess(pthread->tid);
+	pproc = pthread->process;
 	UK_ASSERT(pproc);
 
-	pprocess_signal_foreach(signum) {
+	pend = __atomic_load_n(&pthread->signal->sigqueue.pending,
+			       __ATOMIC_ACQUIRE) &
+	       ~__atomic_load_n(&pthread->signal->mask, __ATOMIC_ACQUIRE);
+	while (pend) {
+		signum = __builtin_ctzl(pend) + 1;
+		pend &= pend - 1;
+		if (unlikely(signum >= SIG_ARRAY_COUNT))
+			break;
 		if (!pprocess_signal_is_deliverable(pthread, signum))
 			continue;
 
@@ -205,17 +213,23 @@ void pprocess_signal_sigaction_clear(struct kern_sigaction *ks)
 	uk_sigemptyset(&ks->ks_mask);
 }
 
-uk_smp_lock_t sigaction_lock = UK_SMP_LOCK_INITIALIZER();
-
 struct kern_sigaction pprocess_sigaction_get(struct posix_process *p, int sn,
 					     bool delivering)
 {
-	unsigned long flags = uk_smp_lock(&sigaction_lock);
-	struct kern_sigaction action = *KERN_SIGACTION(p, sn);
+	struct uk_sigaction *sa;
+	struct kern_sigaction action;
+	unsigned long pflags, tflags;
 
+	UK_ASSERT(p && p->signal);
+	pflags = uk_smp_lock(&p->signal->sa_lock);
+	sa = __atomic_load_n(&p->signal->sigaction, __ATOMIC_ACQUIRE);
+	UK_ASSERT(sa);
+	tflags = uk_smp_lock(&sa->lock);
+	action = sa->ks[sn];
 	if (delivering && (action.ks_flags & SA_RESETHAND))
-		pprocess_signal_sigaction_clear(KERN_SIGACTION(p, sn));
-	uk_smp_unlock(&sigaction_lock, flags);
+		pprocess_signal_sigaction_clear(&sa->ks[sn]);
+	uk_smp_unlock(&sa->lock, tflags);
+	uk_smp_unlock(&p->signal->sa_lock, pflags);
 	return action;
 }
 
@@ -227,6 +241,7 @@ static struct uk_sigaction *sigaction_new(struct uk_alloc *alloc)
 		uk_pr_err("Could not allocate memory\n");
 		return NULL;
 	}
+	table->lock = (uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();
 	table->alloc = alloc;
 	uk_refcount_init(&table->refcnt, 1);
 	return table;
@@ -248,13 +263,20 @@ static bool pthread_signal_wakes(struct posix_process *pproc,
 static bool pthread_signal_takes_queued(struct posix_thread *pthread)
 {
 	struct posix_process *pproc = pthread->process;
+	uk_sigset_t pend;
 	int signum;
 
-	pprocess_signal_foreach(signum) {
-		if (IS_MASKED(pthread, signum) || IS_IGNORED(pproc, signum))
-			continue;
-		if (IS_PENDING(pthread->signal->sigqueue, signum) ||
-		    IS_PENDING(pproc->signal->sigqueue, signum))
+	pend = (__atomic_load_n(&pthread->signal->sigqueue.pending,
+				__ATOMIC_ACQUIRE) |
+		__atomic_load_n(&pproc->signal->sigqueue.pending,
+				__ATOMIC_ACQUIRE)) &
+	       ~__atomic_load_n(&pthread->signal->mask, __ATOMIC_ACQUIRE);
+	while (pend) {
+		signum = __builtin_ctzl(pend) + 1;
+		pend &= pend - 1;
+		if (unlikely(signum >= SIG_ARRAY_COUNT))
+			break;
+		if (!IS_IGNORED(pproc, signum))
 			return true;
 	}
 	return false;
@@ -590,25 +612,35 @@ void pthread_signal_check_entry(struct posix_process *pproc,
 	if (!pthread_signal_interrupts(nr, &restarts))
 		return;
 
-	pprocess_signal_foreach(signum) {
-		if (IS_MASKED(pthread, signum))
-			continue;
-		if (!IS_PENDING(pthread->signal->sigqueue, signum) &&
-		    !IS_PENDING(pproc->signal->sigqueue, signum))
-			continue;
-		if (pprocess_signal_is_fatal(pproc, signum)) {
-			uk_thread_set_interrupted(t);
-			return;
-		}
-		if (pprocess_signal_is_caught(pproc, signum)) {
-			__atomic_store_n(
-				&pthread->sys_restart,
-				restarts && (pprocess_sigaction_get(
-						     pproc, signum, false)
-						     .ks_flags & SA_RESTART),
-				__ATOMIC_RELEASE);
-			uk_thread_set_interrupted_signal(t);
-			return;
+	{
+		uk_sigset_t pend =
+			(__atomic_load_n(&pthread->signal->sigqueue.pending,
+					 __ATOMIC_ACQUIRE) |
+			 __atomic_load_n(&pproc->signal->sigqueue.pending,
+					 __ATOMIC_ACQUIRE)) &
+			~__atomic_load_n(&pthread->signal->mask,
+					 __ATOMIC_ACQUIRE);
+
+		while (pend) {
+			signum = __builtin_ctzl(pend) + 1;
+			pend &= pend - 1;
+			if (unlikely(signum >= SIG_ARRAY_COUNT))
+				break;
+			if (pprocess_signal_is_fatal(pproc, signum)) {
+				uk_thread_set_interrupted(t);
+				return;
+			}
+			if (pprocess_signal_is_caught(pproc, signum)) {
+				__atomic_store_n(
+					&pthread->sys_restart,
+					restarts &&
+					(pprocess_sigaction_get(
+						 pproc, signum, false)
+						 .ks_flags & SA_RESTART),
+					__ATOMIC_RELEASE);
+				uk_thread_set_interrupted_signal(t);
+				return;
+			}
 		}
 	}
 }
@@ -903,31 +935,53 @@ static int pprocess_signal_execve(void *data)
 	struct posix_process_execve_event_data *event_data = data;
 	struct posix_thread *pthread, *pthreadn;
 	struct posix_process *pproc;
-	struct uk_sigaction *shared, *table;
-	unsigned long flags;
+	struct uk_sigaction *shared, *table = NULL;
+	unsigned long pflags, tflags;
 	int signum;
 
 	pproc = pid2pprocess(event_data->pid);
 	UK_ASSERT(pproc);
 
-	/* A table shared with other processes (CLONE_SIGHAND) stays theirs */
-	table = sigaction_new(pproc->_a);
-	if (!table)
-		return -ENOMEM;
-	flags = uk_smp_lock(&sigaction_lock);
-	shared = pproc->signal->sigaction;
-	pprocess_signal_foreach(signum) {
-		pprocess_signal_sigaction_clear(&table->ks[signum]);
-		if (shared->ks[signum].ks_handler == SIG_IGN)
-			table->ks[signum] = shared->ks[signum];
+	pflags = uk_smp_lock(&pproc->signal->sa_lock);
+	shared = __atomic_load_n(&pproc->signal->sigaction, __ATOMIC_ACQUIRE);
+	UK_ASSERT(shared);
+	if (likely(uk_refcount_read(&shared->refcnt) == 1)) {
+		tflags = uk_smp_lock(&shared->lock);
+		pprocess_signal_foreach(signum) {
+			if (shared->ks[signum].ks_handler != SIG_IGN)
+				pprocess_signal_sigaction_clear(
+					&shared->ks[signum]);
+		}
+		uk_smp_unlock(&shared->lock, tflags);
+		uk_smp_unlock(&pproc->signal->sa_lock, pflags);
+	} else {
+		/* A table shared with other processes (CLONE_SIGHAND) stays
+		 * theirs; allocate a private copy outside sa_lock.
+		 */
+		uk_smp_unlock(&pproc->signal->sa_lock, pflags);
+		table = sigaction_new(pproc->_a);
+		if (!table)
+			return -ENOMEM;
+		pflags = uk_smp_lock(&pproc->signal->sa_lock);
+		shared = __atomic_load_n(&pproc->signal->sigaction,
+					 __ATOMIC_ACQUIRE);
+		tflags = uk_smp_lock(&shared->lock);
+		pprocess_signal_foreach(signum) {
+			pprocess_signal_sigaction_clear(&table->ks[signum]);
+			if (shared->ks[signum].ks_handler == SIG_IGN)
+				table->ks[signum] = shared->ks[signum];
+		}
+		uk_smp_unlock(&shared->lock, tflags);
+		__atomic_store_n(&pproc->signal->sigaction, table,
+				 __ATOMIC_RELEASE);
+		uk_smp_unlock(&pproc->signal->sa_lock, pflags);
+		pprocess_signal_sigaction_release(shared);
 	}
-	pproc->signal->sigaction = table;
-	uk_smp_unlock(&sigaction_lock, flags);
-	pprocess_signal_sigaction_release(shared);
-	flags = uk_smp_lock(&tid_lock);
+
+	pflags = uk_smp_lock(&tid_lock);
 	uk_pprocess_foreach_pthread(pproc, pthread, pthreadn)
 		pthread->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
-	uk_smp_unlock(&tid_lock, flags);
+	uk_smp_unlock(&tid_lock, pflags);
 
 	return UK_EVENT_HANDLED_CONT;
 }
@@ -973,6 +1027,7 @@ int pprocess_signal_pdesc_init(struct posix_process *process)
 	pd = process->signal;
 
 	pd->queue_lock = (uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();
+	pd->sa_lock = (uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();
 	pd->queued_count = 0;
 	pd->queued_max = _POSIX_SIGQUEUE_MAX;
 
@@ -1029,14 +1084,22 @@ int pprocess_signal_tdesc_init(struct posix_thread *thread)
 void pprocess_signal_pdesc_free(struct posix_process *process)
 {
 	struct uk_signal *sig;
+	uk_sigset_t pend;
 	int signum;
 
 	UK_ASSERT(process);
 	UK_ASSERT(process->signal);
 
-	pprocess_signal_foreach(signum)
+	pend = __atomic_load_n(&process->signal->sigqueue.pending,
+			       __ATOMIC_ACQUIRE);
+	while (pend) {
+		signum = __builtin_ctzl(pend) + 1;
+		pend &= pend - 1;
+		if (unlikely(signum >= SIG_ARRAY_COUNT))
+			break;
 		while ((sig = pprocess_signal_dequeue(process, NULL, signum)))
 			uk_signal_free(process->_a, sig);
+	}
 
 	pprocess_signal_sigaction_release(process->signal->sigaction);
 
@@ -1047,6 +1110,7 @@ void pprocess_signal_tdesc_free(struct posix_thread *thread)
 {
 	struct posix_process *pproc;
 	struct uk_signal *sig;
+	uk_sigset_t pend;
 	int signum;
 
 	UK_ASSERT(thread);
@@ -1056,9 +1120,16 @@ void pprocess_signal_tdesc_free(struct posix_thread *thread)
 	pproc = thread->process;
 	UK_ASSERT(pproc);
 
-	pprocess_signal_foreach(signum)
+	pend = __atomic_load_n(&thread->signal->sigqueue.pending,
+			       __ATOMIC_ACQUIRE);
+	while (pend) {
+		signum = __builtin_ctzl(pend) + 1;
+		pend &= pend - 1;
+		if (unlikely(signum >= SIG_ARRAY_COUNT))
+			break;
 		while ((sig = pprocess_signal_dequeue(pproc, thread, signum)))
 			uk_signal_free(thread->_a, sig);
+	}
 
 	uk_signal_free(thread->process->_a, thread->signal);
 }

@@ -46,11 +46,21 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 
 	if (act)
 		newact = *act;
-	flags = uk_smp_lock(&sigaction_lock);
-	previous = *KERN_SIGACTION(proc, signum);
-	if (act)
-		*KERN_SIGACTION(proc, signum) = newact;
-	uk_smp_unlock(&sigaction_lock, flags);
+	{
+		struct uk_sigaction *sa;
+		unsigned long tflags;
+
+		flags = uk_smp_lock(&proc->signal->sa_lock);
+		sa = __atomic_load_n(&proc->signal->sigaction,
+				     __ATOMIC_ACQUIRE);
+		UK_ASSERT(sa);
+		tflags = uk_smp_lock(&sa->lock);
+		previous = sa->ks[signum];
+		if (act)
+			sa->ks[signum] = newact;
+		uk_smp_unlock(&sa->lock, tflags);
+		uk_smp_unlock(&proc->signal->sa_lock, flags);
+	}
 	if (oldact)
 		*oldact = previous;
 

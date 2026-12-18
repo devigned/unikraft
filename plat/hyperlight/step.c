@@ -156,6 +156,7 @@ static void hl_step_forget_pending(void)
  */
 #if CONFIG_LIBDEVFS
 static int hl_async_flush(void);
+static int hl_async_poll_completions(void);
 static int hl_async_can_yield(void);
 static void hl_async_return_yield(__u64 ns);
 static void hl_async_batch_init(void);
@@ -845,11 +846,18 @@ static int hl_async_flush(void)
 				if (hl_batch_waiters[j]->id == id)
 					UK_CRASH("duplicate async submission ID\n");
 		} else {
-			if (wait->cap < 5)
-				UK_CRASH("invalid immediate batch result\n");
-			wait->out[0] = 0;
-			memcpy(wait->out + 1, ids + i * 12 + 8, 4);
-			wait->len = 5;
+			if (wait->strip_tag) {
+				if (wait->cap < 4)
+					UK_CRASH("invalid immediate batch result\n");
+				memcpy(wait->out, ids + i * 12 + 8, 4);
+				wait->len = 4;
+			} else {
+				if (wait->cap < 5)
+					UK_CRASH("invalid immediate batch result\n");
+				wait->out[0] = 0;
+				memcpy(wait->out + 1, ids + i * 12 + 8, 4);
+				wait->len = 5;
+			}
 			wait->done = 1;
 			uk_thread_wake(wait->thread);
 			woke = 1;
@@ -1034,6 +1042,8 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	}
 	hl_batch_waiters[hl_batch_count++] = wait;
 	hl_batch_len += bytes + 8;
+	if (hl_smp_is_active())
+		(void)hl_async_flush();
 	return hl_async_await(wait, len);
 }
 
@@ -1404,6 +1414,17 @@ static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
 	if (!(ctx->flags & UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL))
 		return;
 	__atomic_store_n(&hl_ending_call, 0, __ATOMIC_RELEASE);
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (unlikely(__atomic_load_n(&hl_async_poll_pending,
+				     __ATOMIC_ACQUIRE)) &&
+	    !hl_transport_barred() && !uk_lcpu_irqs_disabled()) {
+		if (hl_async_poll_completions() && self->sched &&
+		    uk_sched_cpu_has_runnable(self->sched, 0)) {
+			hl_yield_due = 0;
+			uk_sched_yield();
+		}
+	}
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 	if (unlikely(hl_yield_due)) {
 		hl_yield_due = 0;
 #if CONFIG_UKPLAT_SMP_SYNC

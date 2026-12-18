@@ -106,29 +106,41 @@ int uk_posix_clone_sighand(void *arg)
 	 * signal dispositions it was made with.
 	 */
 	if (pp && !(cl_args->flags & CLONE_CLEAR_SIGHAND)) {
-		struct uk_sigaction *old = NULL;
-		unsigned long flags = uk_smp_lock(&sigaction_lock);
+		struct uk_sigaction *psa, *old = NULL;
+		unsigned long pflags, tflags;
+
+		pflags = uk_smp_lock(&pp->signal->sa_lock);
+		psa = __atomic_load_n(&pp->signal->sigaction, __ATOMIC_ACQUIRE);
+		UK_ASSERT(psa);
+		pprocess_signal_sigaction_acquire(psa);
+		uk_smp_unlock(&pp->signal->sa_lock, pflags);
 
 		if (cl_args->flags & CLONE_SIGHAND) {
 			/* CLONE_SIGHAND: Inherit a reference of the parent's
 			 * signal handler table.
 			 */
-			old = cp->signal->sigaction;
-			pprocess_signal_sigaction_acquire(pp->signal->sigaction);
-			cp->signal->sigaction = pp->signal->sigaction;
+			pflags = uk_smp_lock(&cp->signal->sa_lock);
+			old = __atomic_load_n(&cp->signal->sigaction,
+					      __ATOMIC_ACQUIRE);
+			__atomic_store_n(&cp->signal->sigaction, psa,
+					 __ATOMIC_RELEASE);
+			uk_smp_unlock(&cp->signal->sa_lock, pflags);
+			if (old)
+				pprocess_signal_sigaction_release(old);
 		} else {
 			/* Default: Inherit a copy of the parent's signal
 			 * dispositions; the handlers only: the table's
 			 * allocator and reference count are the new table's
 			 * own.
 			 */
-			memcpy(cp->signal->sigaction->ks,
-			       pp->signal->sigaction->ks,
+			pflags = uk_smp_lock(&cp->signal->sa_lock);
+			tflags = uk_smp_lock(&psa->lock);
+			memcpy(cp->signal->sigaction->ks, psa->ks,
 			       sizeof(cp->signal->sigaction->ks));
+			uk_smp_unlock(&psa->lock, tflags);
+			uk_smp_unlock(&cp->signal->sa_lock, pflags);
+			pprocess_signal_sigaction_release(psa);
 		}
-		uk_smp_unlock(&sigaction_lock, flags);
-		if (old)
-			pprocess_signal_sigaction_release(old);
 	}
 
 	return 0;

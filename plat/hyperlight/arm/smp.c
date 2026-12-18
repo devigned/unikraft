@@ -103,6 +103,10 @@ __u64 ukplat_smp_online(void)
 	return __atomic_load_n(&smp_online, __ATOMIC_ACQUIRE);
 }
 
+void ukplat_smp_poll_cpu(unsigned int me __unused)
+{
+}
+
 void ukplat_smp_poll(void)
 {
 }

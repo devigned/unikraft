@@ -106,6 +106,7 @@ struct kern_sigaction {
 };
 
 struct uk_sigaction {
+	uk_smp_lock_t lock;
 	struct kern_sigaction ks[SIG_ARRAY_COUNT];
 	struct uk_alloc *alloc;
 	__atomic refcnt;
@@ -167,6 +168,7 @@ struct uk_signal_queue {
  */
 struct uk_signal_pdesc {
 	uk_smp_lock_t queue_lock;
+	uk_smp_lock_t sa_lock;
 	__sz queued_count;
 	__sz queued_max;
 	struct uk_signal_queue sigqueue;
@@ -268,11 +270,6 @@ void pprocess_signal_tdesc_free(struct posix_thread *thread);
 struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
 					  struct posix_thread *pthread,
 					  int signum);
-
-/* Allocates and, upon success, acquires a new instance of uk_sigaction.
- * Does not clear or otherwise initialize signal dispositions.
- */
-extern uk_smp_lock_t sigaction_lock;
 
 struct kern_sigaction pprocess_sigaction_get(struct posix_process *p, int sn,
 					     bool delivering);

@@ -50,6 +50,7 @@ void ukplat_smp_sync(void);
 void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 			   unsigned long nr_pages, int full_flush);
 void ukplat_smp_poll(void);
+void ukplat_smp_poll_cpu(unsigned int me);
 
 /*
  * Make CPU @cpu look at its run queue: a thread was queued there.  CPU 0
@@ -102,14 +103,34 @@ static inline void uk_smp_unlock(uk_smp_lock_t *l, unsigned long flags)
 typedef __spinlock uk_smp_lock_t;
 #define UK_SMP_LOCK_INITIALIZER()	UKARCH_SPINLOCK_INITIALIZER()
 
+static inline void uk_smp_spin_lock_raw(struct __spinlock *l)
+{
+	__u32 t = 1U << 16;
+	__u16 ticket, owner;
+
+	__asm__ __volatile__("lock; xaddl %0, %1"
+			     : "+r" (t), "+m" (l->val)
+			     :
+			     : "memory", "cc");
+	ticket = (__u16)(t >> 16);
+	owner = (__u16)t;
+	if (unlikely(owner != ticket)) {
+		unsigned int me = ukplat_smp_idx();
+
+		do {
+			ukplat_smp_poll_cpu(me);
+			__asm__ __volatile__("pause" ::: "memory");
+			owner = l->owner;
+		} while (owner != ticket);
+	}
+	__asm__ __volatile__("" ::: "memory");
+}
+
 static inline unsigned long uk_smp_lock(uk_smp_lock_t *l)
 {
 	unsigned long flags = uk_pal_save_irqf();
 
-	while (!ukarch_spin_trylock(l)) {
-		ukplat_smp_poll();
-		__asm__ __volatile__("pause" ::: "memory");
-	}
+	uk_smp_spin_lock_raw(l);
 	return flags;
 }
 
@@ -133,6 +154,7 @@ static inline void ukplat_smp_sync_range(__u64 cpumask __unused,
 {
 }
 static inline void ukplat_smp_poll(void) {}
+static inline void ukplat_smp_poll_cpu(unsigned int me __unused) {}
 static inline void ukplat_smp_kick(unsigned int cpu __unused) {}
 static inline int ukplat_smp_pt_bound(const struct uk_pagetable *pt __unused)
 {
