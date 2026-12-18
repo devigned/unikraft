@@ -51,6 +51,9 @@ void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 			   unsigned long nr_pages, int full_flush);
 void ukplat_smp_poll(void);
 void ukplat_smp_poll_cpu(unsigned int me);
+#if !defined(__aarch64__)
+void ukplat_smp_spin_hint(unsigned int me, unsigned int spins);
+#endif
 
 /*
  * Make CPU @cpu look at its run queue: a thread was queued there.  CPU 0
@@ -116,10 +119,13 @@ static inline void uk_smp_spin_lock_raw(struct __spinlock *l)
 	owner = (__u16)t;
 	if (unlikely(owner != ticket)) {
 		unsigned int me = ukplat_smp_idx();
+		unsigned int spins = 0;
 
 		do {
 			ukplat_smp_poll_cpu(me);
 			__asm__ __volatile__("pause" ::: "memory");
+			if (unlikely((++spins & 0xffU) == 0))
+				ukplat_smp_spin_hint(me, spins);
 			owner = l->owner;
 		} while (owner != ticket);
 	}

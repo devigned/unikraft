@@ -27,6 +27,7 @@
 #include <uk/assert.h>
 #include <uk/essentials.h>
 #include <uk/event.h>
+#include <uk/isr/string.h>
 #include <uk/lcpu.h>
 #include <uk/pcpuvar.h>
 #include <uk/plat/smp.h>
@@ -37,9 +38,11 @@
 #if CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif
+#if CONFIG_LIBUKBOOT
+#include <uk/init.h>
+#endif
 #if CONFIG_HYPERLIGHT_SMP_SCHED
 #include <errno.h>
-#include <uk/init.h>
 #include <uk/plat/time.h>
 #include <uk/sched.h>
 #include <uk/schedcoop.h>
@@ -87,6 +90,364 @@ static __u64 smp_range_gen;
 static __vaddr_t smp_range_va;
 static unsigned long smp_range_pages;
 static __u8 smp_force_full[MAXCPU];
+
+/* ── Paravirtual KVM & Hyper-V / MSHV enlightenment state ──────── */
+
+#define KVM_CPUID_SIG_EBX		0x4b4d564bU /* "KVMK" */
+#define KVM_CPUID_SIG_ECX		0x564b4d56U /* "VMKV" */
+#define KVM_CPUID_SIG_EDX		0x0000004dU /* "M\0\0\0" */
+#define KVM_FEATURE_STEAL_TIME		(1U << 5)
+#define KVM_FEATURE_PV_SCHED_YIELD	(1U << 13)
+#define MSR_KVM_STEAL_TIME		0x4b564d03U
+#define KVM_VCPU_PREEMPTED		(1U << 0)
+#define KVM_HC_SCHED_YIELD		11UL
+
+#define HV_CPUID_SIG_EBX		0x7263694dU /* "Micr" */
+#define HV_CPUID_SIG_ECX		0x666f736fU /* "osof" */
+#define HV_CPUID_SIG_EDX		0x76482074U /* "t Hv" */
+#define HV_CPUID_INTERFACE_EAX		0x31237648U /* "Hv#1" */
+#define HV_MSR_HYPERCALL_AVAILABLE	(1U << 5)
+#define HV_RECOMMEND_REMOTE_TLB_FLUSH_HYPERCALLS (1U << 2)
+#define HV_X64_MSR_GUEST_OS_ID		0x40000000U
+#define HV_X64_MSR_HYPERCALL		0x40000001U
+#define HV_GUEST_OS_ID_UNIKRAFT		0x8001000000000000ULL
+#define HVCALL_FLUSH_VA_SPACE		0x0002ULL
+#define HVCALL_FLUSH_VA_LIST		0x0003ULL
+#define HVCALL_NOTIFY_LONG_SPIN_WAIT	0x0008ULL
+#define HV_HYPERCALL_FAST_BIT		0x00010000ULL
+#define HV_FLUSH_ALL_VA_SPACES		0x00000002ULL
+#define HV_TLB_FLUSH_MAX_PAGES		64UL
+
+struct kvm_steal_time {
+	__u64 steal;
+	__u32 version;
+	__u32 flags;
+	__u8  preempted;
+	__u8  u8_pad[3];
+	__u32 pad[11];
+} __align(64);
+
+struct hv_tlb_flush {
+	__u64 address_space;
+	__u64 flags;
+	__u64 processor_mask;
+	__u64 gva_list[1];
+};
+
+UK_CTASSERT(sizeof(struct kvm_steal_time) == 64);
+
+static struct kvm_steal_time *kvm_steal;
+static __u64 kvm_steal_gpa;
+static __u8 kvm_pv_yield;
+static __u8 smp_cpu_is_amd;
+
+static void *hv_hypercall_va;
+static __u8 hv_hypercall_ready;
+static __u8 hv_tlb_flush_ready;
+static struct hv_tlb_flush *hv_flush_va[MAXCPU];
+static __u64 hv_flush_gpa[MAXCPU];
+static __u8 smp_pv_probed;
+
+extern const char smp_wrmsr_insn[], smp_wrmsr_fixup[];
+extern const char smp_rdmsr_insn[], smp_rdmsr_fixup[];
+
+static int smp_msr_gp_handler(void *data)
+{
+	struct uk_lcpu_except_err_ctx *ctx = data;
+	struct uk_lcpu_regs *regs = uk_lcpu_except_err_ctx_get_regs(ctx);
+	__u64 rip = uk_lcpu_regs_get(regs, RIP);
+
+	if (rip == (__u64)smp_wrmsr_insn) {
+		uk_lcpu_regs_set(regs, RAX, -1ULL);
+		uk_lcpu_regs_set(regs, RIP, (__u64)smp_wrmsr_fixup);
+		return UK_EVENT_HANDLED;
+	}
+	if (rip == (__u64)smp_rdmsr_insn) {
+		uk_lcpu_regs_set(regs, RAX, -1ULL);
+		uk_lcpu_regs_set(regs, RIP, (__u64)smp_rdmsr_fixup);
+		return UK_EVENT_HANDLED;
+	}
+	return UK_EVENT_NOT_HANDLED;
+}
+
+UK_EVENT_HANDLER_PRIO(UK_LCPU_X86_64_EXCEPT_EVENT_ERR_GP_FAULT,
+		      smp_msr_gp_handler, UK_PRIO_EARLIEST);
+
+/* Single out-of-line assembly definitions so IPA cloning under -O3/LTO can
+ * never duplicate the global RIP-matched exception fixup labels.
+ */
+__asm__(
+	".pushsection .text\n"
+	".balign 16\n"
+	"smp_wrmsr_safe:\n"
+	"\tmovl %edi, %ecx\n"
+	"\tmovl %esi, %eax\n"
+	"\tmovq %rsi, %rdx\n"
+	"\tshrq $32, %rdx\n"
+	".global smp_wrmsr_insn\n"
+	"smp_wrmsr_insn:\n"
+	"\twrmsr\n"
+	"\txorl %eax, %eax\n"
+	".global smp_wrmsr_fixup\n"
+	"smp_wrmsr_fixup:\n"
+	"\tret\n"
+	".balign 16\n"
+	"smp_rdmsr_safe:\n"
+	"\tmovl %edi, %ecx\n"
+	".global smp_rdmsr_insn\n"
+	"smp_rdmsr_insn:\n"
+	"\trdmsr\n"
+	"\tshlq $32, %rdx\n"
+	"\torq %rax, %rdx\n"
+	"\tmovq %rdx, (%rsi)\n"
+	"\txorl %eax, %eax\n"
+	".global smp_rdmsr_fixup\n"
+	"smp_rdmsr_fixup:\n"
+	"\tret\n"
+	".popsection\n");
+extern int smp_wrmsr_safe(__u32 msr, __u64 val);
+extern int smp_rdmsr_safe(__u32 msr, __u64 *out);
+
+static inline void smp_cpuid(__u32 leaf, __u32 *eax, __u32 *ebx,
+			     __u32 *ecx, __u32 *edx)
+{
+	__asm__ __volatile__("cpuid"
+			     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+			     : "a"(leaf), "c"(0));
+}
+
+static __u32 smp_find_hv_leaf(__u32 sig_b, __u32 sig_c, __u32 sig_d,
+			      __u32 *max_leaf)
+{
+	__u32 base, a, b, c, d;
+
+	for (base = 0x40000000U; base < 0x40010000U; base += 0x100U) {
+		smp_cpuid(base, &a, &b, &c, &d);
+		if (b == sig_b && c == sig_c && d == sig_d && a >= base + 1) {
+			*max_leaf = a;
+			return base;
+		}
+	}
+	return 0;
+}
+
+/* Switch one 4 KiB scratch alias page at @gva from RW+NX to R+X (W^X) in
+ * Stage-1 page tables, clearing NX on its upper table descriptors if set.
+ */
+static int smp_make_scratch_rx(__u64 gva)
+{
+	__u64 cr3, table, entry;
+	int shift;
+
+	__asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+	table = cr3 & ~0xfffULL;
+	for (shift = 39; shift > 12; shift -= 9) {
+		__u64 idx = (gva >> shift) & 0x1ffULL;
+		volatile __u64 *ptep = (volatile __u64 *)
+			(table + HL_SCRATCH_GVA_MINUS_GPA + idx * 8);
+
+		entry = *ptep;
+		if (!(entry & PTE_PRESENT) ||
+		    (entry & UK_ARCH_X86_64_PTE_PSE))
+			return -1;
+		if (entry & (UK_ARCH_X86_64_PTE_NX | UK_ARCH_X86_64_PTE_US)) {
+			entry &= ~(UK_ARCH_X86_64_PTE_NX |
+				   UK_ARCH_X86_64_PTE_US);
+			*ptep = entry;
+		}
+		table = entry & PTE_ADDR_MASK;
+	}
+	{
+		__u64 idx = (gva >> 12) & 0x1ffULL;
+		volatile __u64 *ptep = (volatile __u64 *)
+			(table + HL_SCRATCH_GVA_MINUS_GPA + idx * 8);
+
+		entry = *ptep;
+		if (!(entry & PTE_PRESENT))
+			return -1;
+		entry &= ~(UK_ARCH_X86_64_PTE_RW | UK_ARCH_X86_64_PTE_NX |
+			   UK_ARCH_X86_64_PTE_US);
+		*ptep = entry;
+	}
+	__asm__ __volatile__("invlpg (%0)" :: "r"(gva) : "memory");
+	return 0;
+}
+
+static inline void kvm_sched_yield(unsigned int dest_cpu)
+{
+	unsigned long nr = KVM_HC_SCHED_YIELD;
+
+	if (smp_cpu_is_amd)
+		__asm__ __volatile__("vmmcall"
+				     : "+a"(nr)
+				     : "b"((unsigned long)dest_cpu)
+				     : "rcx", "memory");
+	else
+		__asm__ __volatile__("vmcall"
+				     : "+a"(nr)
+				     : "b"((unsigned long)dest_cpu)
+				     : "rcx", "memory");
+}
+
+static inline __u64 hv_do_hypercall(__u64 control, __u64 input, __u64 output)
+{
+	register __u64 r8 __asm__("r8") = output;
+	__u64 status;
+
+	__asm__ __volatile__("call *%4"
+			     : "=a"(status), "+c"(control), "+d"(input),
+			       "+r"(r8)
+			     : "r"(hv_hypercall_va)
+			     : "r9", "r10", "r11", "memory", "cc");
+	return status;
+}
+
+static void smp_pv_init_once(void)
+{
+	unsigned int n = ukplat_smp_count();
+	__u32 a, b, c, d, base, max_leaf = 0;
+
+	if (__atomic_load_n(&smp_pv_probed, __ATOMIC_ACQUIRE))
+		return;
+	__atomic_store_n(&smp_pv_probed, 1, __ATOMIC_RELEASE);
+	if (n <= 1)
+		return;
+
+	smp_cpuid(0, &a, &b, &c, &d);
+	if (b == 0x68747541U && d == 0x69746e65U && c == 0x444d4163U)
+		smp_cpu_is_amd = 1;
+
+	base = smp_find_hv_leaf(KVM_CPUID_SIG_EBX, KVM_CPUID_SIG_ECX,
+				KVM_CPUID_SIG_EDX, &max_leaf);
+	if (base) {
+		smp_cpuid(base + 1, &a, &b, &c, &d);
+		if (a & KVM_FEATURE_STEAL_TIME) {
+			__u64 pages = DIV_ROUND_UP(
+				(__u64)MAXCPU * sizeof(struct kvm_steal_time),
+				HL_PAGE_SIZE);
+			__u64 gpa = hl_scratch_alloc_pages(pages);
+			void *va = (void *)(gpa + HL_SCRATCH_GVA_MINUS_GPA);
+
+			memset_isr(va, 0, pages * HL_PAGE_SIZE);
+			if (smp_wrmsr_safe(MSR_KVM_STEAL_TIME, gpa | 1ULL) == 0) {
+				kvm_steal_gpa = gpa;
+				__atomic_store_n(&kvm_steal,
+						 (struct kvm_steal_time *)va,
+						 __ATOMIC_RELEASE);
+			}
+		}
+		if (a & KVM_FEATURE_PV_SCHED_YIELD)
+			__atomic_store_n(&kvm_pv_yield, 1, __ATOMIC_RELEASE);
+		return;
+	}
+
+	base = smp_find_hv_leaf(HV_CPUID_SIG_EBX, HV_CPUID_SIG_ECX,
+				HV_CPUID_SIG_EDX, &max_leaf);
+	if (base && max_leaf >= base + 3) {
+		smp_cpuid(base + 1, &a, &b, &c, &d);
+		if (a != HV_CPUID_INTERFACE_EAX)
+			return;
+		smp_cpuid(base + 3, &a, &b, &c, &d);
+		if (a & HV_MSR_HYPERCALL_AVAILABLE) {
+			/* Safe fallback stub: movq $-1, %rax; ret; int3... */
+			static const __u8 stub[8] = {
+				0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xc3
+			};
+			int want_tlb = 0;
+			__u64 hc_gpa, hc_gva, orig = 0;
+			unsigned int i;
+
+			if (n <= 64 && max_leaf >= base + 4) {
+				__u32 a4, b4, c4, d4;
+
+				smp_cpuid(base + 4, &a4, &b4, &c4, &d4);
+				want_tlb = (a4 &
+					HV_RECOMMEND_REMOTE_TLB_FLUSH_HYPERCALLS) != 0;
+			}
+			hc_gpa = hl_scratch_alloc_pages(want_tlb ? (1 + n) : 1);
+			hc_gva = hc_gpa + HL_SCRATCH_GVA_MINUS_GPA;
+
+			memset_isr((void *)hc_gva, 0xcc, HL_PAGE_SIZE);
+			memcpy_isr((void *)hc_gva, stub, sizeof(stub));
+			if (want_tlb) {
+				for (i = 0; i < n; i++) {
+					__u64 fgpa = hc_gpa +
+						(__u64)(i + 1) * HL_PAGE_SIZE;
+					void *fva = (void *)(fgpa +
+						HL_SCRATCH_GVA_MINUS_GPA);
+
+					memset_isr(fva, 0, HL_PAGE_SIZE);
+					hv_flush_gpa[i] = fgpa;
+					hv_flush_va[i] =
+						(struct hv_tlb_flush *)fva;
+				}
+			}
+			if (smp_make_scratch_rx(hc_gva) == 0 &&
+			    smp_wrmsr_safe(HV_X64_MSR_GUEST_OS_ID,
+					   HV_GUEST_OS_ID_UNIKRAFT) == 0 &&
+			    smp_rdmsr_safe(HV_X64_MSR_HYPERCALL, &orig) == 0 &&
+			    smp_wrmsr_safe(HV_X64_MSR_HYPERCALL,
+					   (orig & 0xffeULL) |
+					   (hc_gpa & ~0xfffULL) | 1ULL) == 0) {
+				smp_cpuid(0, &a, &b, &c, &d);
+				if (*(const volatile __u32 *)hc_gva !=
+				    0xffc0c748U) {
+					hv_hypercall_va = (void *)hc_gva;
+					__atomic_store_n(&hv_hypercall_ready, 1,
+							 __ATOMIC_RELEASE);
+					if (want_tlb)
+						__atomic_store_n(
+							&hv_tlb_flush_ready, 1,
+							__ATOMIC_RELEASE);
+				}
+			}
+		}
+	}
+}
+
+#if CONFIG_LIBUKBOOT
+static int hl_smp_pv_init(struct uk_init_ctx *ictx __unused)
+{
+	if (ukplat_smp_idx() == 0)
+		smp_pv_init_once();
+	return 0;
+}
+uk_plat_initcall(hl_smp_pv_init, 0x0);
+#endif
+
+void ukplat_smp_spin_hint(unsigned int me, unsigned int spins)
+{
+	if (__atomic_load_n(&hv_hypercall_ready, __ATOMIC_ACQUIRE)) {
+		(void)hv_do_hypercall(HVCALL_NOTIFY_LONG_SPIN_WAIT |
+				      HV_HYPERCALL_FAST_BIT, spins, 0);
+		return;
+	}
+	if (__atomic_load_n(&kvm_pv_yield, __ATOMIC_ACQUIRE)) {
+		struct kvm_steal_time *st =
+			__atomic_load_n(&kvm_steal, __ATOMIC_ACQUIRE);
+		unsigned int n = ukplat_smp_count();
+
+		if (st && n > 1) {
+			__u64 online = __atomic_load_n(&smp_online,
+						       __ATOMIC_RELAXED);
+			unsigned int start = (spins >> 8) % n;
+			unsigned int i;
+
+			for (i = 0; i < n; i++) {
+				unsigned int c = (start + i) % n;
+
+				if (c == me || !(online & (1ULL << c)))
+					continue;
+				if (__atomic_load_n(&st[c].preempted,
+						    __ATOMIC_RELAXED) &
+				    KVM_VCPU_PREEMPTED) {
+					kvm_sched_yield(c);
+					break;
+				}
+			}
+		}
+	}
+}
 
 UK_CTASSERT(MAXCPU <= 64);
 UK_CTASSERT(sizeof(smp_cpu[0]) == HL_SMP_CPU_SIZE);
@@ -252,7 +613,10 @@ void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 	int can_range = !full_flush && nr_pages > 0 &&
 			nr_pages <= SMP_INVLPG_MAX_PAGES &&
 			va_start != (__vaddr_t)-1;
-	__u64 target_mask = (me < 64) ? (cpumask & ~(1ULL << me)) : cpumask;
+	unsigned int n = ukplat_smp_count();
+	__u64 valid_vp_mask = (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL);
+	__u64 target_mask = (cpumask & valid_vp_mask) &
+			    ((me < 64) ? ~(1ULL << me) : ~0ULL);
 	__u64 gen, online, mask;
 	unsigned long flags;
 	unsigned int c, last;
@@ -264,6 +628,37 @@ void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 
 	if (!target_mask)
 		return;
+
+	if (__atomic_load_n(&hv_tlb_flush_ready, __ATOMIC_ACQUIRE) &&
+	    n <= 64 && me < n && hv_flush_va[me]) {
+		int can_hv_range = !full_flush && nr_pages > 0 &&
+				   nr_pages <= HV_TLB_FLUSH_MAX_PAGES &&
+				   va_start != (__vaddr_t)-1;
+		unsigned long hv_flags = uk_pal_save_irqf();
+		struct hv_tlb_flush *fl = hv_flush_va[me];
+		__u64 status;
+		int ok;
+
+		fl->address_space = 0;
+		fl->flags = HV_FLUSH_ALL_VA_SPACES;
+		fl->processor_mask = target_mask;
+		if (can_hv_range) {
+			fl->gva_list[0] = (va_start & ~0xfffULL) |
+					  ((nr_pages - 1) & 0xfffULL);
+			status = hv_do_hypercall(HVCALL_FLUSH_VA_LIST |
+						 (1ULL << 32),
+						 hv_flush_gpa[me], 0);
+			ok = ((status & 0xffffULL) == 0 &&
+			      ((status >> 32) & 0xfffULL) == 1);
+		} else {
+			status = hv_do_hypercall(HVCALL_FLUSH_VA_SPACE,
+						 hv_flush_gpa[me], 0);
+			ok = ((status & 0xffffULL) == 0);
+		}
+		uk_pal_restore_irqf(hv_flags);
+		if (likely(ok))
+			return;
+	}
 
 	flags = uk_smp_lock(&smp_sync_lock);
 	if (can_range) {
@@ -304,6 +699,7 @@ void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 		smp_send_ipi_mask(me, mask, last, SYNC_VECTOR);
 
 	for (c = 0; c < MAXCPU; c++) {
+		unsigned int spins = 0;
 #if CONFIG_HYPERLIGHT_SMP_TEST
 		__u64 t0 = smp_rdtsc();
 #endif /* CONFIG_HYPERLIGHT_SMP_TEST */
@@ -317,6 +713,13 @@ void ukplat_smp_sync_range(__u64 cpumask, __vaddr_t va_start,
 				break;
 			ukplat_smp_poll_cpu(me);
 			__asm__ __volatile__("pause" ::: "memory");
+			if (unlikely((++spins & 0x3fU) == 0) &&
+			    __atomic_load_n(&kvm_pv_yield, __ATOMIC_RELAXED) &&
+			    kvm_steal &&
+			    (__atomic_load_n(&kvm_steal[c].preempted,
+					     __ATOMIC_RELAXED) &
+			     KVM_VCPU_PREEMPTED))
+				kvm_sched_yield(c);
 #if CONFIG_HYPERLIGHT_SMP_TEST
 			if (t0 && smp_rdtsc() - t0 > SMP_TEST_STALL) {
 				t0 = 0;
@@ -481,6 +884,12 @@ static void ap_setup(__u64 id, __u64 resumed, void *vas, __uptr tlsp)
 	uk_lcpu_tlsp_set(tlsp);
 
 	if (!resumed) {
+		if (__atomic_load_n(&kvm_steal, __ATOMIC_ACQUIRE) &&
+		    id < MAXCPU)
+			(void)smp_wrmsr_safe(
+				MSR_KVM_STEAL_TIME,
+				(kvm_steal_gpa +
+				 id * sizeof(struct kvm_steal_time)) | 1ULL);
 		__atomic_fetch_or(&smp_online, 1ULL << id, __ATOMIC_SEQ_CST);
 		/* Cold start has no prior sync IPI in flight */
 		__atomic_store_n(&smp_cpu[id].pending, 0, __ATOMIC_SEQ_CST);
@@ -514,6 +923,7 @@ static void *ap_current_vas(void)
 /* Fill AP @id's start block and start it on @stack_top */
 static void ap_kick_off(unsigned int id, volatile __u64 *blk, void *stack_top)
 {
+	smp_pv_init_once();
 	uk_pcpuvar_lval(id, uk_pcpuvar_cpu_idx) = id;
 	uk_pcpuvar_lval(id, uk_pcpuvar_cpu_id) = id;
 	uk_pcpuvar_lval(id, uk_lcpus).state = UK_LCPU_STATE_INIT;
