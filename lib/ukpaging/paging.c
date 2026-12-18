@@ -11,7 +11,6 @@
  * See https://github.com/unikraft/unikraft/pull/247
  */
 
-#include <string.h>
 #include <errno.h>
 
 #include <uk/config.h>
@@ -19,6 +18,7 @@
 #include <uk/assert.h>
 #include <uk/essentials.h>
 #include <uk/falloc.h>
+#include <uk/isr/string.h>
 #include <uk/paging/arch.h>
 #include <uk/paging.h>
 #include <uk/plat/memory.h>
@@ -236,9 +236,15 @@ void uk_paging_pt_unlock(struct uk_pagetable *pt)
 	if (pt->sync.nr_defer > 0) {
 		base = pg_cpu_defer_sp[cpu];
 		if (likely(base + pt->sync.nr_defer <= PG_CPU_DEFER_CAP)) {
+			unsigned int k;
+
 			copied = pt->sync.nr_defer;
-			memcpy(&pg_cpu_defer[cpu][base], pt->sync.defer,
-			       copied * sizeof(pt->sync.defer[0]));
+			for (k = 0; k < copied; k++) {
+				pg_cpu_defer[cpu][base + k].paddr =
+					pt->sync.defer[k].paddr;
+				pg_cpu_defer[cpu][base + k].frames =
+					pt->sync.defer[k].frames;
+			}
 			pg_cpu_defer_sp[cpu] = base + copied;
 			pt->sync.nr_defer = 0;
 		} else {
@@ -403,7 +409,7 @@ static int pg_pt_clone(struct uk_pagetable *pt_dst, struct uk_pagetable *pt_src,
 	UK_ASSERT(pt_src->pt_pbase != UK_PAL_PADDR_INV);
 
 	if (pt_dst != pt_src)
-		memset(pt_dst, 0, sizeof(struct uk_pagetable));
+		memset_isr(pt_dst, 0, sizeof(struct uk_pagetable));
 
 	/* Use the same frame allocator for the new page table */
 	pt_dst->fa = pt_src->fa;
@@ -562,7 +568,7 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 	/* Initialize the frame allocator and any architecture-dependent parts
 	 * of the new page table
 	 */
-	memset(pt, 0, sizeof(struct uk_pagetable));
+	memset_isr(pt, 0, sizeof(struct uk_pagetable));
 
 	rc = pgarch_pt_init(pt, start, len);
 	if (unlikely(rc))

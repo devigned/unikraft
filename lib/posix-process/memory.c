@@ -5,7 +5,6 @@
  */
 
 #include <errno.h>
-#include <string.h>
 #include <uk/alloc.h>
 #include <uk/falloc.h>
 #include <uk/paging.h>
@@ -51,6 +50,39 @@ struct process_mmap_owner {
 };
 UK_CTASSERT(__offsetof(struct process_mmap_owner, vma_head) == 0);
 
+static inline void owner_copy_slot(struct owner_anon_slot *dst,
+				   const struct owner_anon_slot *src)
+{
+	unsigned int k;
+
+	dst->vma = src->vma;
+	dst->vaddr = src->vaddr;
+	dst->len = src->len;
+	dst->npages = src->npages;
+	dst->present_pages = src->present_pages;
+	for (k = 0; k < src->npages; k++)
+		dst->frames[k] = src->frames[k];
+}
+
+static inline void owner_zero_page(void *kva)
+{
+#if defined(__x86_64__)
+	unsigned long words = UK_PAGING_PAGE_SIZE / sizeof(__u64);
+	void *dst = kva;
+
+	__asm__ __volatile__("rep stosq"
+			     : "+D"(dst), "+c"(words)
+			     : "a"(0UL)
+			     : "memory");
+#else
+	volatile __u64 *p = (volatile __u64 *)kva;
+	unsigned long k;
+
+	for (k = 0; k < UK_PAGING_PAGE_SIZE / sizeof(__u64); k++)
+		p[k] = 0;
+#endif
+}
+
 static void owner_free_slot_frames(struct uk_pagetable *pt,
 				   const struct owner_anon_slot *slot,
 				   int pt_locked)
@@ -92,20 +124,22 @@ static unsigned long owner_evict_vma_locked(struct uk_vas *vas,
 					 __ATOMIC_RELEASE);
 		for (i = 0; i < cnt; i++) {
 			if (owner->anon_cache[i].vma == vma) {
-				struct owner_anon_slot slot =
-					owner->anon_cache[i];
 				unsigned int last = cnt - 1;
+				unsigned int pres =
+					owner->anon_cache[i].present_pages;
 
+				UK_ASSERT(owner->cache_pages >= pres);
+				owner->cache_pages -= pres;
+				owner_free_slot_frames(vas->pt,
+						       &owner->anon_cache[i],
+						       1);
 				if (i != last)
-					owner->anon_cache[i] =
-						owner->anon_cache[last];
+					owner_copy_slot(
+						&owner->anon_cache[i],
+						&owner->anon_cache[last]);
 				__atomic_store_n(&owner->cache_count,
 						 (__u8)last, __ATOMIC_RELEASE);
-				UK_ASSERT(owner->cache_pages >=
-					  slot.present_pages);
-				owner->cache_pages -= slot.present_pages;
-				owner_free_slot_frames(vas->pt, &slot, 1);
-				freed += slot.present_pages;
+				freed += pres;
 				break;
 			}
 		}
@@ -154,16 +188,18 @@ static void owner_purge_cache(struct uk_vas *vas,
 				uk_vma_drop_zombie_locked(vas, pz);
 		}
 		while (cnt > 0) {
-			struct owner_anon_slot slot =
-				owner->anon_cache[--cnt];
+			const struct owner_anon_slot *sp =
+				&owner->anon_cache[--cnt];
+			struct uk_vma *svma = sp->vma;
+			unsigned int pres = sp->present_pages;
 
 			__atomic_store_n(&owner->cache_count, (__u8)cnt,
 					 __ATOMIC_RELEASE);
-			UK_ASSERT(owner->cache_pages >= slot.present_pages);
-			owner->cache_pages -= slot.present_pages;
-			owner_free_slot_frames(vas->pt, &slot, 1);
-			if (slot.vma && (slot.vma->flags & UK_VMA_FLAG_ZOMBIE))
-				uk_vma_drop_zombie_locked(vas, slot.vma);
+			UK_ASSERT(owner->cache_pages >= pres);
+			owner->cache_pages -= pres;
+			owner_free_slot_frames(vas->pt, sp, 1);
+			if (svma && (svma->flags & UK_VMA_FLAG_ZOMBIE))
+				uk_vma_drop_zombie_locked(vas, svma);
 		}
 	}
 	uk_vas_unlock(vas);
@@ -296,7 +332,7 @@ int uk_process_mmap_cache_try_put(struct uk_vas *vas, __vaddr_t vaddr,
 				zero_ok = 0;
 				break;
 			}
-			memset((void *)kva, 0, UK_PAGING_PAGE_SIZE);
+			owner_zero_page((void *)kva);
 			uk_paging_page_kunmap(vas->pt, kva, 1, 0);
 		}
 	}
@@ -327,7 +363,8 @@ int uk_process_mmap_cache_try_put(struct uk_vas *vas, __vaddr_t vaddr,
 			dst->len = len;
 			dst->npages = npages;
 			dst->present_pages = (unsigned int)present;
-			memcpy(dst->frames, frames, npages * sizeof(frames[0]));
+			for (i = 0; i < npages; i++)
+				dst->frames[i] = frames[i];
 			owner->cache_pages += (unsigned int)present;
 			__atomic_store_n(&owner->cache_count, (__u8)(cnt + 1),
 					 __ATOMIC_RELEASE);
@@ -378,10 +415,11 @@ int uk_process_mmap_cache_try_get(struct uk_vas *vas, __sz len, int flags,
 		return 0;
 	}
 
-	slot = owner->anon_cache[found];
+	owner_copy_slot(&slot, &owner->anon_cache[found]);
 	--cnt;
 	if ((unsigned int)found != cnt)
-		owner->anon_cache[found] = owner->anon_cache[cnt];
+		owner_copy_slot(&owner->anon_cache[found],
+				&owner->anon_cache[cnt]);
 	__atomic_store_n(&owner->cache_count, (__u8)cnt, __ATOMIC_RELEASE);
 	UK_ASSERT(owner->cache_pages >= slot.present_pages);
 	owner->cache_pages -= slot.present_pages;
