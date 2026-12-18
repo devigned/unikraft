@@ -244,12 +244,8 @@ static void heap_chunk_runs(__vaddr_t chunk, unsigned long size,
 static void heap_release_run(__vaddr_t lo, __vaddr_t hi, void *arg)
 {
 	struct heap_walk *w = arg;
-	int rc = uk_vma_advise(&kernel_vas, lo, hi - lo, UK_VMA_ADV_DONTNEED,
-			       0);
 
-	if (unlikely(rc))
-		uk_pr_warn("Could not give the frames of %#lx-%#lx back: %d\n",
-			   lo, hi, rc);
+	(void)uk_vma_advise(&kernel_vas, lo, hi - lo, UK_VMA_ADV_DONTNEED, 0);
 	w->lowest = MIN(w->lowest, lo);
 }
 

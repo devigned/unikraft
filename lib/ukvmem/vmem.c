@@ -26,6 +26,7 @@ static bool vma_rb_augment(struct uk_vma *v);
 #endif /* CONFIG_LIBUKPAGING */
 #include <uk/alloc.h>
 #include <uk/assert.h>
+#include <uk/lcpu.h>
 #include <uk/list.h>
 #include <uk/config.h>
 
@@ -200,8 +201,10 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 #endif /* CONFIG_LIBUKPAGING */
 
 	vas->flags = 0;
+	vas->zombie_reap_pending = 0;
 
 	UK_INIT_LIST_HEAD(&vas->vma_list);
+	UK_INIT_LIST_HEAD(&vas->zombie_reap);
 	vas->vma_tree_root = __NULL;
 
 	return 0;
@@ -220,6 +223,7 @@ void uk_vas_destroy(struct uk_vas *vas)
 
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
 	UK_LIST_HEAD(reap);
+	UK_LIST_HEAD(zreap);
 
 	vmem_lock(vas);
 	{
@@ -236,8 +240,14 @@ void uk_vas_destroy(struct uk_vas *vas)
 			uk_list_del_init(&vma->owner_list);
 		uk_list_add_tail(&vma->vma_list, &reap);
 	}
+	uk_list_for_each_entry_safe(vma, next, &vas->zombie_reap, vma_list) {
+		uk_list_del(&vma->vma_list);
+		uk_list_add_tail(&vma->vma_list, &zreap);
+	}
+	__atomic_store_n(&vas->zombie_reap_pending, 0U, __ATOMIC_RELEASE);
 	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
 	vmem_vma_destroy_list(&reap);
+	vmem_vma_destroy_list(&zreap);
 #else
 	vas->vma_tree_root = __NULL;
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
@@ -247,6 +257,11 @@ void uk_vas_destroy(struct uk_vas *vas)
 		uk_list_del_init(&vma->vma_list);
 		vmem_vma_destroy(vma);
 	}
+	uk_list_for_each_entry_safe(vma, next, &vas->zombie_reap, vma_list) {
+		uk_list_del_init(&vma->vma_list);
+		vmem_vma_destroy(vma);
+	}
+	__atomic_store_n(&vas->zombie_reap_pending, 0U, __ATOMIC_RELEASE);
 #endif
 
 	UK_ASSERT(uk_list_empty(&vas->vma_list));
@@ -328,11 +343,49 @@ struct uk_vma *uk_vma_find_mut_locked(struct uk_vas *vas, __vaddr_t vaddr,
 	return vmem_vma_find(vas, vaddr, len);
 }
 
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+static inline int vmem_is_locked(const struct uk_vas *vas)
+{
+	return __atomic_load_n(&vas->pt->sync.owner, __ATOMIC_RELAXED) ==
+	       ukplat_smp_idx() + 1;
+}
+#else
+static inline int vmem_is_locked(const struct uk_vas *vas __unused)
+{
+	return 0;
+}
+#endif
+
 void uk_vma_drop_zombie_locked(struct uk_vas *vas, struct uk_vma *vma)
 {
 	UK_ASSERT(vas && vma && vma->vas == vas);
 	UK_ASSERT(vma->flags & UK_VMA_FLAG_ZOMBIE);
-	vmem_vma_unlink_and_free(vma);
+	vmem_vma_tree_unlink(vas, vma);
+	vma->owner = __NULL;
+	uk_list_add_tail(&vma->vma_list, &vas->zombie_reap);
+	__atomic_store_n(&vas->zombie_reap_pending, 1U, __ATOMIC_RELEASE);
+}
+
+void uk_vma_reap_zombies(struct uk_vas *vas)
+{
+	UK_LIST_HEAD(reap);
+	struct uk_vma *vma, *next;
+
+	if (!vas ||
+	    !__atomic_load_n(&vas->zombie_reap_pending, __ATOMIC_ACQUIRE) ||
+	    vmem_is_locked(vas) || uk_lcpu_irqs_disabled())
+		return;
+
+	vmem_lock(vas);
+	uk_list_for_each_entry_safe(vma, next, &vas->zombie_reap, vma_list) {
+		uk_list_del(&vma->vma_list);
+		uk_list_add_tail(&vma->vma_list, &reap);
+	}
+	__atomic_store_n(&vas->zombie_reap_pending, 0U, __ATOMIC_RELEASE);
+	vmem_unlock(vas);
+
+	uk_list_for_each_entry_safe(vma, next, &reap, vma_list)
+		vmem_vma_destroy(vma);
 }
 
 void uk_vas_lock(struct uk_vas *vas)
@@ -610,6 +663,7 @@ int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
 		vmem_vma_try_merge(vma);
 	}
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return rc;
 }
 
@@ -934,11 +988,13 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 				 &vma_start, &vma_end, strict);
 	if (unlikely(rc)) {
 		vmem_unlock(vas);
+		uk_vma_reap_zombies(vas);
 		return (rc == -ENOENT && !strict) ? 0 : rc;
 	}
 	vmem_vma_detach_range(vas, vma_start, vma_end, &reap);
 	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
 	vmem_vma_destroy_list(&reap);
+	uk_vma_reap_zombies(vas);
 	return 0;
 #else
 	int rc;
@@ -947,6 +1003,7 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_do_unmap(vas, vaddr, len, flags);
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return rc;
 #endif
 }
@@ -1430,6 +1487,7 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	rc = vmem_do_map_owned(vas, vaddr, len, attr, flags, name, ops, args,
 			       owner);
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return rc;
 }
 
@@ -1453,6 +1511,7 @@ void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
 	vmem_lock(vas);
 	if (uk_list_empty(&oh->vmas)) {
 		vmem_unlock(vas);
+		uk_vma_reap_zombies(vas);
 		return;
 	}
 	/* Unlink owned VMAs in O(V_proc) directly via oh->vmas instead of
@@ -1469,10 +1528,12 @@ void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
 	vmem_vma_unmap_detached_unlock(vas, &owned, 1);
 	vmem_vma_destroy_list(&owned);
+	uk_vma_reap_zombies(vas);
 #else
 	uk_list_for_each_entry_safe(vma, next, &owned, vma_list)
 		vmem_vma_unmap_and_free(vma);
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 #endif
 }
 
@@ -1575,6 +1636,7 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_do_set_attr(vas, vaddr, len, attr, flags);
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return rc;
 }
 

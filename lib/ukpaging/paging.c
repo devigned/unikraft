@@ -244,6 +244,7 @@ void uk_paging_pt_unlock(struct uk_pagetable *pt)
 					pt->sync.defer[k].paddr;
 				pg_cpu_defer[cpu][base + k].frames =
 					pt->sync.defer[k].frames;
+				__asm__ __volatile__("" ::: "memory");
 			}
 			pg_cpu_defer_sp[cpu] = base + copied;
 			pt->sync.nr_defer = 0;

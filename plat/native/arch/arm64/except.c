@@ -17,6 +17,7 @@
 #include <uk/pcpuvar.h>
 #include <uk/plat/config.h>
 #include <uk/plat/smp.h>
+#include <uk/pm.h>
 #include <uk/print.h>
 
 #if CONFIG_ARM64_FEAT_MTE
@@ -241,7 +242,7 @@ void uk_plat_native_except_err_handler(struct uk_plat_native_regs *regs,
 	 * but as we can't control that, we place halt outside
 	 * the above conditional.
 	 */
-	uk_arch_arm64_halt();
+	uk_pm_syscrash();
 }
 
 void uk_plat_native_except_irq_handler(struct uk_plat_native_regs *regs)

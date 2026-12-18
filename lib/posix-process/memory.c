@@ -60,8 +60,10 @@ static inline void owner_copy_slot(struct owner_anon_slot *dst,
 	dst->len = src->len;
 	dst->npages = src->npages;
 	dst->present_pages = src->present_pages;
-	for (k = 0; k < src->npages; k++)
+	for (k = 0; k < src->npages; k++) {
 		dst->frames[k] = src->frames[k];
+		__asm__ __volatile__("" ::: "memory");
+	}
 }
 
 static inline void owner_zero_page(void *kva)
@@ -203,6 +205,7 @@ static void owner_purge_cache(struct uk_vas *vas,
 		}
 	}
 	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 }
 
 static unsigned long owner_reclaim_caches_locked(struct uk_vas *vas)
@@ -230,6 +233,7 @@ unsigned long uk_process_mmap_reclaim_caches(struct uk_vas *vas)
 	if (freed > 0 && vas->pt)
 		uk_paging_pt_flush(vas->pt);
 	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return freed;
 }
 
@@ -316,6 +320,7 @@ int uk_process_mmap_cache_try_put(struct uk_vas *vas, __vaddr_t vaddr,
 		vma->flags |= UK_VMA_FLAG_ZOMBIE;
 		uk_vma_drop_zombie_locked(vas, vma);
 		uk_vas_unlock(vas);
+		uk_vma_reap_zombies(vas);
 		return 1;
 	}
 	vma->flags |= UK_VMA_FLAG_ZOMBIE;
@@ -363,12 +368,15 @@ int uk_process_mmap_cache_try_put(struct uk_vas *vas, __vaddr_t vaddr,
 			dst->len = len;
 			dst->npages = npages;
 			dst->present_pages = (unsigned int)present;
-			for (i = 0; i < npages; i++)
+			for (i = 0; i < npages; i++) {
 				dst->frames[i] = frames[i];
+				__asm__ __volatile__("" ::: "memory");
+			}
 			owner->cache_pages += (unsigned int)present;
 			__atomic_store_n(&owner->cache_count, (__u8)(cnt + 1),
 					 __ATOMIC_RELEASE);
 			uk_vas_unlock(vas);
+			uk_vma_reap_zombies(vas);
 			return 1;
 		}
 		for (i = 0; i < npages; i++)
@@ -378,6 +386,7 @@ int uk_process_mmap_cache_try_put(struct uk_vas *vas, __vaddr_t vaddr,
 			uk_vma_drop_zombie_locked(vas, vma);
 	}
 	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return 1;
 }
 
@@ -441,6 +450,7 @@ int uk_process_mmap_cache_try_get(struct uk_vas *vas, __sz len, int flags,
 		vma->flags |= UK_VMA_FLAG_ZOMBIE;
 		uk_vma_drop_zombie_locked(vas, vma);
 		uk_vas_unlock(vas);
+		uk_vma_reap_zombies(vas);
 		return 0;
 	}
 	if ((flags & MAP_POPULATE) && slot.present_pages < slot.npages)
@@ -449,6 +459,7 @@ int uk_process_mmap_cache_try_get(struct uk_vas *vas, __sz len, int flags,
 
 	*vaddr_out = slot.vaddr;
 	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return 1;
 }
 

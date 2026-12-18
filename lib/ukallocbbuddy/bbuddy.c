@@ -40,7 +40,6 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
-#include <string.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <errno.h>
@@ -50,6 +49,7 @@
 #include <uk/arch/limits.h>
 #include <uk/atomic.h>
 #include <uk/bitops/bitscan.h>
+#include <uk/isr/string.h>
 #include <uk/print.h>
 #include <uk/assert.h>
 #include <uk/list.h>
@@ -722,8 +722,8 @@ static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
 	b->memr_head = memr;
 
 	/* All allocated by default. */
-	memset(memr->mm_alloc_bitmap, (unsigned char) ~0,
-			memr->mm_alloc_bitmap_size);
+	memset_isr(memr->mm_alloc_bitmap, (unsigned char)~0,
+		   memr->mm_alloc_bitmap_size);
 
 	/* free up the memory we've been given to play with */
 	map_free(b, min, memr->nr_pages);
@@ -780,7 +780,7 @@ struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len)
 	uk_pr_info("Initialize binary buddy allocator %"__PRIuptr"\n",
 		   (uintptr_t)a);
 	min += metalen;
-	memset(a, 0, metalen);
+	memset_isr(a, 0, metalen);
 	b = (struct uk_bbpalloc *)&a->priv;
 
 	for (i = 0; i < FREELIST_SIZE; i++)

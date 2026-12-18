@@ -414,6 +414,7 @@ UK_SYSCALL_R_DEFINE(int, munmap, void *, addr, size_t, len)
 	if (likely(!rc))
 		rc = uk_vma_unmap(vas, vaddr, alen, 0);
 	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return 0;
@@ -550,6 +551,7 @@ static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
 	uk_vas_lock(vas);
 	rc = do_mremap_locked(vas, addr, old_len, new_len, flags, new_addr);
 	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return rc;
 }
 
@@ -593,6 +595,7 @@ UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 		rc = uk_vma_set_attr(vas, vaddr, alen, vattr,
 				     UK_VMA_FLAG_STRICT_VMA_CHECK);
 	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return -ENOMEM;
@@ -639,6 +642,7 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 		rc = uk_vma_advise(vas, vaddr, alen, vadvice,
 				   UK_VMA_FLAG_STRICT_VMA_CHECK);
 	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return -ENOMEM;

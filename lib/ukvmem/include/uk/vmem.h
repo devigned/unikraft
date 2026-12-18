@@ -69,12 +69,16 @@ struct uk_vas {
 	/** List of VMAs, sorted by address */
 	struct uk_list_head vma_list;
 
+	/** Unlinked zombie VMAs awaiting destruction outside vmem_lock */
+	struct uk_list_head zombie_reap;
+
 	/** Root of VMA rank-balanced tree augmented with max free gap */
 	struct uk_vma *vma_tree_root;
 
 	/** VAS flags */
 #define UK_VAS_FLAG_NO_PAGING		0x1 /* On-demand paging disabled */
 	unsigned long flags;
+	unsigned int zombie_reap_pending;
 };
 
 #ifdef CONFIG_UKPLAT_SMP_SYNC
@@ -510,6 +514,7 @@ const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
 struct uk_vma *uk_vma_find_mut_locked(struct uk_vas *vas, __vaddr_t vaddr,
 				      __sz len);
 void uk_vma_drop_zombie_locked(struct uk_vas *vas, struct uk_vma *vma);
+void uk_vma_reap_zombies(struct uk_vas *vas);
 void uk_vmem_set_reclaim_locked(unsigned long (*fn)(struct uk_vas *vas));
 void uk_vmem_set_evict_locked(void (*fn)(struct uk_vas *vas, __vaddr_t vaddr,
 					 __sz len));
