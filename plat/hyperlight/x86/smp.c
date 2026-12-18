@@ -173,15 +173,10 @@ static inline void smp_flush_range_local(__vaddr_t va, unsigned long npages)
 
 void ukplat_smp_poll_cpu(unsigned int me)
 {
+	__u64 gen = __atomic_load_n(&smp_gen, __ATOMIC_SEQ_CST);
 	__u64 ack = __atomic_load_n(&smp_cpu[me].ack, __ATOMIC_RELAXED);
-	__u64 gen = __atomic_load_n(&smp_gen, __ATOMIC_ACQUIRE);
 
 	if (likely(ack >= gen))
-		return;
-
-	gen = __atomic_load_n(&smp_gen, __ATOMIC_SEQ_CST);
-	ack = __atomic_load_n(&smp_cpu[me].ack, __ATOMIC_RELAXED);
-	if (ack >= gen)
 		return;
 
 	if (!__atomic_load_n(&smp_force_full[me], __ATOMIC_RELAXED) &&
