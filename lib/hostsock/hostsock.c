@@ -1669,7 +1669,7 @@ hs_ring_send_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
 {
 	struct hostsock *hs = hs_of(sock);
 	struct hostsock_ring *ring;
-	size_t total_len = 0, rem_copy, i;
+	size_t total_len = 0, sent_total = 0, iov_idx = 0, iov_off = 0, i;
 	__u32 head, tail, used, space, new_tail, new_used, tx_active;
 	__s32 tx_err;
 	int need_kick = 0;
@@ -1683,29 +1683,48 @@ hs_ring_send_iov(posix_sock *sock, const struct iovec *iov, size_t iovcnt,
 	}
 	if (total_len == 0)
 		return 0;
+	if (unlikely(total_len > (size_t)__SSZ_MAX))
+		total_len = (size_t)__SSZ_MAX;
 
 	uk_mutex_lock(&hs->tx_lock);
 retry_tx:
 	ring = __atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
 	if (unlikely(!ring)) {
 		uk_mutex_unlock(&hs->tx_lock);
-		return -ENOSYS;
+		return sent_total ? (ssize_t)sent_total : -ENOSYS;
 	}
 	if (unlikely(hs->state == HS_DEAD ||
 		     __atomic_load_n(&ring->hdr.tx_shutdown,
 				     __ATOMIC_ACQUIRE))) {
+		if (sent_total > 0) {
+			hs_ring_sync_events(sock);
+			uk_mutex_unlock(&hs->tx_lock);
+			return (ssize_t)sent_total;
+		}
 		uk_mutex_unlock(&hs->tx_lock);
 		hs_maybe_sigpipe(flags);
 		return -EPIPE;
 	}
 
-	tx_err = __atomic_exchange_n(&ring->hdr.tx_err, 0, __ATOMIC_ACQ_REL);
-	if (unlikely(tx_err > 0)) {
-		hs_ring_sync_events(sock);
-		uk_mutex_unlock(&hs->tx_lock);
-		if (tx_err == EPIPE)
-			hs_maybe_sigpipe(flags);
-		return -tx_err;
+	if (sent_total > 0) {
+		if (unlikely(__atomic_load_n(&ring->hdr.tx_err,
+					     __ATOMIC_ACQUIRE) > 0 ||
+			     __atomic_load_n(&ring->hdr.rx_err,
+					     __ATOMIC_ACQUIRE) > 0)) {
+			hs_ring_sync_events(sock);
+			uk_mutex_unlock(&hs->tx_lock);
+			return (ssize_t)sent_total;
+		}
+	} else {
+		tx_err = __atomic_exchange_n(&ring->hdr.tx_err, 0,
+					     __ATOMIC_ACQ_REL);
+		if (unlikely(tx_err > 0)) {
+			hs_ring_sync_events(sock);
+			uk_mutex_unlock(&hs->tx_lock);
+			if (tx_err == EPIPE)
+				hs_maybe_sigpipe(flags);
+			return -tx_err;
+		}
 	}
 
 	head = __atomic_load_n(&ring->hdr.tx_head, __ATOMIC_ACQUIRE);
@@ -1713,15 +1732,21 @@ retry_tx:
 	used = tail - head;
 	if (unlikely(used > HOSTSOCK_RING_CAP)) {
 		uk_mutex_unlock(&hs->tx_lock);
-		return -EIO;
+		return sent_total ? (ssize_t)sent_total : -EIO;
 	}
 	space = HOSTSOCK_RING_CAP - used;
 	if (space == 0) {
-		if ((!hl_smp_is_active() ||
-		     __atomic_load_n(&ring->hdr.host_tx_active,
-				     __ATOMIC_SEQ_CST) == 0) &&
-		    hs->host_fd >= 0) {
+		if (hs->host_fd >= 0) {
 			(void)hc_stream_kick(hs->host_fd);
+			if (unlikely(hs->state == HS_DEAD ||
+				     __atomic_load_n(&ring->hdr.tx_shutdown,
+						     __ATOMIC_ACQUIRE) ||
+				     __atomic_load_n(&ring->hdr.tx_err,
+						     __ATOMIC_ACQUIRE) > 0 ||
+				     (sent_total > 0 &&
+				      __atomic_load_n(&ring->hdr.rx_err,
+						      __ATOMIC_ACQUIRE) > 0)))
+				goto retry_tx;
 			head = __atomic_load_n(&ring->hdr.tx_head,
 					       __ATOMIC_ACQUIRE);
 			used = tail - head;
@@ -1729,15 +1754,22 @@ retry_tx:
 				(HOSTSOCK_RING_CAP - used) : 0;
 		}
 		if (space == 0) {
-			__s32 rx_err = __atomic_exchange_n(&ring->hdr.rx_err, 0,
-							   __ATOMIC_ACQ_REL);
-
-			if (unlikely(rx_err > 0)) {
+			if (sent_total > 0) {
 				hs_ring_sync_events(sock);
 				uk_mutex_unlock(&hs->tx_lock);
-				if (rx_err == EPIPE)
-					hs_maybe_sigpipe(flags);
-				return -rx_err;
+				return (ssize_t)sent_total;
+			}
+			{
+				__s32 rx_err = __atomic_exchange_n(
+					&ring->hdr.rx_err, 0, __ATOMIC_ACQ_REL);
+
+				if (unlikely(rx_err > 0)) {
+					hs_ring_sync_events(sock);
+					uk_mutex_unlock(&hs->tx_lock);
+					if (rx_err == EPIPE)
+						hs_maybe_sigpipe(flags);
+					return -rx_err;
+				}
 			}
 			hs_ring_sync_events(sock);
 			if ((tail - __atomic_load_n(&ring->hdr.tx_head,
@@ -1751,27 +1783,70 @@ retry_tx:
 		}
 	}
 
-	rem_copy = MIN(total_len, (size_t)space);
-	new_tail = tail;
-	for (i = 0; i < iovcnt && rem_copy > 0; i++) {
-		const __u8 *src = (const __u8 *)iov[i].iov_base;
-		size_t chunk = MIN(iov[i].iov_len, rem_copy);
+	{
+		size_t rem_copy = MIN(total_len - sent_total, (size_t)space);
 
-		while (chunk > 0) {
-			__u32 idx = new_tail & HOSTSOCK_RING_MASK;
-			size_t span = MIN(chunk,
-					  (size_t)(HOSTSOCK_RING_CAP - idx));
+		new_tail = tail;
+		while (rem_copy > 0 && iov_idx < iovcnt) {
+			size_t avail_iov = iov[iov_idx].iov_len - iov_off;
+			const __u8 *src;
+			size_t chunk;
 
-			memcpy(ring->tx_buf + idx, src, span);
-			src += span;
-			new_tail += (__u32)span;
-			chunk -= span;
-			rem_copy -= span;
+			if (avail_iov == 0) {
+				iov_idx++;
+				iov_off = 0;
+				continue;
+			}
+			src = (const __u8 *)iov[iov_idx].iov_base + iov_off;
+			chunk = MIN(avail_iov, rem_copy);
+			while (chunk > 0) {
+				__u32 idx = new_tail & HOSTSOCK_RING_MASK;
+				size_t span = MIN(chunk,
+					(size_t)(HOSTSOCK_RING_CAP - idx));
+
+				memcpy(ring->tx_buf + idx, src, span);
+				src += span;
+				new_tail += (__u32)span;
+				chunk -= span;
+				rem_copy -= span;
+				iov_off += span;
+				sent_total += span;
+			}
+			if (iov_off == iov[iov_idx].iov_len) {
+				iov_idx++;
+				iov_off = 0;
+			}
 		}
 	}
 
 	__atomic_store_n(&ring->hdr.tx_tail, new_tail, __ATOMIC_RELEASE);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+	if (sent_total < total_len) {
+		if (hs->host_fd < 0) {
+			hs_ring_sync_events(sock);
+			uk_mutex_unlock(&hs->tx_lock);
+			return (ssize_t)sent_total;
+		}
+		head = __atomic_load_n(&ring->hdr.tx_head, __ATOMIC_ACQUIRE);
+		new_used = new_tail - head;
+		if (new_used >= HOSTSOCK_RING_CAP ||
+		    !hl_smp_is_active() ||
+		    __atomic_load_n(&ring->hdr.host_tx_active,
+				    __ATOMIC_SEQ_CST) == 0) {
+			(void)hc_stream_kick(hs->host_fd);
+			head = __atomic_load_n(&ring->hdr.tx_head,
+					       __ATOMIC_ACQUIRE);
+			new_used = new_tail - head;
+		}
+		if (new_used < HOSTSOCK_RING_CAP &&
+		    !uk_thread_is_interrupted(uk_thread_current()))
+			goto retry_tx;
+		hs_ring_sync_events(sock);
+		uk_mutex_unlock(&hs->tx_lock);
+		return (ssize_t)sent_total;
+	}
+
 	tx_active = __atomic_load_n(&ring->hdr.host_tx_active,
 				    __ATOMIC_SEQ_CST);
 	new_used = new_tail - __atomic_load_n(&ring->hdr.tx_head,
@@ -1793,7 +1868,7 @@ retry_tx:
 		if (new_used >= HOSTSOCK_RING_CAP)
 			hs_ring_sync_events(sock);
 	}
-	return (ssize_t)(new_tail - tail);
+	return (ssize_t)sent_total;
 }
 
 static ssize_t

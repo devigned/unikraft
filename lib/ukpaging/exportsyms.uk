@@ -17,6 +17,7 @@ uk_paging_pt_flush
 uk_paging_pt_get_active
 uk_paging_pt_init
 uk_paging_pt_lock
+uk_paging_pt_mark_stale_range
 uk_paging_pt_reclaim_empty
 uk_paging_pt_scope_cpumask
 uk_paging_pt_scope_owner

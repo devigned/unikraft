@@ -705,6 +705,7 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
  *   The owner passed to uk_vma_map_owned(). Must not be NULL.
  */
 void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner);
+void uk_vma_unmap_owner_locked_unlock(struct uk_vas *vas, const void *owner);
 
 /**
  * Checks that every VMA overlapping [@vaddr, @vaddr + @len) belongs to @owner.

@@ -522,6 +522,8 @@ int uk_paging_pt_set_active(struct uk_pagetable *pt);
 void uk_paging_pt_lock(struct uk_pagetable *pt);
 void uk_paging_pt_unlock(struct uk_pagetable *pt);
 void uk_paging_pt_flush(struct uk_pagetable *pt);
+void uk_paging_pt_mark_stale_range(struct uk_pagetable *pt, __vaddr_t vaddr,
+				   __sz len);
 const void *uk_paging_pt_scope_owner(struct uk_pagetable *pt,
 				     const void *owner);
 __u64 uk_paging_pt_scope_cpumask(struct uk_pagetable *pt, __u64 cpumask);
@@ -531,6 +533,11 @@ unsigned long uk_paging_pt_reclaim_empty(struct uk_pagetable *pt,
 static inline void uk_paging_pt_lock(struct uk_pagetable *pt __unused) {}
 static inline void uk_paging_pt_unlock(struct uk_pagetable *pt __unused) {}
 static inline void uk_paging_pt_flush(struct uk_pagetable *pt __unused) {}
+static inline void uk_paging_pt_mark_stale_range(struct uk_pagetable *pt __unused,
+						 __vaddr_t vaddr __unused,
+						 __sz len __unused)
+{
+}
 static inline const void *
 uk_paging_pt_scope_owner(struct uk_pagetable *pt __unused,
 			 const void *owner __unused)

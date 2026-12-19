@@ -16,6 +16,7 @@ uk_vma_retype
 uk_vma_map
 uk_vma_map_owned
 uk_vma_unmap_owner
+uk_vma_unmap_owner_locked_unlock
 uk_vma_check_owner
 uk_vma_unmap
 uk_vma_unmap_stack

@@ -1499,21 +1499,19 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 				args, __NULL);
 }
 
-void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
+void uk_vma_unmap_owner_locked_unlock(struct uk_vas *vas, const void *owner)
 {
 	struct uk_vma_owner *oh;
 	struct uk_vma *vma, *next;
 	UK_LIST_HEAD(owned);
 
-	UK_ASSERT(owner);
+	UK_ASSERT(vas && owner);
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+	UK_ASSERT(vas->pt->sync.owner == ukplat_smp_idx() + 1);
+	UK_ASSERT(vas->pt->sync.depth == 1);
+#endif
 	oh = (struct uk_vma_owner *)DECONST(void *, owner);
 
-	vmem_lock(vas);
-	if (uk_list_empty(&oh->vmas)) {
-		vmem_unlock(vas);
-		uk_vma_reap_zombies(vas);
-		return;
-	}
 	/* Unlink owned VMAs in O(V_proc) directly via oh->vmas instead of
 	 * scanning the entire VAS.
 	 */
@@ -1523,6 +1521,12 @@ void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
 			continue;
 		vmem_vma_tree_unlink(vas, vma);
 		uk_list_add_tail(&vma->vma_list, &owned);
+	}
+
+	if (uk_list_empty(&owned)) {
+		vmem_unlock(vas);
+		uk_vma_reap_zombies(vas);
+		return;
 	}
 
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
@@ -1535,6 +1539,13 @@ void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
 	vmem_unlock(vas);
 	uk_vma_reap_zombies(vas);
 #endif
+}
+
+void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
+{
+	UK_ASSERT(vas && owner);
+	vmem_lock(vas);
+	uk_vma_unmap_owner_locked_unlock(vas, owner);
 }
 
 int uk_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
@@ -1907,17 +1918,6 @@ static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
 			       unsigned int level, __pte_t *pte, void *user)
 {
 	struct mapx_pagefault_ctx *ctx = (struct mapx_pagefault_ctx *)user;
-	struct uk_vm_fault fault = {
-		.vaddr = ctx->vaddr,
-		.vbase = vaddr,
-		.len   = UK_PAGING_PAGE_Lx_SIZE(level),
-		.paddr = UK_PAGING_PT_Lx_PTE_PADDR(*pte, level),
-		.type  = ctx->type,
-		.pte   = *pte,
-		.level = level,
-		.regs  = ctx->regs,
-		.reserve_pages = vmem_vma_reserve_pages(ctx->vma, ctx->regs),
-	};
 	__pte_t opte;
 	int rc;
 
@@ -1931,6 +1931,18 @@ static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
 	if (UK_PAGING_PT_Lx_PTE_PRESENT(opte, level) &&
 	    UK_PAGING_PAGE_Lx_IS(opte, level))
 		return UK_PAGING_PAGE_MAPX_ESKIP;
+
+	struct uk_vm_fault fault = {
+		.vaddr = ctx->vaddr,
+		.vbase = vaddr,
+		.len   = UK_PAGING_PAGE_Lx_SIZE(level),
+		.paddr = UK_PAGING_PT_Lx_PTE_PADDR(*pte, level),
+		.type  = ctx->type | UK_VMA_FAULT_NONPRESENT,
+		.pte   = *pte,
+		.level = level,
+		.regs  = ctx->regs,
+		.reserve_pages = vmem_vma_reserve_pages(ctx->vma, ctx->regs),
+	};
 
 	/* A smaller page may fit; with none, the fault fails with -ENOMEM */
 	if (vmem_vma_reserved(ctx->vma, &fault))
@@ -2173,6 +2185,8 @@ static int vmem_do_pagefault(struct uk_vas *vas, __vaddr_t vaddr,
 				       &lvl, __NULL, &pte);
 		if (rc == 0 && UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl))
 			return 0;
+		type |= UK_VMA_FAULT_NONPRESENT;
+		ctx.type = type;
 		lvl = UK_PAGING_PAGE_LEVEL;
 	}
 #endif /* CONFIG_UKPLAT_SMP_SYNC */

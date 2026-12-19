@@ -80,40 +80,6 @@ unsigned int uk_paging_page_largest_level(void)
 }
 
 #ifdef CONFIG_UKPLAT_SMP_SYNC
-#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
-extern __u64 uk_process_mmap_owner_cpumask(const void *owner);
-
-static inline __u64 pg_owner_cpumask(const void *owner)
-{
-	if (!owner)
-		return ~0ULL;
-	return uk_process_mmap_owner_cpumask(owner);
-}
-
-static inline int pg_owner_is_local(const void *owner)
-{
-	unsigned int me = ukplat_smp_idx();
-	__u64 mask;
-
-	if (me >= 64 || !owner)
-		return 0;
-	/* Order prior PTE writes before reading owner->cpumask */
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	mask = uk_process_mmap_owner_cpumask(owner);
-	return mask != 0 && (mask & ~(1ULL << me)) == 0;
-}
-#else
-static inline __u64 pg_owner_cpumask(const void *owner __unused)
-{
-	return ~0ULL;
-}
-
-static inline int pg_owner_is_local(const void *owner __unused)
-{
-	return 0;
-}
-#endif
-
 /* Pre-fault stack headroom before outermost uk_paging_pt_lock() acquisition so
  * nested frame-allocator stack probes never fault while pt->sync.lock is held.
  */
@@ -128,12 +94,13 @@ static void pg_ffree_now(struct uk_pagetable *pt, __paddr_t paddr,
 			 unsigned long frames);
 
 /* Complete pending TLB invalidations under pt->sync.lock before any unmapped
- * VA can be reused by another CPU.
+ * VA or physical frame can be reused by another CPU.  Because all processes
+ * share pg_active_pt, any online CPU's hardware prefetcher or speculative
+ * page-table walker may cache valid PTEs regardless of owner->cpumask; always
+ * broadcast to ~0ULL.
  */
 static void pg_sync_tlb(struct uk_pagetable *pt)
 {
-	const void *owner;
-	__u64 cpumask;
 	__vaddr_t va_min, va_max;
 	unsigned long nr_pages = 0;
 	int full;
@@ -141,8 +108,6 @@ static void pg_sync_tlb(struct uk_pagetable *pt)
 	if (!pt->sync.stale)
 		return;
 
-	owner   = pt->sync.stale_owner;
-	cpumask = pt->sync.stale_cpumask;
 	va_min  = pt->sync.stale_va_min;
 	va_max  = pt->sync.stale_va_max;
 	full    = pt->sync.stale_all;
@@ -155,10 +120,6 @@ static void pg_sync_tlb(struct uk_pagetable *pt)
 	pt->sync.stale_va_max = 0;
 
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-	if (owner)
-		cpumask |= pg_owner_cpumask(owner);
-	if (!cpumask || pt != pg_active_pt)
-		cpumask = ~0ULL;
 
 	if (!full && va_max > va_min && va_min != UK_PAL_VADDR_INV) {
 		__sz span = va_max - va_min;
@@ -172,7 +133,7 @@ static void pg_sync_tlb(struct uk_pagetable *pt)
 	}
 
 	if (pt == pg_active_pt)
-		ukplat_smp_sync_range(cpumask, va_min, nr_pages, full);
+		ukplat_smp_sync_range(~0ULL, va_min, nr_pages, full);
 	else
 		ukplat_smp_sync();
 }
@@ -285,6 +246,40 @@ void uk_paging_pt_flush(struct uk_pagetable *pt)
 {
 	UK_ASSERT(pg_locked(pt));
 	pg_sync_drain(pt);
+}
+
+void uk_paging_pt_mark_stale_range(struct uk_pagetable *pt, __vaddr_t vaddr,
+				   __sz len)
+{
+	__vaddr_t vend;
+
+	if (!pt || len == 0)
+		return;
+	UK_ASSERT(pg_locked(pt));
+	if (!pt->sync.stale) {
+		pt->sync.stale = 1;
+		pt->sync.stale_all = 0;
+		pt->sync.stale_owner = __NULL;
+		pt->sync.stale_cpumask = ~0ULL;
+		pt->sync.stale_va_min = UK_PAL_VADDR_INV;
+		pt->sync.stale_va_max = 0;
+	} else {
+		pt->sync.stale_owner = __NULL;
+		pt->sync.stale_cpumask = ~0ULL;
+	}
+	if (vaddr == UK_PAL_VADDR_INV || vaddr > __VADDR_MAX - len ||
+	    (len >> UK_PAL_PAGE_SHIFT) > 64UL) {
+		pt->sync.stale_all = 1;
+		return;
+	}
+	if (!pt->sync.stale_all) {
+		vend = vaddr + len;
+		if (pt->sync.stale_va_min == UK_PAL_VADDR_INV ||
+		    vaddr < pt->sync.stale_va_min)
+			pt->sync.stale_va_min = vaddr;
+		if (vend > pt->sync.stale_va_max)
+			pt->sync.stale_va_max = vend;
+	}
 }
 
 const void *uk_paging_pt_scope_owner(struct uk_pagetable *pt,
@@ -1508,11 +1503,9 @@ static int pg_page_split(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	if (pt == pg_active_pt) {
 		uk_pal_tlb_flush_entry(vaddr);
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
-		if (!pg_owner_is_local(pt->sync.local_owner)) {
-			pt->sync.stale = 0;
-			pt->sync.stale_owner = __NULL;
-			ukplat_smp_sync();
-		}
+		pt->sync.stale = 0;
+		pt->sync.stale_owner = __NULL;
+		ukplat_smp_sync();
 #endif
 	}
 
@@ -2158,10 +2151,11 @@ int uk_paging_page_harvest_anon(struct uk_pagetable *pt, __vaddr_t vaddr,
 			pt_v, UK_PAL_PAGE_LEVEL,
 			UK_PAL_PT_Lx_IDX(cur, UK_PAL_PAGE_LEVEL),
 			UK_PAL_PT_Lx_PTE_INVALID(UK_PAL_PAGE_LEVEL));
-		if (unlikely(rc))
+		if (unlikely(rc)) {
+			pg_mark_stale(pt);
 			break;
-		pg_mark_stale_range(pt, cur, UK_PAL_PAGE_LEVEL);
-#ifndef CONFIG_UKPLAT_SMP_SYNC
+		}
+#if !(defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__aarch64__))
 		if (pt == pg_active_pt)
 			uk_pal_tlb_flush_entry(cur);
 #endif
@@ -2170,6 +2164,10 @@ int uk_paging_page_harvest_anon(struct uk_pagetable *pt, __vaddr_t vaddr,
 		pt->nr_lx_pages[UK_PAL_PAGE_LEVEL]--;
 #endif
 	}
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__aarch64__)
+	if (likely(rc == 0) && present > 0 && pt == pg_active_pt)
+		ukplat_smp_sync_range(~0ULL, vaddr, pages, 0);
+#endif
 	*present_out = present;
 out:
 	uk_paging_pt_unlock(pt);
