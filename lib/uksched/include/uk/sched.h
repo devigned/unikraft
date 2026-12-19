@@ -202,6 +202,8 @@ typedef const struct uk_thread * (*uk_sched_idle_thread_func_t)
 		(struct uk_sched *s, unsigned int proc_id);
 typedef unsigned int (*uk_sched_cpu_load_func_t)
 		(struct uk_sched *s, unsigned int cpu);
+typedef bool (*uk_sched_runq_empty_func_t)
+		(struct uk_sched *s, unsigned int cpu);
 typedef unsigned int (*uk_sched_assist_ap_func_t)
 		(struct uk_sched *s, unsigned int cpu);
 #if CONFIG_UKPLAT_SMP_SYNC
@@ -233,6 +235,7 @@ struct uk_sched {
 	uk_sched_thread_woken_func_t    thread_woken_isr;
 	uk_sched_idle_thread_func_t     idle_thread;
 	uk_sched_cpu_load_func_t        cpu_load;
+	uk_sched_runq_empty_func_t      runq_empty;
 	uk_sched_assist_ap_func_t       assist_ap;
 #if CONFIG_UKPLAT_SMP_SYNC
 	uk_sched_cpu_runnable_func_t    cpu_runnable;
@@ -279,6 +282,15 @@ static inline void uk_sched_yield(void)
 	s = current->sched;
 	UK_ASSERT(s);
 	s->yield(s);
+}
+
+static inline bool uk_sched_runq_empty_local(void)
+{
+	struct uk_sched *s = uk_sched_current();
+
+	if (!s || !s->runq_empty)
+		return true;
+	return s->runq_empty(s, uk_sched_cpu_idx());
 }
 
 #if CONFIG_UKPLAT_SMP_SYNC

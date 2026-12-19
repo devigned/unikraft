@@ -64,16 +64,8 @@ extern void hostfs_map_reset(void);
 extern void hostfs_resume_list(const char *mounts, __sz mounts_len);
 #endif /* CONFIG_LIBHOSTFS */
 
-#ifdef CONFIG_LIBHOSTSOCK
-/* Re-poll every host-proxied socket and post readiness events, waking any
- * thread parked on one (a blocking recv/accept that returned EAGAIN and
- * yielded via uk_file_poll).  Defined in lib/hostsock.
- */
-extern int hostsock_rescan_events(void);
-extern int hostsock_poll_rings(int can_sleep);
-extern int hostsock_rings_have_pending(void);
-/* Re-create the guest's host sockets after a snapshot restore. */
-extern void hostsock_resume(void);
+#if CONFIG_LIBHOSTSOCK
+#include <uk/hostsock.h>
 #endif /* CONFIG_LIBHOSTSOCK */
 
 /* The relative delay reported when a deadline fell due while control was

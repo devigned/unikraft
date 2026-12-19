@@ -84,6 +84,7 @@ int uk_sched_register(struct uk_sched *s);
 		(s)->thread_woken_isr = thread_woken_isr_func; \
 		(s)->idle_thread      = idle_thread_func; \
 		(s)->cpu_load         = NULL; \
+		(s)->runq_empty       = NULL; \
 		(s)->assist_ap        = NULL; \
 		_uk_sched_init_smp(s); \
 		uk_sched_register((s)); \

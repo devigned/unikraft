@@ -1015,6 +1015,13 @@ static const struct uk_thread *schedcoop_idle_thread(struct uk_sched *s,
 	return c->cpu[proc_id].idle;
 }
 
+static bool schedcoop_runq_empty(struct uk_sched *s, unsigned int cpu)
+{
+	struct schedcoop_cpu *q = schedcoop_cpu(uksched2schedcoop(s), cpu);
+
+	return __atomic_load_n(&q->rq_len, __ATOMIC_ACQUIRE) == 0;
+}
+
 struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 				     struct uk_alloc *sa,
 				     struct uk_alloc *auxsa,
@@ -1060,6 +1067,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 			schedcoop_thread_woken_isr,
 			schedcoop_idle_thread,
 			a, sa, auxsa, tls_a);
+	c->sched.runq_empty = schedcoop_runq_empty;
 #if CONFIG_UKPLAT_SMP_SYNC
 	c->sched.cpu_load = schedcoop_cpu_load;
 	c->sched.assist_ap = schedcoop_assist_ap;

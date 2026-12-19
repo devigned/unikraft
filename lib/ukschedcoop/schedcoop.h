@@ -57,12 +57,12 @@ static inline void schedcoop_rq_add(struct schedcoop_cpu *q,
 			__atomic_store_n(&q->rq_head_since, now,
 					 __ATOMIC_RELAXED);
 #endif
-		__atomic_store_n(&q->rq_len, q->rq_len + 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&q->rq_len, q->rq_len + 1, __ATOMIC_RELEASE);
 		__atomic_store_n(&q->rq_stealable, q->rq_stealable + 1,
 				 __ATOMIC_SEQ_CST);
 	} else {
 		(void)now;
-		__atomic_store_n(&q->rq_len, q->rq_len + 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&q->rq_len, q->rq_len + 1, __ATOMIC_RELEASE);
 	}
 }
 
@@ -73,7 +73,7 @@ static inline void schedcoop_rq_del(struct schedcoop_cpu *q,
 		UK_TAILQ_REMOVE(&q->run_queue, t, queue);
 		uk_thread_flags_clear(t, UK_THREADF_INRQ);
 		UK_ASSERT(q->rq_len > 0);
-		__atomic_store_n(&q->rq_len, q->rq_len - 1, __ATOMIC_RELAXED);
+		__atomic_store_n(&q->rq_len, q->rq_len - 1, __ATOMIC_RELEASE);
 		if (!uk_thread_is_pinned(t)) {
 			UK_ASSERT(q->rq_stealable > 0);
 			__atomic_store_n(&q->rq_stealable, q->rq_stealable - 1,

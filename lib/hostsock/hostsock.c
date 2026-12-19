@@ -32,6 +32,7 @@
 #endif
 
 #include <uk/socket_driver.h>
+#include <uk/hostsock.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -202,6 +203,7 @@ static UK_LIST_HEAD(hostsock_all);
 static UK_LIST_HEAD(hostsock_rings);
 static uk_smp_lock_t hs_list_lock = UK_SMP_LOCK_INITIALIZER();
 static __sz hs_list_len;
+static __sz hs_bound_ring_count;
 static int hs_ring_unsupported;
 
 /* The final file release removes its socket under the same lock.
@@ -249,8 +251,6 @@ static int hs_ring_work_pending;
 static struct uk_mutex hs_init_lock = UK_MUTEX_INITIALIZER(hs_init_lock);
 static __noreturn void hostsock_wait_loop(void *arg);
 static __noreturn void hostsock_ring_loop(void *arg);
-int hostsock_poll_rings(int can_sleep);
-int hostsock_rings_have_pending(void);
 #if CONFIG_LIBDEVFS
 static uk_smp_lock_t hs_worker_lock = UK_SMP_LOCK_INITIALIZER();
 static int hostsock_waiting;
@@ -367,8 +367,11 @@ static void hs_unlink(struct hostsock *hs)
 {
 	unsigned long flags = uk_smp_lock(&hs_list_lock);
 
-	if (!uk_list_empty(&hs->ring_list))
+	if (!uk_list_empty(&hs->ring_list)) {
 		uk_list_del_init(&hs->ring_list);
+		UK_ASSERT(hs_bound_ring_count > 0);
+		__atomic_sub_fetch(&hs_bound_ring_count, 1, __ATOMIC_RELEASE);
+	}
 	if (!uk_list_empty(&hs->list)) {
 		uk_list_del_init(&hs->list);
 		hs_list_len--;
@@ -640,7 +643,7 @@ static int hc_stream_kick(int host_fd)
 
 	p[0].type = HL_PV_HLINT; p[0].i32_val = host_fd;
 	rc = hl_hcall_int("net_stream_kick", p, 1, &ret);
-	if (!rc && !hl_transport_barred())
+	if (!rc && !hl_transport_barred() && !hl_smp_is_active())
 		hl_hcall_yield_at_exit();
 	if (rc < 0)
 		return -EIO;
@@ -862,8 +865,10 @@ static void hs_try_bind_ring(posix_sock *sock)
 	hs->ring_gpa = (__u64)gpa;
 	__atomic_store_n(&hs->ring, ring, __ATOMIC_RELEASE);
 	flags = uk_smp_lock(&hs_list_lock);
-	if (hs->psock && uk_list_empty(&hs->ring_list))
+	if (hs->psock && uk_list_empty(&hs->ring_list)) {
 		uk_list_add_tail(&hs->ring_list, &hostsock_rings);
+		__atomic_add_fetch(&hs_bound_ring_count, 1, __ATOMIC_RELEASE);
+	}
 	uk_smp_unlock(&hs_list_lock, flags);
 	uk_mutex_unlock(&hs->tx_lock);
 	uk_mutex_unlock(&hs->rx_lock);
@@ -880,7 +885,7 @@ int hostsock_rings_have_pending(void)
 	unsigned long flags;
 	int pending = 0;
 
-	if (uk_list_empty(&hostsock_rings))
+	if (__atomic_load_n(&hs_bound_ring_count, __ATOMIC_ACQUIRE) == 0)
 		return 0;
 	flags = uk_smp_lock(&hs_list_lock);
 	uk_list_for_each_entry(hs, &hostsock_rings, ring_list) {
@@ -897,6 +902,33 @@ int hostsock_rings_have_pending(void)
 	}
 	uk_smp_unlock(&hs_list_lock, flags);
 	return pending;
+}
+
+int hostsock_has_hot_ring(void)
+{
+	struct hostsock *hs;
+	unsigned long flags;
+	int hot = 0;
+
+	if (__atomic_load_n(&hs_bound_ring_count, __ATOMIC_ACQUIRE) == 0)
+		return 0;
+	flags = uk_smp_lock(&hs_list_lock);
+	uk_list_for_each_entry(hs, &hostsock_rings, ring_list) {
+		const struct hostsock_ring *ring =
+			__atomic_load_n(&hs->ring, __ATOMIC_ACQUIRE);
+
+		if (!ring || !hs->psock || hs->state == HS_DEAD)
+			continue;
+		if (__atomic_load_n(&ring->hdr.host_tx_active,
+				    __ATOMIC_ACQUIRE) != 0 ||
+		    hs_ring_compute_want(hs, ring) !=
+		    __atomic_load_n(&hs->revents, __ATOMIC_ACQUIRE)) {
+			hot = 1;
+			break;
+		}
+	}
+	uk_smp_unlock(&hs_list_lock, flags);
+	return hot;
 }
 
 int hostsock_poll_rings(int can_sleep)
@@ -2812,7 +2844,13 @@ void hostsock_resume(void)
 	__sz count;
 
 	lflags = uk_smp_lock(&hs_list_lock);
-	UK_INIT_LIST_HEAD(&hostsock_rings);
+	while (!uk_list_empty(&hostsock_rings)) {
+		struct hostsock *rhs = uk_list_first_entry(
+			&hostsock_rings, struct hostsock, ring_list);
+
+		uk_list_del_init(&rhs->ring_list);
+	}
+	__atomic_store_n(&hs_bound_ring_count, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&hs_ring_unsupported, 0, __ATOMIC_RELAXED);
 	uk_smp_unlock(&hs_list_lock, lflags);
 
@@ -2827,7 +2865,12 @@ void hostsock_resume(void)
 		 * without calling ffree.
 		 */
 		lflags = uk_smp_lock(&hs_list_lock);
-		UK_INIT_LIST_HEAD(&hs->ring_list);
+		if (!uk_list_empty(&hs->ring_list)) {
+			uk_list_del_init(&hs->ring_list);
+			if (hs_bound_ring_count > 0)
+				__atomic_sub_fetch(&hs_bound_ring_count, 1,
+						   __ATOMIC_RELEASE);
+		}
 		uk_smp_unlock(&hs_list_lock, lflags);
 		__atomic_store_n(&hs->ring, NULL, __ATOMIC_RELEASE);
 		hs->ring_gpa = 0;

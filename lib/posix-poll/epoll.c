@@ -28,6 +28,13 @@
 #include <vfscore/eventpoll.h>
 #endif /* CONFIG_LIBVFSCORE */
 
+#if CONFIG_LIBHOSTSOCK
+#include <uk/hostsock.h>
+#include <uk/sched.h>
+#include <uk/plat/smp.h>
+#include <hyperlight/transport.h>
+#endif /* CONFIG_LIBHOSTSOCK */
+
 static const char EPOLL_VOLID[] = "epoll_vol";
 
 #define EPOLL_FNAME "epollfd"
@@ -659,11 +666,70 @@ int uk_sys_epoll_ctl(const struct uk_file *epf, int op, int fd,
 	return ret;
 }
 
+#if CONFIG_LIBHOSTSOCK
+#define EPOLL_HOSTSOCK_SPIN_NS		15000ULL
+#define EPOLL_HOSTSOCK_SPIN_BATCH	24U
+
+static inline void epoll_spin_batch(void)
+{
+	unsigned int i;
+
+#if defined(__aarch64__)
+	for (i = 0; i < EPOLL_HOSTSOCK_SPIN_BATCH; i++)
+		__asm__ __volatile__("yield\n\tisb" ::: "memory");
+#else
+	for (i = 0; i < EPOLL_HOSTSOCK_SPIN_BATCH; i++) {
+		__asm__ __volatile__("pause" ::: "memory");
+		ukplat_smp_poll();
+	}
+#endif
+}
+
+static void epoll_poll_hostsock(const struct uk_file *epf,
+				const struct timespec *timeout, __snsec tout,
+				__nsec deadline)
+{
+	__nsec now, spin_ns, spin_end;
+
+	if (uk_file_poll_immediate(epf, UKFD_POLLIN) != 0)
+		return;
+
+	(void)hostsock_poll_rings(1);
+	if (uk_file_poll_immediate(epf, UKFD_POLLIN) != 0)
+		return;
+
+	if ((timeout && tout <= 0) || !hl_smp_is_active() ||
+	    !uk_sched_runq_empty_local() || !hostsock_has_hot_ring())
+		return;
+
+	now = ukplat_monotonic_clock();
+	if (timeout && now >= deadline)
+		return;
+	spin_ns = !timeout ? EPOLL_HOSTSOCK_SPIN_NS :
+			     MIN(deadline - now, EPOLL_HOSTSOCK_SPIN_NS);
+	spin_end = now + spin_ns;
+	for (;;) {
+		epoll_spin_batch();
+		if (hostsock_rings_have_pending()) {
+			(void)hostsock_poll_rings(1);
+			if (uk_file_poll_immediate(epf, UKFD_POLLIN) != 0)
+				break;
+		}
+		if (uk_file_poll_immediate(epf, UKFD_POLLIN) != 0 ||
+		    !uk_sched_runq_empty_local() ||
+		    uk_thread_is_interrupted(uk_thread_current()) ||
+		    ukplat_monotonic_clock() >= spin_end)
+			break;
+	}
+}
+#endif /* CONFIG_LIBHOSTSOCK */
+
 int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 			int maxevents, const struct timespec *timeout,
 			const sigset_t *sigmask, size_t sigsetsize __unused)
 {
 	struct epoll_entry **list;
+	__snsec tout = 0;
 	__nsec deadline;
 
 	if (unlikely(epf->vol != EPOLL_VOLID))
@@ -680,11 +746,11 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 	list = (struct epoll_entry **)epf->node;
 
 	if (timeout) {
-		__snsec tout = uk_time_spec_to_nsec(timeout);
+		tout = uk_time_spec_to_nsec(timeout);
 
 		if (tout < 0)
 			return -EINVAL;
-		deadline = ukplat_monotonic_clock() + tout;
+		deadline = ukplat_monotonic_clock() + (__nsec)tout;
 	} else {
 		deadline = 0;
 	}
@@ -692,6 +758,10 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 #if CONFIG_LIBPOSIX_POLL_YIELD
 	uk_sched_yield();
 #endif /* CONFIG_LIBPOSIX_POLL_YIELD */
+
+#if CONFIG_LIBHOSTSOCK
+	epoll_poll_hostsock(epf, timeout, tout, deadline);
+#endif /* CONFIG_LIBHOSTSOCK */
 
 	while (uk_file_poll_until(epf, UKFD_POLLIN, deadline)) {
 		int lvlev = 0;
