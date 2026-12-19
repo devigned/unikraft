@@ -150,6 +150,8 @@ static __u8 kvm_pv_yield;
 static __u8 smp_cpu_is_amd;
 
 static void *hv_hypercall_va;
+static __u64 hv_spin_mask;
+static __u8 hv_spin_shift;
 static __u8 hv_hypercall_ready;
 static __u8 hv_tlb_flush_ready;
 static struct hv_tlb_flush *hv_flush_va[MAXCPU];
@@ -361,16 +363,26 @@ static void smp_pv_init_once(void)
 			static const __u8 stub[8] = {
 				0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xc3
 			};
+			__u64 spin_mask = 0;
+			__u8 spin_shift = 0;
 			int want_tlb = 0;
 			__u64 hc_gpa, hc_gva, orig = 0;
 			unsigned int i;
 
-			if (n <= 64 && max_leaf >= base + 4) {
+			if (max_leaf >= base + 4) {
 				__u32 a4, b4, c4, d4;
 
 				smp_cpuid(base + 4, &a4, &b4, &c4, &d4);
-				want_tlb = (a4 &
-					HV_RECOMMEND_REMOTE_TLB_FLUSH_HYPERCALLS) != 0;
+				if (n <= 64)
+					want_tlb = (a4 &
+						HV_RECOMMEND_REMOTE_TLB_FLUSH_HYPERCALLS) != 0;
+				if (b4 != 0xffffffffU) {
+					__u64 stride = (b4 <= 4096U) ? 4096ULL :
+						(1ULL << (32 - __builtin_clz(b4 - 1U)));
+
+					spin_mask = stride - 1ULL;
+					spin_shift = (__u8)__builtin_ctzll(stride);
+				}
 			}
 			hc_gpa = hl_scratch_alloc_pages(want_tlb ? (1 + n) : 1);
 			hc_gva = hc_gpa + HL_SCRATCH_GVA_MINUS_GPA;
@@ -401,6 +413,8 @@ static void smp_pv_init_once(void)
 				if (*(const volatile __u32 *)hc_gva !=
 				    0xffc0c748U) {
 					hv_hypercall_va = (void *)hc_gva;
+					hv_spin_mask = spin_mask;
+					hv_spin_shift = spin_shift;
 					__atomic_store_n(&hv_hypercall_ready, 1,
 							 __ATOMIC_RELEASE);
 					if (want_tlb)
@@ -423,11 +437,20 @@ static int hl_smp_pv_init(struct uk_init_ctx *ictx __unused)
 uk_plat_initcall(hl_smp_pv_init, 0x0);
 #endif
 
-void ukplat_smp_spin_hint(unsigned int me, unsigned int spins)
+void ukplat_smp_spin_hint(unsigned int me, unsigned long spins)
 {
 	if (__atomic_load_n(&hv_hypercall_ready, __ATOMIC_ACQUIRE)) {
-		(void)hv_do_hypercall(HVCALL_NOTIFY_LONG_SPIN_WAIT |
-				      HV_HYPERCALL_FAST_BIT, spins, 0);
+		__u64 mask = hv_spin_mask;
+
+		if (mask != 0 && spins != 0 && (spins & mask) == 0) {
+			unsigned long count = spins >> hv_spin_shift;
+
+			if (unlikely(count > 0xffffffffUL))
+				count = 0xffffffffUL;
+			(void)hv_do_hypercall(HVCALL_NOTIFY_LONG_SPIN_WAIT |
+					      HV_HYPERCALL_FAST_BIT,
+					      (__u64)(__u32)count, 0);
+		}
 		return;
 	}
 	if (__atomic_load_n(&kvm_pv_yield, __ATOMIC_ACQUIRE)) {
@@ -438,7 +461,7 @@ void ukplat_smp_spin_hint(unsigned int me, unsigned int spins)
 		if (st && n > 1) {
 			__u64 online = __atomic_load_n(&smp_online,
 						       __ATOMIC_RELAXED);
-			unsigned int start = (spins >> 8) % n;
+			unsigned int start = (unsigned int)((spins >> 8) % n);
 			unsigned int i;
 
 			for (i = 0; i < n; i++) {

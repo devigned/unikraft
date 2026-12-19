@@ -55,7 +55,7 @@ __u64 ukplat_smp_full_flush_seq(unsigned int cpu);
 __u64 ukplat_smp_full_flush_leave_seq(unsigned int cpu);
 void ukplat_smp_note_local_full_flush(unsigned int cpu);
 #if !defined(__aarch64__)
-void ukplat_smp_spin_hint(unsigned int me, unsigned int spins);
+void ukplat_smp_spin_hint(unsigned int me, unsigned long spins);
 #endif
 
 /*
@@ -122,12 +122,12 @@ static inline void uk_smp_spin_lock_raw(struct __spinlock *l)
 	owner = (__u16)t;
 	if (unlikely(owner != ticket)) {
 		unsigned int me = ukplat_smp_idx();
-		unsigned int spins = 0;
+		unsigned long spins = 0;
 
 		do {
 			ukplat_smp_poll_cpu(me);
 			__asm__ __volatile__("pause" ::: "memory");
-			if (unlikely((++spins & 0xffU) == 0))
+			if (unlikely((++spins & 0xffUL) == 0))
 				ukplat_smp_spin_hint(me, spins);
 			owner = l->owner;
 		} while (owner != ticket);
