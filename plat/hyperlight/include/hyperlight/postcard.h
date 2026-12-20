@@ -173,7 +173,13 @@ static inline __u64 hl_pc_encode_call(__u8 *buf, __u64 cap, const char *name,
 		return 0;
 	hl_pc_string(&w, name, strlen(name));
 	hl_pc_uint(&w, 1); /* CallHead.host */
-	hl_pc_uint(&w, ret_type);
+	if (ret_type == HL_RT_VOID) {
+		hl_pc_uint(&w, 0);
+	} else {
+		hl_pc_uint(&w, 1);
+		hl_pc_uint(&w, ret_type >= HL_RT_VECBYTES ?
+			   ret_type - 1 : ret_type);
+	}
 	hl_pc_uint(&w, np);
 	for (i = 0; i < np; i++) {
 		switch (params[i].type) {
@@ -203,7 +209,7 @@ static inline __u64 hl_pc_encode_call(__u8 *buf, __u64 cap, const char *name,
 			hl_pc_string(&w, params[i].str.ptr, params[i].str.len);
 			break;
 		case HL_PV_HLVECBYTES:
-			hl_pc_uint(&w, 9);
+			hl_pc_uint(&w, 8);
 			hl_pc_uint(&w, params[i].vec.len);
 			hl_pc_uint(&w, 0); /* contiguous VecBytes */
 			break;
@@ -231,7 +237,7 @@ static inline int hl_pc_decode_call(const __u8 *buf, __u64 len, __u64 control,
 				    struct hl_pc_call *call)
 {
 	struct hl_pc_reader r = { .buf = buf, .len = control };
-	__u64 count, tag, value, size, external = control;
+	__u64 ret_count, count, tag, value, size, external = control;
 	const __u8 *p;
 	int i;
 
@@ -240,11 +246,20 @@ static inline int hl_pc_decode_call(const __u8 *buf, __u64 len, __u64 control,
 	call->name = (const char *)hl_pc_read_string(&r, &call->name_len);
 	if (hl_pc_bool(&r) != 0) /* CallHead.host must be false */
 		return -1;
-	value = hl_pc_read_uint(&r, 32);
-	count = hl_pc_read_uint(&r, 64);
-	if (r.failed || value > 10 || count > HL_MAX_PARAMS)
+	ret_count = hl_pc_read_uint(&r, 32);
+	if (r.failed || ret_count > 1)
 		return -1;
-	call->ret_type = value;
+	if (ret_count == 0) {
+		call->ret_type = HL_RT_VOID;
+	} else {
+		value = hl_pc_read_uint(&r, 32);
+		if (r.failed || value >= 10)
+			return -1;
+		call->ret_type = value >= 8 ? value + 1 : value;
+	}
+	count = hl_pc_read_uint(&r, 64);
+	if (r.failed || count > HL_MAX_PARAMS)
+		return -1;
 	call->np = count;
 	for (i = 0; i < call->np; i++) {
 		struct hl_param *param = &call->params[i];
@@ -273,7 +288,7 @@ static inline int hl_pc_decode_call(const __u8 *buf, __u64 len, __u64 control,
 			param->str.ptr = (const char *)p;
 			param->str.len = size;
 			break;
-		case 9:
+		case 8:
 			size = hl_pc_read_uint(&r, 64);
 			if (hl_pc_bool(&r) != 0 ||
 			    size > len - external || size > (__u32)-1)
@@ -320,7 +335,7 @@ static inline int hl_pc_decode_result(const __u8 *buf, __u64 len, __u64 control,
 				      struct hl_pc_result *result)
 {
 	struct hl_pc_reader r = { .buf = buf, .len = control };
-	__u64 variant, size;
+	__u64 variant, count, wtag, size;
 
 	if (control > len)
 		return -1;
@@ -331,46 +346,57 @@ static inline int hl_pc_decode_result(const __u8 *buf, __u64 len, __u64 control,
 		result->value = hl_pc_read_uint(&r, 64);
 		result->data = hl_pc_read_string(&r, &result->len);
 	} else if (variant == 0) {
-		result->tag = hl_pc_read_uint(&r, 32);
-		switch (result->tag) {
-		case 0:
-		case 1:
-			result->value = hl_pc_read_uint(&r, 32);
-			break;
-		case 2:
-		case 3:
-			result->value = hl_pc_read_uint(&r, 64);
-			break;
-		case 4:
-		case 5:
-			size = result->tag == 4 ? 4 : 8;
-			result->data = hl_pc_take(&r, size);
-			result->len = size;
-			break;
-		case 6:
-			result->data = hl_pc_read_string(&r, &result->len);
-			break;
-		case 7:
-			result->value = hl_pc_bool(&r);
-			break;
-		case 8:
-			break;
-		case 9:
-			result->len = hl_pc_read_uint(&r, 64);
-			if (hl_pc_bool(&r) != 0 ||
-			    result->len != len - control)
-				return -1;
-			result->data = buf + control;
-			break;
-		default:
+		count = hl_pc_read_uint(&r, 32);
+		if (r.failed || count > 1)
 			return -1;
+		if (count == 0) {
+			result->tag = HL_RT_VOID;
+		} else {
+			wtag = hl_pc_read_uint(&r, 32);
+			switch (wtag) {
+			case 0:
+			case 1:
+				result->tag = wtag;
+				result->value = hl_pc_read_uint(&r, 32);
+				break;
+			case 2:
+			case 3:
+				result->tag = wtag;
+				result->value = hl_pc_read_uint(&r, 64);
+				break;
+			case 4:
+			case 5:
+				result->tag = wtag;
+				size = wtag == 4 ? 4 : 8;
+				result->data = hl_pc_take(&r, size);
+				result->len = size;
+				break;
+			case 6:
+				result->tag = wtag;
+				result->data = hl_pc_read_string(&r, &result->len);
+				break;
+			case 7:
+				result->tag = wtag;
+				result->value = hl_pc_bool(&r);
+				break;
+			case 8:
+				result->tag = HL_RT_VECBYTES;
+				result->len = hl_pc_read_uint(&r, 64);
+				if (hl_pc_bool(&r) != 0 ||
+				    result->len != len - control)
+					return -1;
+				result->data = buf + control;
+				break;
+			default:
+				return -1;
+			}
 		}
 	} else {
 		return -1;
 	}
 	if (r.failed || r.pos != control)
 		return -1;
-	return !result->error && result->tag == 9 ? 0 :
+	return !result->error && result->tag == HL_RT_VECBYTES ? 0 :
 		(control == len ? 0 : -1);
 }
 

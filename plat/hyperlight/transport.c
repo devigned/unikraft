@@ -565,7 +565,8 @@ int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len, int bytes)
 
 	if (bytes) {
 		hl_pc_uint(&w, 0); /* WireResult::Ok */
-		hl_pc_uint(&w, 9); /* ExternalBytes */
+		hl_pc_uint(&w, 1); /* 1 return value */
+		hl_pc_uint(&w, 8); /* WireValue::ExternalBytes */
 		hl_pc_uint(&w, len);
 		hl_pc_uint(&w, 0); /* contiguous */
 		control_len = w.len;
