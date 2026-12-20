@@ -32,6 +32,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <uk/config.h>
 #include <uk/arch/ctx.h>
 
 /*
@@ -72,6 +73,16 @@ ENTRY(_ctx_arm_clearregs)
 #if __OMIT_FRAMEPOINTER__
 	mov x29, xzr /* don't wipe if x29 is used as frame pointer */
 #endif /* __OMIT_FRAMEPOINTER__ */
+#if CONFIG_FPSIMD
+	movi d8, #0
+	movi d9, #0
+	movi d10, #0
+	movi d11, #0
+	movi d12, #0
+	movi d13, #0
+	movi d14, #0
+	movi d15, #0
+#endif /* CONFIG_FPSIMD */
 
 	/* jump to entrance function left on stack */
 	ldr x30, [sp], #16
@@ -132,13 +143,23 @@ ENTRY(ukarch_ctx_switch)
 	/* Save callee-saved registers, FP,
 	 * and LR, to prev thread's stack.
 	 */
+#if CONFIG_FPSIMD
+	sub sp, sp, #160
+#else
 	sub sp, sp, #96
+#endif
 	stp x19, x20, [sp, #16 * 0]
 	stp x21, x22, [sp, #16 * 1]
 	stp x23, x24, [sp, #16 * 2]
 	stp x25, x26, [sp, #16 * 3]
 	stp x27, x28, [sp, #16 * 4]
 	stp x29, x30, [sp, #16 * 5]
+#if CONFIG_FPSIMD
+	stp d8,  d9,  [sp, #16 * 6]
+	stp d10, d11, [sp, #16 * 7]
+	stp d12, d13, [sp, #16 * 8]
+	stp d14, d15, [sp, #16 * 9]
+#endif
 
 	/*
 	 * Record the restore point for switch out thread to restore
@@ -159,6 +180,12 @@ ENTRY(ukarch_ctx_switch)
 
 restore_point:
 	/* Restore the callee-saved registers */
+#if CONFIG_FPSIMD
+	ldp d14, d15, [sp, #16 * 9]
+	ldp d12, d13, [sp, #16 * 8]
+	ldp d10, d11, [sp, #16 * 7]
+	ldp d8,  d9,  [sp, #16 * 6]
+#endif
 	ldp x19, x20, [sp, #16 * 0]
 	ldp x21, x22, [sp, #16 * 1]
 	ldp x23, x24, [sp, #16 * 2]
@@ -166,7 +193,11 @@ restore_point:
 	ldp x27, x28, [sp, #16 * 4]
 	ldp x29, x30, [sp, #16 * 5]
 
+#if CONFIG_FPSIMD
+	add sp, sp, #160
+#else
 	add sp, sp, #96
+#endif
 
 	/* restore x18 */
 	ldr x18, [sp], #16

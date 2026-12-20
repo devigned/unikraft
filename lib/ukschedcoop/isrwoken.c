@@ -5,16 +5,21 @@
  */
 #include "schedcoop.h"
 
+/* With t's home CPU locked */
 void schedcoop_thread_woken_isr(struct uk_sched *s, struct uk_thread *t)
 {
-	struct schedcoop *c = uksched2schedcoop(s);
+	unsigned int cpu = __atomic_load_n(&t->cpu, __ATOMIC_RELAXED);
+	struct schedcoop_cpu *q = &uksched2schedcoop(s)->cpu[cpu];
+	__u32 f = uk_thread_flags(t);
 
 	UK_ASSERT(uk_lcpu_irqs_disabled());
 
-	if (t->wakeup_time > 0)
-		UK_TAILQ_REMOVE(&c->sleep_queue, t, queue);
-	if (uk_thread_is_queueable(t) && uk_thread_is_runnable(t)) {
-		UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
-		uk_thread_clear_queueable(t);
+	if (f & UK_THREADF_INSQ) {
+		UK_TAILQ_REMOVE(&q->sleep_queue, t, queue);
+		uk_thread_flags_clear(t, UK_THREADF_INSQ);
 	}
+	if ((f & (UK_THREADF_STOP | UK_THREADF_INRQ)) ||
+	    !uk_thread_is_runnable(t) || schedcoop_is_current(t))
+		return;
+	schedcoop_rq_add(q, t);
 }

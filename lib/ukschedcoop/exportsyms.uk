@@ -1,1 +1,5 @@
 uk_schedcoop_create
+uk_schedcoop_idle_create
+uk_schedcoop_hold_idle
+uk_schedcoop_release_idle
+uk_schedcoop_park_bsp

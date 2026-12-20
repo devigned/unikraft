@@ -49,6 +49,7 @@ void _uk_waitq_add(struct uk_waitq *wq, struct uk_thread *thread)
 
 	UK_ASSERT(!t->wq);
 	t->wq = wq;
+	t->woken_one = 0;
 	uk_list_add_tail(&t->link, &wq->waiters);
 }
 
@@ -75,9 +76,10 @@ void _uk_waitq_remove(struct uk_thread *thread)
 static inline
 void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 {
-	uk_thread_set_wakeup(thread, deadline);
-	uk_thread_set_blocked(thread);
-	uk_sched_thread_blocked(thread);
+	/* Under the thread's run-queue lock, as a wake from another CPU
+	 * takes it.
+	 */
+	uk_thread_block_until(thread, deadline);
 }
 
 /**
@@ -123,28 +125,28 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 		}							\
 		/* Need to wait; add self to waitqueue & block */	\
 		_uk_waitq_add((wq), _uk_waitq_current);			\
-		for (;;) {						\
-			_uk_waitq_block_until(_uk_waitq_current, (deadline));\
-			_uk_waitq_unlock((wq), _uk_waitq_flags);	\
-			if ((lock))					\
-				unlock_fn((lock));			\
-			uk_sched_yield();				\
-			/* Awoken */					\
-			if ((lock))					\
-				lock_fn((lock));			\
-			_uk_waitq_lock((wq), _uk_waitq_flags);		\
-			if ((condition))				\
-				break;					\
-			if ((deadline) && ((clock_expr) >= (deadline))) {\
-				_uk_waitq_timedout = 1;			\
-				break;					\
-			}						\
-			/* Still need to wait; back to sleep */		\
-		}							\
-		/* No more waiting, remove from queue & exit */		\
+		_uk_waitq_block_until(_uk_waitq_current, (deadline));	\
+		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
+		if ((lock))						\
+			unlock_fn((lock));				\
+		uk_sched_yield();					\
+		/* Awoken. Leave the queue before taking `lock`: that	\
+		 * may block, on another CPU's holder, in a waitqueue	\
+		 * of its own. A waker changes `condition` under `lock`,\
+		 * and we re-add under it, so no wake is lost.		\
+		 */							\
+		_uk_waitq_lock((wq), _uk_waitq_flags);			\
 		_uk_waitq_remove(_uk_waitq_current);			\
 		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
-		break;							\
+		if ((lock))						\
+			lock_fn((lock));				\
+		if ((condition))					\
+			break;						\
+		if ((deadline) && ((clock_expr) >= (deadline))) {	\
+			_uk_waitq_timedout = 1;				\
+			break;						\
+		}							\
+		/* Still need to wait; back to sleep */			\
 	}								\
 	_uk_waitq_timedout;						\
 })
@@ -174,14 +176,16 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 	if ((lock))							\
 		unlock_fn((lock));					\
 	uk_sched_yield();						\
-	/* Awoken */							\
-	if ((lock))							\
-		lock_fn((lock));					\
+	/* Awoken. Leave the queue before taking `lock`, which may	\
+	 * block in a waitqueue of its own.				\
+	 */								\
 	_uk_waitq_lock((wq), _uk_waitq_flags);				\
 	if ((deadline) && ((clock_expr) >= (deadline)))			\
 		_uk_waitq_timedout = 1;					\
 	_uk_waitq_remove(_uk_waitq_current);				\
 	_uk_waitq_unlock((wq), _uk_waitq_flags);			\
+	if ((lock))							\
+		lock_fn((lock));					\
 									\
 	_uk_waitq_timedout;						\
 })
@@ -192,6 +196,43 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 #define uk_waitq_wait_deadline_locked(wq, deadline, lock_fn, unlock_fn, lock) \
 	_uk_waitq_wait((wq), deadline, ukplat_monotonic_clock(),	\
 		       lock_fn, unlock_fn, (lock))
+
+#define _uk_waitq_wait_interruptible(wq, deadline, clock_expr,		\
+				     lock_fn, unlock_fn, lock)		\
+({									\
+	struct uk_thread *_uk_waitq_current = uk_thread_current();	\
+	int _uk_waitq_stopped = 0;					\
+	unsigned long _uk_waitq_flags;					\
+									\
+	_uk_waitq_lock((wq), _uk_waitq_flags);				\
+	_uk_waitq_add((wq), _uk_waitq_current);				\
+	if (unlikely(uk_thread_block_interruptible_until(		\
+			     _uk_waitq_current, (deadline)) != 0)) {	\
+		_uk_waitq_remove(_uk_waitq_current);			\
+		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
+		_uk_waitq_stopped = 1;					\
+	} else {							\
+		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
+		if ((lock))						\
+			unlock_fn((lock));				\
+		uk_sched_yield();					\
+		_uk_waitq_lock((wq), _uk_waitq_flags);			\
+		if ((deadline) && ((clock_expr) >= (deadline)))		\
+			_uk_waitq_stopped = 1;				\
+		_uk_waitq_remove(_uk_waitq_current);			\
+		_uk_waitq_unlock((wq), _uk_waitq_flags);		\
+		if ((lock))						\
+			lock_fn((lock));				\
+	}								\
+									\
+	_uk_waitq_stopped;						\
+})
+
+#define uk_waitq_wait_interruptible_deadline_locked(wq, deadline,	\
+						    lock_fn, unlock_fn, lock) \
+	_uk_waitq_wait_interruptible((wq), deadline,			\
+				     ukplat_monotonic_clock(),		\
+				     lock_fn, unlock_fn, (lock))
 
 static inline void _uk_waitq_noplock(int lock __unused) {}
 
@@ -226,6 +267,10 @@ void uk_waitq_set_cookie(__uptr cookie)
 	uk_thread_current()->wait_ticket.cookie = cookie;
 }
 
+static inline
+void _uk_waitq_wake(struct uk_waitq *wq __maybe_unused,
+		    struct uk_waitq_ticket *t);
+
 /**
  * Forcefully cancel the wait ticket of `thread` and remove it from the queue.
  *
@@ -235,11 +280,23 @@ void uk_waitq_set_cookie(__uptr cookie)
 static inline
 void uk_waitq_cancel(struct uk_thread *thread)
 {
-	struct uk_waitq *wq = thread->wait_ticket.wq;
+	struct uk_waitq_ticket *t = &thread->wait_ticket;
+	struct uk_waitq *wq = t->wq;
 	unsigned long flags;
 
 	UK_ASSERT(wq);
 	_uk_waitq_lock(wq, flags);
+	if (t->woken_one) {
+		struct uk_waitq_ticket *next;
+
+		uk_list_for_each_entry(next, &wq->waiters, link) {
+			if (next != t && !next->woken_one) {
+				next->woken_one = 1;
+				_uk_waitq_wake(wq, next);
+				break;
+			}
+		}
+	}
 	_uk_waitq_remove(thread);
 	_uk_waitq_unlock(wq, flags);
 }
@@ -280,10 +337,13 @@ void uk_waitq_wake_up_one(struct uk_waitq *wq)
 	unsigned long flags;
 
 	_uk_waitq_lock(wq, flags);
-	t = uk_list_first_entry_or_null(&wq->waiters,
-					struct uk_waitq_ticket, link);
-	if (t)
-		_uk_waitq_wake(wq, t);
+	uk_list_for_each_entry(t, &wq->waiters, link) {
+		if (!t->woken_one) {
+			t->woken_one = 1;
+			_uk_waitq_wake(wq, t);
+			break;
+		}
+	}
 	_uk_waitq_unlock(wq, flags);
 }
 

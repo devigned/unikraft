@@ -63,6 +63,16 @@ int uk_sched_register(struct uk_sched *s);
 #define uk_sched_stats_reset(_s) do {} while (0)
 #endif /* CONFIG_LIBUKSCHED_STATS */
 
+#if CONFIG_UKPLAT_SMP_SYNC
+#define _uk_sched_init_smp(s)	do { \
+		(s)->cpu_runnable = NULL; \
+		(s)->finish_migrate = NULL; \
+		(s)->wake_place = NULL; \
+	} while (0)
+#else
+#define _uk_sched_init_smp(s)	do {} while (0)
+#endif
+
 #define uk_sched_init(s, start_func, yield_func, \
 		thread_add_func, thread_remove_func, \
 		thread_blocked_func, thread_woken_func, \
@@ -77,6 +87,10 @@ int uk_sched_register(struct uk_sched *s);
 		(s)->thread_woken     = thread_woken_func; \
 		(s)->thread_woken_isr = thread_woken_isr_func; \
 		(s)->idle_thread      = idle_thread_func; \
+		(s)->cpu_load         = NULL; \
+		(s)->runq_empty       = NULL; \
+		(s)->assist_ap        = NULL; \
+		_uk_sched_init_smp(s); \
 		uk_sched_register((s)); \
 		\
 		(s)->a = (sched_a); \
@@ -84,8 +98,10 @@ int uk_sched_register(struct uk_sched *s);
 		(s)->a_auxstack = (sched_a_auxstack); \
 		(s)->a_uktls = (sched_a_uktls); \
 		UK_TAILQ_INIT(&(s)->thread_list); \
-		UK_TAILQ_INIT(&(s)->exited_threads); \
-		(s)->collecting = false; \
+		for (unsigned int _c = 0; _c < UK_SCHED_NCPU; _c++) { \
+			UK_TAILQ_INIT(&(s)->exited_threads[_c]); \
+			(s)->collecting[_c] = false; \
+		} \
 		uk_sched_stats_reset(s); \
 	} while (0)
 
@@ -97,6 +113,27 @@ int uk_sched_register(struct uk_sched *s);
  *   - (>0): Number of threads that were cleaned up
  */
 unsigned int uk_sched_thread_gc(struct uk_sched *sched);
+void uk_sched_migrate_thread_cpu(struct uk_thread *t, unsigned int from_cpu,
+				 unsigned int to_cpu);
+
+#if CONFIG_UKPLAT_SMP_SYNC
+extern unsigned int uk_sched_quiesce_count;
+
+static inline void uk_sched_quiesce_enter(void)
+{
+	__atomic_add_fetch(&uk_sched_quiesce_count, 1, __ATOMIC_RELEASE);
+}
+
+static inline void uk_sched_quiesce_leave(void)
+{
+	__atomic_sub_fetch(&uk_sched_quiesce_count, 1, __ATOMIC_RELEASE);
+}
+
+static inline int uk_sched_quiesce_active(void)
+{
+	return __atomic_load_n(&uk_sched_quiesce_count, __ATOMIC_ACQUIRE) != 0;
+}
+#endif
 
 static inline
 void uk_sched_thread_switch(struct uk_thread *next)
@@ -131,6 +168,34 @@ void uk_sched_thread_switch(struct uk_thread *next)
 	 * necessary.
 	 */
 	ukarch_ctx_switch(&prev->ctx, &next->ctx);
+}
+
+#if CONFIG_UKPLAT_SMP_SYNC && (CONFIG_ARCH_X86_64 || CONFIG_ARCH_ARM_64)
+void uk_sched_ctx_switch_release(struct ukarch_ctx *prev,
+				 struct ukarch_ctx *next, __u32 *prev_oncpu);
+#endif
+
+/*
+ * Switch from the current thread, prev, to @next, which the caller has
+ * already made current with next->oncpu set (under the CPU's run-queue
+ * lock).  prev->oncpu is cleared once the CPU is off prev's stack:
+ * uk_sched_thread_terminate() on another CPU waits for that before it
+ * frees prev.
+ */
+static inline
+void uk_sched_thread_switch_release(struct uk_thread *prev,
+				    struct uk_thread *next)
+{
+	prev->tlsp = uk_lcpu_tlsp_get();
+	uk_lcpu_tlsp_set(next->tlsp);
+	uk_lcpu_set_auxsp(next->auxsp);
+#if CONFIG_UKPLAT_SMP_SYNC && (CONFIG_ARCH_X86_64 || CONFIG_ARCH_ARM_64)
+	uk_sched_ctx_switch_release(&prev->ctx, &next->ctx, &prev->oncpu);
+#else
+	/* One CPU: nobody else looks at oncpu while this one switches */
+	prev->oncpu = 0;
+	ukarch_ctx_switch(&prev->ctx, &next->ctx);
+#endif
 }
 
 /* These should be used to instrument a scheduler implementation for

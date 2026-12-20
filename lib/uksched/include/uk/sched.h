@@ -42,6 +42,8 @@
 #include <uk/assert.h>
 #include <uk/arch/types.h>
 #include <uk/essentials.h>
+#include <uk/lcpu.h>
+#include <uk/plat/smp.h>
 #include <errno.h>
 
 #ifdef __cplusplus
@@ -49,6 +51,131 @@ extern "C" {
 #endif
 
 struct uk_sched;
+
+/*
+ * CPUs the scheduler runs threads on.  With UKPLAT_SMP_SYNC every CPU
+ * has its own run queue, guarded by its own lock; an idle CPU may steal
+ * an unpinned, off-stack runnable thread in ascending CPU lock order.
+ * Otherwise there is one CPU and the "lock" only disables interrupts.
+ */
+#if CONFIG_UKPLAT_SMP_SYNC
+#define UK_SCHED_NCPU	CONFIG_UKPLAT_CPU_MAXCOUNT
+#else
+#define UK_SCHED_NCPU	1
+#endif
+
+static inline unsigned int uk_sched_cpu_idx(void)
+{
+#if CONFIG_UKPLAT_SMP_SYNC
+	return ukplat_smp_idx();
+#else
+	return 0;
+#endif
+}
+
+#if CONFIG_UKPLAT_SMP_SYNC
+struct uk_sched_rq_lock_slot {
+	uk_smp_lock_t lock;
+} __align(64);
+extern struct uk_sched_rq_lock_slot uk_sched_rq_lock[UK_SCHED_NCPU];
+/* Guards every scheduler's thread_list; may precede one run-queue lock */
+extern uk_smp_lock_t uk_sched_list_lock;
+#endif
+
+/*
+ * Lock CPU @cpu's run queue, with interrupts off.  Lock order: a wait
+ * queue, futex or other subsystem lock, then one run-queue lock; idle
+ * work stealing takes two run-queue locks in strictly ascending CPU
+ * order with no outer subsystem lock held.  Never allocate or free
+ * under a run-queue lock.
+ */
+static inline unsigned long uk_sched_cpu_lock(unsigned int cpu __maybe_unused)
+{
+#if CONFIG_UKPLAT_SMP_SYNC
+	return uk_smp_lock(&uk_sched_rq_lock[cpu].lock);
+#else
+	return uk_lcpu_save_irqf();
+#endif
+}
+
+static inline void uk_sched_cpu_unlock(unsigned int cpu __maybe_unused,
+				       unsigned long flags)
+{
+#if CONFIG_UKPLAT_SMP_SYNC
+	uk_smp_unlock(&uk_sched_rq_lock[cpu].lock, flags);
+#else
+	uk_lcpu_restore_irqf(flags);
+#endif
+}
+
+/*
+ * Lock @t's current home CPU run queue, retrying if an idle peer stole
+ * @t onto another CPU before the lock was acquired.
+ */
+static inline unsigned long uk_sched_thread_lock(struct uk_thread *t,
+						 unsigned int *cpu_out)
+{
+#if CONFIG_UKPLAT_SMP_SYNC
+	for (;;) {
+		unsigned int cpu = __atomic_load_n(&t->cpu, __ATOMIC_ACQUIRE);
+		unsigned long flags = uk_sched_cpu_lock(cpu);
+
+		if (likely(__atomic_load_n(&t->cpu, __ATOMIC_RELAXED) == cpu)) {
+			*cpu_out = cpu;
+			return flags;
+		}
+		uk_sched_cpu_unlock(cpu, flags);
+	}
+#else
+	(void)t;
+	*cpu_out = 0;
+	return uk_sched_cpu_lock(0);
+#endif
+}
+
+/*
+ * Set, under the CPU's run-queue lock, while CPU @cpu idles away from
+ * the guest; a wake that queues a thread there then kicks it.
+ */
+extern __u8 uk_sched_cpu_parked[UK_SCHED_NCPU];
+
+/*
+ * Whether a thread just queued on @cpu (its lock held) needs
+ * ukplat_smp_kick(@cpu) once the lock is dropped.  CPU 0 polls a flag
+ * the kick sets, so it always takes one.
+ */
+static inline int uk_sched_cpu_needs_kick(unsigned int cpu __maybe_unused)
+{
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (cpu == uk_sched_cpu_idx())
+		return 0;
+	return cpu == 0 ||
+	       __atomic_load_n(&uk_sched_cpu_parked[cpu], __ATOMIC_SEQ_CST);
+#else
+	return 0;
+#endif
+}
+
+/**
+ * Let CPU @cpu take new threads (uk_sched_thread_add()): its scheduler
+ * is running.  CPU 0 takes them from the start.
+ */
+void uk_sched_cpu_ready(unsigned int cpu);
+
+/* Whether CPU @cpu takes new threads yet */
+int uk_sched_cpu_is_ready(unsigned int cpu);
+
+/* The next ready CPU in turn, for uk_sched_thread_add_cpu() */
+unsigned int uk_sched_cpu_next(void);
+
+/* Live threads placed on @cpu, idle thread excluded */
+unsigned int uk_sched_cpu_nthreads(unsigned int cpu);
+
+/* Live threads on all APs together, in one read */
+unsigned int uk_sched_ap_nthreads(void);
+#if CONFIG_UKPLAT_SMP_SYNC
+int uk_sched_reaper_start(struct uk_sched *s);
+#endif
 
 static inline struct uk_sched *uk_sched_current(void)
 {
@@ -73,6 +200,23 @@ typedef void  (*uk_sched_thread_woken_func_t)
 
 typedef const struct uk_thread * (*uk_sched_idle_thread_func_t)
 		(struct uk_sched *s, unsigned int proc_id);
+typedef unsigned int (*uk_sched_cpu_load_func_t)
+		(struct uk_sched *s, unsigned int cpu);
+typedef bool (*uk_sched_runq_empty_func_t)
+		(struct uk_sched *s, unsigned int cpu);
+typedef unsigned int (*uk_sched_assist_ap_func_t)
+		(struct uk_sched *s, unsigned int cpu);
+#if CONFIG_UKPLAT_SMP_SYNC
+typedef bool (*uk_sched_cpu_runnable_func_t)
+		(struct uk_sched *s, unsigned int cpu);
+typedef int (*uk_sched_finish_migrate_func_t)
+		(struct uk_sched *s, struct uk_thread *t,
+		 unsigned int from_cpu, unsigned int to_cpu);
+typedef int (*uk_sched_wake_place_func_t)
+		(struct uk_sched *s, struct uk_thread *t,
+		 int *kick_out, unsigned int *kick_cpu_out,
+		 unsigned int *assist_out);
+#endif
 
 typedef int   (*uk_sched_start_t)(struct uk_sched *s, struct uk_thread *main);
 
@@ -94,14 +238,23 @@ struct uk_sched {
 	uk_sched_thread_woken_func_t    thread_woken;
 	uk_sched_thread_woken_func_t    thread_woken_isr;
 	uk_sched_idle_thread_func_t     idle_thread;
+	uk_sched_cpu_load_func_t        cpu_load;
+	uk_sched_runq_empty_func_t      runq_empty;
+	uk_sched_assist_ap_func_t       assist_ap;
+#if CONFIG_UKPLAT_SMP_SYNC
+	uk_sched_cpu_runnable_func_t    cpu_runnable;
+	uk_sched_finish_migrate_func_t  finish_migrate;
+	uk_sched_wake_place_func_t      wake_place;
+#endif
 
 	uk_sched_start_t sched_start;
 
 	/* internal */
 	bool is_started;
 	struct uk_thread_list thread_list;
-	struct uk_thread_list exited_threads;
-	bool collecting; /**< in uk_sched_thread_gc() */
+	/* Per CPU: threads that ended themselves there, freed there */
+	struct uk_thread_list exited_threads[UK_SCHED_NCPU];
+	bool collecting[UK_SCHED_NCPU]; /**< in uk_sched_thread_gc() */
 	struct uk_alloc *a;       /**< default allocator for struct uk_thread */
 	struct uk_alloc *a_stack; /**< default allocator for stacks */
 	struct uk_alloc *a_auxstack; /**< default allocator for aux stacks */
@@ -136,10 +289,50 @@ static inline void uk_sched_yield(void)
 	s->yield(s);
 }
 
+static inline bool uk_sched_runq_empty_local(void)
+{
+	struct uk_sched *s = uk_sched_current();
+
+	if (!s || !s->runq_empty)
+		return true;
+	return s->runq_empty(s, uk_sched_cpu_idx());
+}
+
+#if CONFIG_UKPLAT_SMP_SYNC
+static inline bool uk_sched_cpu_has_runnable(struct uk_sched *s,
+					     unsigned int cpu)
+{
+	return !s || !s->cpu_runnable || s->cpu_runnable(s, cpu);
+}
+
+#define UK_SCHED_MIGRATE_EXEC_FLAG	0x8000U
+#define UK_SCHED_ONCPU_POST		8U
+
+void uk_sched_migrate_self(unsigned int target_cpu);
+void uk_sched_migrate_self_exec(unsigned int target_cpu);
+int uk_sched_stage_migrate(struct uk_thread *prev, unsigned int from_cpu,
+			   unsigned int to_cpu, bool reset_exec);
+void uk_sched_post_switch(__u32 *prev_oncpu);
+#else
+static inline void uk_sched_migrate_self(unsigned int target_cpu __unused) {}
+static inline void uk_sched_migrate_self_exec(unsigned int target_cpu __unused)
+{
+}
+#endif
+
+/* Places @t on CPU 0 */
 int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t);
+
+/**
+ * As uk_sched_thread_add(), on CPU @cpu rather than the next one in
+ * turn.  @cpu must be ready (uk_sched_cpu_ready()).
+ */
+int uk_sched_thread_add_cpu(struct uk_sched *s, struct uk_thread *t,
+			    unsigned int cpu);
 
 int uk_sched_thread_remove(struct uk_thread *t);
 
+/* The two below: with t's home CPU locked (uk_sched_cpu_lock()) */
 static inline void uk_sched_thread_blocked(struct uk_thread *t)
 {
 	struct uk_sched *s;
@@ -269,6 +462,9 @@ struct uk_thread *uk_sched_thread_create_fn2(struct uk_sched *s,
 				   0x0, 0x0, false, false,	\
 				   (name), NULL, NULL)
 
+/* The thread list changes on every CPU: walk it only where no other
+ * CPU runs threads (uk_sched_dumpk_threads()).
+ */
 #define uk_sched_foreach_thread(sched, itr)				\
 	UK_TAILQ_FOREACH((itr), &(sched)->thread_list, thread_list)
 #define uk_sched_foreach_thread_safe(sched, itr, tmp)			\

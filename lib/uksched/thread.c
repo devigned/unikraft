@@ -44,6 +44,9 @@
 #include <uk/assert.h>
 #include <uk/arch/tls.h>
 #include <uk/plat/memory.h>
+#if CONFIG_LIBUKALLOCSTACK
+#include <uk/allocstack.h>
+#endif
 
 #if CONFIG_LIBUKSCHED_TCB_INIT && !CONFIG_UKARCH_TLS_HAVE_TCB
 #error CONFIG_LIBUKSCHED_TCB_INIT requires that a TLS contains reserved space for a TCB
@@ -224,7 +227,7 @@ void uk_thread_set_exited(struct uk_thread *t)
 		return;
 
 	_uk_thread_call_termtab(t);
-	t->flags |= UK_THREADF_EXITED;
+	uk_thread_flags_set(t, UK_THREADF_EXITED);
 }
 
 static void _uk_thread_struct_init(struct uk_thread *t,
@@ -242,6 +245,7 @@ static void _uk_thread_struct_init(struct uk_thread *t,
 	UK_ASSERT(!is_uktls || tlsp);
 
 	memset(t, 0x0, sizeof(*t));
+	t->refs = 1;
 
 	t->ectx = ectx;
 	t->tlsp = tlsp;
@@ -250,6 +254,12 @@ static void _uk_thread_struct_init(struct uk_thread *t,
 	t->dtor = dtor;
 	t->exec_time = 0;
 	t->wait_ticket = UK_WAITQ_TICKET_INIT_VALUE;
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (ukplat_smp_idx() < 64)
+		t->cpu_seen = 1ULL << ukplat_smp_idx();
+	else
+		t->cpu_seen = ~0ULL;
+#endif
 
 	if (auxsp) {
 		t->flags |= UK_THREADF_AUXSP;
@@ -994,7 +1004,21 @@ err_out:
 	return NULL;
 }
 
+void uk_thread_get(struct uk_thread *t)
+{
+	__atomic_fetch_add(&t->refs, 1, __ATOMIC_RELAXED);
+}
+
 void uk_thread_release(struct uk_thread *t)
+{
+	UK_ASSERT(t);
+	UK_ASSERT(t != uk_thread_current());
+	UK_ASSERT(!t->sched);
+	uk_thread_set_exited(t);
+	uk_thread_put(t);
+}
+
+void uk_thread_put(struct uk_thread *t)
 {
 	struct uk_alloc *a;
 	struct uk_alloc *stack_a;
@@ -1003,12 +1027,17 @@ void uk_thread_release(struct uk_thread *t)
 	void *stack;
 	void *auxstack;
 	void *tls;
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBUKALLOCSTACK
+	__u64 seen;
+#endif
 
 	UK_ASSERT(t);
+	if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL))
+		return;
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(!t->sched); /* Thread must be disconnected from scheduler */
 
-	uk_thread_set_exited(t);
+	UK_ASSERT(uk_thread_is_exited(t));
 
 	/* Take copies of associated allocation information.
 	 * The destructor provided might free the struct before
@@ -1021,6 +1050,9 @@ void uk_thread_release(struct uk_thread *t)
 	auxstack = t->_mem.auxstack;
 	tls_a = t->_mem.uktls_a;
 	tls = t->_mem.uktls;
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBUKALLOCSTACK
+	seen = __atomic_load_n(&t->cpu_seen, __ATOMIC_SEQ_CST);
+#endif
 
 #if CONFIG_LIBUKSCHED_TCB_INIT
 	if (tls_a && tls)
@@ -1032,28 +1064,59 @@ void uk_thread_release(struct uk_thread *t)
 	/* Free memory that was allocated by us */
 	if (tls_a   && tls)
 		uk_free(tls_a,   tls);
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBUKALLOCSTACK
+	if (stack_a && stack)
+		uk_allocstack_free_cpumask(stack_a, stack, seen);
+	if (auxstack_a && auxstack)
+		uk_allocstack_free_cpumask(auxstack_a, auxstack, seen);
+#else
 	if (stack_a && stack)
 		uk_free(stack_a, stack);
 	if (auxstack_a && auxstack)
 		uk_free(auxstack_a, auxstack);
+#endif
 	if (a)
 		uk_free(a, t);
 }
 
 void uk_thread_block_until(struct uk_thread *thread, __snsec until)
 {
+	unsigned int cpu;
 	unsigned long flags;
 
 	UK_ASSERT(thread);
 
-	flags = uk_lcpu_save_irqf();
+	flags = uk_sched_thread_lock(thread, &cpu);
 	thread->wakeup_time = until;
 	if (uk_thread_is_runnable(thread)) {
 		uk_thread_set_blocked(thread);
 		if (thread->sched)
 			uk_sched_thread_blocked(thread);
 	}
-	uk_lcpu_restore_irqf(flags);
+	uk_sched_cpu_unlock(cpu, flags);
+}
+
+int uk_thread_block_interruptible_until(struct uk_thread *thread,
+					__snsec until)
+{
+	unsigned int cpu;
+	unsigned long flags;
+
+	UK_ASSERT(thread);
+
+	flags = uk_sched_thread_lock(thread, &cpu);
+	if (unlikely(uk_thread_is_interrupted(thread))) {
+		uk_sched_cpu_unlock(cpu, flags);
+		return -EINTR;
+	}
+	thread->wakeup_time = until;
+	if (uk_thread_is_runnable(thread)) {
+		uk_thread_set_blocked(thread);
+		if (thread->sched)
+			uk_sched_thread_blocked(thread);
+	}
+	uk_sched_cpu_unlock(cpu, flags);
+	return 0;
 }
 
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec)
@@ -1072,16 +1135,57 @@ void uk_thread_block(struct uk_thread *thread)
 	uk_thread_block_until(thread, (__nsec) 0);
 }
 
-void uk_thread_wake(struct uk_thread *thread)
+int uk_thread_wake_count(struct uk_thread *thread)
 {
+	unsigned int cpu, assist = 0;
 	unsigned long flags;
+	int kick = 0, woke = 0;
 
-	flags = uk_lcpu_save_irqf();
-	if (!uk_thread_is_runnable(thread)) {
+	UK_ASSERT(thread);
+
+#if CONFIG_UKPLAT_SMP_SYNC
+	{
+		struct uk_sched *s = __atomic_load_n(&thread->sched,
+						     __ATOMIC_ACQUIRE);
+
+		if (s && s->wake_place) {
+			unsigned int placed_cpu = 0;
+			int rc = s->wake_place(s, thread, &kick, &placed_cpu,
+					       &assist);
+
+			if (rc >= 0) {
+				if (kick)
+					ukplat_smp_kick(placed_cpu);
+				if (assist &&
+				    (!kick || assist - 1 != placed_cpu))
+					ukplat_smp_kick(assist - 1);
+				return rc;
+			}
+		}
+	}
+#endif
+	flags = uk_sched_thread_lock(thread, &cpu);
+	if (!uk_thread_is_runnable(thread) && !uk_thread_is_stopped(thread)) {
 		uk_thread_set_runnable(thread);
-		if (thread->sched)
+		if (thread->sched) {
 			uk_sched_thread_woken(thread);
+			woke = 1;
+			kick = uk_sched_cpu_needs_kick(cpu);
+			if (thread->sched->assist_ap)
+				assist = thread->sched->assist_ap(thread->sched,
+								  cpu);
+		}
 	}
 	thread->wakeup_time = 0LL;
-	uk_lcpu_restore_irqf(flags);
+	uk_sched_cpu_unlock(cpu, flags);
+	if (kick)
+		ukplat_smp_kick(cpu);
+	if (assist && (!kick || assist - 1 != cpu))
+		ukplat_smp_kick(assist - 1);
+	return woke;
+}
+
+void uk_thread_wake(struct uk_thread *thread)
+{
+	(void)uk_thread_wake_count(thread);
 }
