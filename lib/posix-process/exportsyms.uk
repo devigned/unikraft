@@ -35,6 +35,17 @@ waitpid
 waitid
 uk_sys_getpid
 uk_process_mmap_owner
+uk_process_mmap_owner_cpumask
+uk_process_mmap_owner_is_sole
+uk_process_mmap_owner_note_local_tlb
+uk_process_mmap_cache_try_put
+uk_process_mmap_cache_try_get
+uk_process_mmap_evict_range_locked
+uk_process_mmap_reclaim_caches
+uk_process_note_thread_cpu
+uk_process_switch_prep_cpu
+uk_process_post_switch_cpu
+uk_process_reset_thread_cpumask
 getpid
 uk_sys_getppid
 getppid

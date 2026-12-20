@@ -61,6 +61,101 @@ static void vmem_vma_destroy(struct uk_vma *vma);
 static void vmem_vma_unlink_and_free(struct uk_vma *vma);
 static struct uk_vma *vmem_vma_find(struct uk_vas *vas, __vaddr_t vaddr,
 				    __sz len);
+static unsigned long (*vmem_reclaim_locked)(struct uk_vas *vas);
+static void (*vmem_evict_locked)(struct uk_vas *vas, __vaddr_t vaddr, __sz len);
+
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__) && \
+    defined(CONFIG_LIBUKPAGING)
+#define VAS_QUARANTINE_MAX_VMAS		64U
+#define VAS_QUARANTINE_MAX_PAGES	8192UL
+
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+extern int uk_process_mmap_owner_is_sole(const void *owner);
+extern void uk_process_mmap_owner_note_local_tlb(const void *owner);
+
+static inline int vmem_owner_is_sole(const void *owner)
+{
+	return uk_process_mmap_owner_is_sole(owner);
+}
+
+static inline void vmem_owner_note_local_tlb(const void *owner)
+{
+	uk_process_mmap_owner_note_local_tlb(owner);
+}
+#else
+static inline int vmem_owner_is_sole(const void *owner __unused)
+{
+	return 0;
+}
+
+static inline void vmem_owner_note_local_tlb(const void *owner __unused)
+{
+}
+#endif
+
+static void vmem_quarantine_piggyback_locked(struct uk_vas *vas);
+static unsigned long vmem_quarantine_drain_all_locked(struct uk_vas *vas);
+
+static void vmem_quarantine_evict_range_locked(struct uk_vas *vas,
+					       __vaddr_t vaddr, __sz len)
+{
+	struct uk_vma *qv;
+	__vaddr_t qend;
+
+	if (!vas || len == 0)
+		return;
+	vmem_quarantine_piggyback_locked(vas);
+	if (vas->quarantine_count == 0)
+		return;
+	qend = vaddr + len;
+	qv = vmem_vma_find(vas, vaddr, len);
+	while (qv && qv->start < qend) {
+		if (qv->end > vaddr && (qv->flags & UK_VMA_FLAG_QUARANTINE)) {
+			(void)vmem_quarantine_drain_all_locked(vas);
+			break;
+		}
+		if (qv->vma_list.next == &vas->vma_list)
+			break;
+		qv = uk_list_next_entry(qv, vma_list);
+	}
+}
+#else
+static inline void
+vmem_quarantine_piggyback_locked(struct uk_vas *vas __unused)
+{
+}
+
+static inline unsigned long
+vmem_quarantine_drain_all_locked(struct uk_vas *vas __unused)
+{
+	return 0;
+}
+
+static inline void
+vmem_quarantine_evict_range_locked(struct uk_vas *vas __unused,
+				   __vaddr_t vaddr __unused,
+				   __sz len __unused)
+{
+}
+#endif
+
+static inline void vmem_evict_zombies_locked(struct uk_vas *vas,
+					     __vaddr_t vaddr, __sz len)
+{
+	void (*evict)(struct uk_vas *, __vaddr_t, __sz) =
+		__atomic_load_n(&vmem_evict_locked, __ATOMIC_ACQUIRE);
+
+	if (!vas || len == 0)
+		return;
+	if (unlikely(vaddr > __VADDR_MAX - len))
+		len = __VADDR_MAX - vaddr;
+	if (len == 0)
+		return;
+	vmem_quarantine_evict_range_locked(vas, vaddr, len);
+	if (evict)
+		evict(vas, vaddr, len);
+}
+
 UK_RB_HEAD(uk_vma_tree, uk_vma);
 UK_CTASSERT(__offsetof(struct uk_vma_tree, rbh_root) == 0);
 
@@ -116,6 +211,15 @@ static void vmem_vma_tree_link_after(struct uk_vas *vas,
 
 	uk_list_add(&vma->vma_list,
 		    prev_vma ? &prev_vma->vma_list : &vas->vma_list);
+	if (vma->owner) {
+		struct uk_vma_owner *oh =
+			(struct uk_vma_owner *)DECONST(void *, vma->owner);
+
+		uk_list_add_tail(&vma->owner_list, &oh->vmas);
+	} else {
+		UK_INIT_LIST_HEAD(&vma->owner_list);
+	}
+
 	if (vma->vma_list.next != &vas->vma_list) {
 		next = uk_list_next_entry(vma, vma_list);
 		UK_RB_UPDATE_AUGMENT(next, rb_entry);
@@ -135,6 +239,8 @@ static void vmem_vma_tree_unlink(struct uk_vas *vas, struct uk_vma *vma)
 
 	UK_RB_REMOVE(uk_vma_tree, vmem_tree(vas), vma);
 	uk_list_del_init(&vma->vma_list);
+	if (!uk_list_empty(&vma->owner_list))
+		uk_list_del_init(&vma->owner_list);
 	if (next)
 		UK_RB_UPDATE_AUGMENT(next, rb_entry);
 }
@@ -175,8 +281,15 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 #endif /* CONFIG_LIBUKPAGING */
 
 	vas->flags = 0;
+	vas->zombie_reap_pending = 0;
 
 	UK_INIT_LIST_HEAD(&vas->vma_list);
+	UK_INIT_LIST_HEAD(&vas->zombie_reap);
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+	UK_INIT_LIST_HEAD(&vas->quarantine_vmas);
+	vas->quarantine_count = 0;
+	vas->quarantine_pages = 0;
+#endif
 	vas->vma_tree_root = __NULL;
 
 	return 0;
@@ -195,22 +308,46 @@ void uk_vas_destroy(struct uk_vas *vas)
 
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
 	UK_LIST_HEAD(reap);
+	UK_LIST_HEAD(zreap);
 
 	vmem_lock(vas);
+	(void)vmem_quarantine_drain_all_locked(vas);
+	{
+		unsigned long (*reclaim)(struct uk_vas *) =
+			__atomic_load_n(&vmem_reclaim_locked, __ATOMIC_ACQUIRE);
+
+		if (reclaim)
+			(void)reclaim(vas);
+	}
 	vas->vma_tree_root = __NULL;
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
 		uk_list_del(&vma->vma_list);
+		if (!uk_list_empty(&vma->owner_list))
+			uk_list_del_init(&vma->owner_list);
 		uk_list_add_tail(&vma->vma_list, &reap);
 	}
+	uk_list_for_each_entry_safe(vma, next, &vas->zombie_reap, vma_list) {
+		uk_list_del(&vma->vma_list);
+		uk_list_add_tail(&vma->vma_list, &zreap);
+	}
+	__atomic_store_n(&vas->zombie_reap_pending, 0U, __ATOMIC_RELEASE);
 	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
 	vmem_vma_destroy_list(&reap);
+	vmem_vma_destroy_list(&zreap);
 #else
 	vas->vma_tree_root = __NULL;
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
 		vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
+		if (!uk_list_empty(&vma->owner_list))
+			uk_list_del_init(&vma->owner_list);
 		uk_list_del_init(&vma->vma_list);
 		vmem_vma_destroy(vma);
 	}
+	uk_list_for_each_entry_safe(vma, next, &vas->zombie_reap, vma_list) {
+		uk_list_del_init(&vma->vma_list);
+		vmem_vma_destroy(vma);
+	}
+	__atomic_store_n(&vas->zombie_reap_pending, 0U, __ATOMIC_RELEASE);
 #endif
 
 	UK_ASSERT(uk_list_empty(&vas->vma_list));
@@ -263,26 +400,231 @@ static struct uk_vma *vmem_vma_find(struct uk_vas *vas, __vaddr_t vaddr,
 	return __NULL;
 }
 
+void uk_vmem_set_reclaim_locked(unsigned long (*fn)(struct uk_vas *vas))
+{
+	__atomic_store_n(&vmem_reclaim_locked, fn, __ATOMIC_RELEASE);
+}
+
+void uk_vmem_set_evict_locked(void (*fn)(struct uk_vas *vas, __vaddr_t vaddr,
+					 __sz len))
+{
+	__atomic_store_n(&vmem_evict_locked, fn, __ATOMIC_RELEASE);
+}
+
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr)
 {
 	const struct uk_vma *vma;
 
 	vmem_lock(vas);
 	vma = vmem_vma_find(vas, vaddr, 0);
+	if (vma && (vma->flags & UK_VMA_FLAG_DEAD))
+		vma = __NULL;
 	vmem_unlock(vas);
 	return vma;
+}
+
+struct uk_vma *uk_vma_find_mut_locked(struct uk_vas *vas, __vaddr_t vaddr,
+				      __sz len)
+{
+	return vmem_vma_find(vas, vaddr, len);
+}
+
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+static inline int vmem_is_locked(const struct uk_vas *vas)
+{
+	return __atomic_load_n(&vas->pt->sync.owner, __ATOMIC_RELAXED) ==
+	       ukplat_smp_idx() + 1;
+}
+#else
+static inline int vmem_is_locked(const struct uk_vas *vas __unused)
+{
+	return 0;
+}
+#endif
+
+void uk_vma_drop_zombie_locked(struct uk_vas *vas, struct uk_vma *vma)
+{
+	UK_ASSERT(vas && vma && vma->vas == vas);
+	UK_ASSERT(vma->flags & UK_VMA_FLAG_DEAD);
+	vmem_vma_tree_unlink(vas, vma);
+	vma->owner = __NULL;
+	uk_list_add_tail(&vma->vma_list, &vas->zombie_reap);
+	__atomic_store_n(&vas->zombie_reap_pending, 1U, __ATOMIC_RELEASE);
+}
+
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__) && \
+    defined(CONFIG_LIBUKPAGING)
+static void vmem_quarantine_piggyback_locked(struct uk_vas *vas)
+{
+	struct uk_vma *vma, *next;
+	__u64 done_seq;
+
+	if (!vas || !vas->pt || vas->quarantine_count == 0)
+		return;
+	done_seq = uk_paging_pt_full_flush_seq(vas->pt);
+	uk_list_for_each_entry_safe(vma, next, &vas->quarantine_vmas,
+				    owner_list) {
+		if (vma->quarantine_seq > done_seq)
+			break;
+		UK_ASSERT(vas->quarantine_count > 0);
+		vas->quarantine_count--;
+		uk_vma_drop_zombie_locked(vas, vma);
+	}
+	if (vas->quarantine_count == 0)
+		vas->quarantine_pages = 0;
+}
+
+static unsigned long vmem_quarantine_drain_all_locked(struct uk_vas *vas)
+{
+	unsigned long freed = 0;
+
+	if (!vas || !vas->pt)
+		return 0;
+	vmem_quarantine_piggyback_locked(vas);
+	if (vas->quarantine_count == 0)
+		return 0;
+	freed = uk_paging_pt_qdrain_locked(vas->pt);
+	vmem_quarantine_piggyback_locked(vas);
+	UK_ASSERT(vas->quarantine_count == 0 && vas->quarantine_pages == 0);
+	return freed;
+}
+
+int uk_vma_quarantine_zombie_locked(struct uk_vas *vas, struct uk_vma *vma,
+				    const __paddr_t *frames,
+				    unsigned int npages,
+				    unsigned int present_pages)
+{
+	unsigned int i;
+
+	if (!vas || !vas->pt || !vma || ukplat_smp_count() <= 1 ||
+	    vas->pt != uk_paging_pt_get_active() ||
+	    !vma->ops->can_quarantine ||
+	    !(vma->flags & UK_VMA_FLAG_ZOMBIE) ||
+	    present_pages > VAS_QUARANTINE_MAX_PAGES)
+		return 0;
+
+	vmem_quarantine_piggyback_locked(vas);
+	if (present_pages == 0) {
+		uk_vma_drop_zombie_locked(vas, vma);
+		return 1;
+	}
+	if (vas->quarantine_count >= VAS_QUARANTINE_MAX_VMAS ||
+	    vas->quarantine_pages + present_pages > VAS_QUARANTINE_MAX_PAGES)
+		(void)vmem_quarantine_drain_all_locked(vas);
+
+	for (i = 0; i < npages; i++)
+		if (frames[i] != UK_PAGING_PADDR_INV)
+			uk_paging_pt_qfree_frames(vas->pt, frames[i], 1);
+
+	if (!uk_list_empty(&vma->owner_list))
+		uk_list_del_init(&vma->owner_list);
+	vma->owner = __NULL;
+	vma->flags = (vma->flags & ~UK_VMA_FLAG_ZOMBIE) |
+		     UK_VMA_FLAG_QUARANTINE;
+	vma->quarantine_seq = uk_paging_pt_full_flush_seq(vas->pt) + 1;
+	uk_list_add_tail(&vma->owner_list, &vas->quarantine_vmas);
+	vas->quarantine_count++;
+	vas->quarantine_pages += present_pages;
+	return 1;
+}
+
+static int vmem_try_quarantine_vma_locked(struct uk_vas *vas,
+					  struct uk_vma *vma,
+					  int owner_exiting)
+{
+	unsigned long max_vma_pages, q_pages, q_leaves = 0;
+	const void *orig_owner;
+
+	if (!vas || !vas->pt || !vma || ukplat_smp_count() <= 1 ||
+	    vas->pt != uk_paging_pt_get_active() ||
+	    !vma->ops->can_quarantine ||
+	    (vma->flags & (UK_VMA_FLAG_SHARED | UK_VMA_FLAG_DEAD)) ||
+	    vma->owner == __NULL)
+		return 0;
+
+	max_vma_pages = uk_vma_len(vma) >> UK_PAGING_PAGE_SHIFT;
+	if (max_vma_pages == 0 || max_vma_pages > VAS_QUARANTINE_MAX_PAGES)
+		return 0;
+	if (!owner_exiting && !vmem_owner_is_sole(vma->owner))
+		return 0;
+
+	vmem_quarantine_piggyback_locked(vas);
+	if (vas->quarantine_count >= VAS_QUARANTINE_MAX_VMAS ||
+	    vas->quarantine_pages + max_vma_pages > VAS_QUARANTINE_MAX_PAGES)
+		(void)vmem_quarantine_drain_all_locked(vas);
+
+	orig_owner = vma->owner;
+	uk_paging_pt_begin_quarantine_unmap(vas->pt);
+	vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
+	q_pages = uk_paging_pt_end_quarantine_unmap(vas->pt, &q_leaves);
+
+	if (q_leaves == 0) {
+		vma->flags |= UK_VMA_FLAG_QUARANTINE;
+		uk_vma_drop_zombie_locked(vas, vma);
+		return 1;
+	}
+	if (!owner_exiting)
+		vmem_owner_note_local_tlb(orig_owner);
+
+	if (!uk_list_empty(&vma->owner_list))
+		uk_list_del_init(&vma->owner_list);
+	vma->owner = __NULL;
+	vma->flags |= UK_VMA_FLAG_QUARANTINE;
+	vma->quarantine_seq = uk_paging_pt_full_flush_seq(vas->pt) + 1;
+	uk_list_add_tail(&vma->owner_list, &vas->quarantine_vmas);
+	vas->quarantine_count++;
+	vas->quarantine_pages += q_pages;
+	return 1;
+}
+#else
+#ifdef CONFIG_LIBUKPAGING
+int uk_vma_quarantine_zombie_locked(struct uk_vas *vas __unused,
+				    struct uk_vma *vma __unused,
+				    const __paddr_t *frames __unused,
+				    unsigned int npages __unused,
+				    unsigned int present_pages __unused)
+{
+	return 0;
+}
+#endif
+#endif
+
+void uk_vmem_evict_dead_locked(struct uk_vas *vas, __vaddr_t vaddr, __sz len)
+{
+	vmem_evict_zombies_locked(vas, vaddr, len);
+}
+
+unsigned long uk_vmem_drain_quarantine_locked(struct uk_vas *vas)
+{
+	return vmem_quarantine_drain_all_locked(vas);
 }
 
 #ifdef CONFIG_LIBUKPAGING
 static unsigned long vmem_reclaim_all_locked(struct uk_vas *vas)
 {
+	unsigned long (*reclaim)(struct uk_vas *) =
+		__atomic_load_n(&vmem_reclaim_locked, __ATOMIC_ACQUIRE);
+	__sz before;
 	unsigned long freed;
 
 	if (!vas || !vas->pt)
 		return 0;
-	freed = uk_paging_pt_reclaim_empty(vas->pt, 64);
-	if (freed > 0)
-		uk_paging_pt_flush(vas->pt);
+	before = vas->pt->fa ?
+		__atomic_load_n(&vas->pt->fa->free_memory, __ATOMIC_RELAXED) :
+		0;
+	freed = vmem_quarantine_drain_all_locked(vas);
+	if (reclaim)
+		freed += reclaim(vas);
+	freed += uk_paging_pt_reclaim_empty(vas->pt, 64);
+	uk_paging_pt_flush(vas->pt);
+	if (freed == 0 && vas->pt->fa) {
+		__sz after = __atomic_load_n(&vas->pt->fa->free_memory,
+					     __ATOMIC_RELAXED);
+
+		if (after > before)
+			freed = (unsigned long)((after - before) >>
+						UK_PAGING_PAGE_SHIFT);
+	}
 	return freed;
 }
 #else
@@ -293,6 +635,28 @@ vmem_reclaim_all_locked(struct uk_vas *vas __unused)
 }
 #endif /* CONFIG_LIBUKPAGING */
 
+void uk_vma_reap_zombies(struct uk_vas *vas)
+{
+	UK_LIST_HEAD(reap);
+	struct uk_vma *vma, *next;
+
+	if (!vas ||
+	    !__atomic_load_n(&vas->zombie_reap_pending, __ATOMIC_ACQUIRE) ||
+	    vmem_is_locked(vas) || uk_lcpu_irqs_disabled())
+		return;
+
+	vmem_lock(vas);
+	uk_list_for_each_entry_safe(vma, next, &vas->zombie_reap, vma_list) {
+		uk_list_del(&vma->vma_list);
+		uk_list_add_tail(&vma->vma_list, &reap);
+	}
+	__atomic_store_n(&vas->zombie_reap_pending, 0U, __ATOMIC_RELEASE);
+	vmem_unlock(vas);
+
+	uk_list_for_each_entry_safe(vma, next, &reap, vma_list)
+		vmem_vma_destroy(vma);
+}
+
 void uk_vas_lock(struct uk_vas *vas)
 {
 	vmem_lock(vas);
@@ -301,6 +665,49 @@ void uk_vas_lock(struct uk_vas *vas)
 void uk_vas_unlock(struct uk_vas *vas)
 {
 	vmem_unlock(vas);
+}
+
+static int vmem_check_owner_locked(struct uk_vas *vas, __vaddr_t vaddr,
+				   __sz len, const void *owner)
+{
+	struct uk_vma *vma;
+	__vaddr_t vend;
+
+	UK_ASSERT(vas);
+	if (!owner || len == 0)
+		return 0;
+	if (unlikely(vaddr > __VADDR_MAX - len))
+		return -EINVAL;
+	vmem_evict_zombies_locked(vas, vaddr, len);
+	vend = vaddr + len;
+
+	vma = vmem_vma_find(vas, vaddr, len);
+	while (vma && vma->start < vend) {
+		if (vma->end > vaddr && !(vma->flags & UK_VMA_FLAG_DEAD) &&
+		    vma->owner != owner)
+			return -EPERM;
+		if (vma->vma_list.next == &vas->vma_list)
+			break;
+		vma = uk_list_next_entry(vma, vma_list);
+	}
+
+	return 0;
+}
+
+int uk_vma_check_owner(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
+		       const void *owner)
+{
+	int rc;
+
+	if (!owner || len == 0)
+		return 0;
+	if (unlikely(vaddr > __VADDR_MAX - len))
+		return -EINVAL;
+
+	vmem_lock(vas);
+	rc = vmem_check_owner_locked(vas, vaddr, len, owner);
+	vmem_unlock(vas);
+	return rc;
 }
 
 static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
@@ -438,7 +845,11 @@ static inline int vmem_vma_can_merge(struct uk_vma *vma, struct uk_vma *next)
 	UK_ASSERT(next);
 	UK_ASSERT(vma->vas == next->vas);
 
+	if ((vma->flags | next->flags) & UK_VMA_FLAG_DEAD)
+		return 0;
+
 	return ((vma->end == next->start) &&
+		!((vma->flags | next->flags) & UK_VMA_FLAG_DEAD) &&
 		(vma->ops == next->ops) &&
 		(vma->attr == next->attr) &&
 		(vma->flags == next->flags) &&
@@ -508,8 +919,10 @@ int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
 	UK_ASSERT(!ops->new && !ops->destroy);
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, 1);
 	vma = vmem_vma_find(vas, vaddr, 0);
-	if (unlikely(!vma || vma->start != vaddr))
+	if (unlikely(!vma || vma->start != vaddr ||
+		     (vma->flags & UK_VMA_FLAG_DEAD)))
 		rc = -ENOENT;
 	else {
 		/* Neither type keeps state of its own in the VMA */
@@ -519,10 +932,16 @@ int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
 		vmem_vma_try_merge(vma);
 	}
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return rc;
 }
 
 #ifdef CONFIG_LIBUKPAGING
+static inline const void *vmem_vma_sync_owner(const struct uk_vma *vma)
+{
+	return (vma->flags & UK_VMA_FLAG_SHARED) ? __NULL : vma->owner;
+}
+
 static inline int vmem_vma_allow_thp(const struct uk_vma *vma)
 {
 #ifdef UK_PAGING_PAGE_LARGE_LEVEL
@@ -573,7 +992,11 @@ static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 
 #ifdef CONFIG_LIBUKPAGING
 	if (vma->page_lvl < 0 && vma->vas && vma->vas->pt) {
+		const void *prev = uk_paging_pt_scope_owner(
+			vma->vas->pt, vmem_vma_sync_owner(vma));
+
 		rc = uk_paging_page_split(vma->vas->pt, vaddr);
+		(void)uk_paging_pt_scope_owner(vma->vas->pt, prev);
 		if (unlikely(rc))
 			return rc;
 	}
@@ -592,6 +1015,7 @@ static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 	UK_ASSERT(v);
 
 	UK_INIT_LIST_HEAD(&v->vma_list);
+	UK_INIT_LIST_HEAD(&v->owner_list);
 	v->start	= vaddr;
 	v->end		= vma->end;
 	v->vas		= vma->vas;
@@ -707,7 +1131,17 @@ static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 						     UK_PAGING_PAGE_LEVEL)));
 	UK_ASSERT(len > 0);
 
+#ifdef CONFIG_LIBUKPAGING
+	{
+		const void *prev = uk_paging_pt_scope_owner(
+			vma->vas->pt, vmem_vma_sync_owner(vma));
+
+		rc = VMA_UNMAP(vma, vaddr, len);
+		(void)uk_paging_pt_scope_owner(vma->vas->pt, prev);
+	}
+#else
 	rc = VMA_UNMAP(vma, vaddr, len);
+#endif
 	if (unlikely(rc)) {
 		/* We consider a failure to unmap an address range as fatal
 		 * to simplify error handling.
@@ -764,8 +1198,16 @@ static void vmem_vma_unmap_detached_unlock(struct uk_vas *vas,
 		}
 		vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
 	}
-	if (pt_locked)
+	if (pt_locked) {
+#if defined(__x86_64__)
+		if (vas->quarantine_count > 0 &&
+		    uk_paging_pt_will_full_flush(vas->pt)) {
+			uk_paging_pt_flush(vas->pt);
+			vmem_quarantine_piggyback_locked(vas);
+		}
+#endif
 		uk_paging_pt_unlock(vas->pt);
+	}
 }
 
 static void vmem_vma_destroy_list(struct uk_list_head *list)
@@ -818,6 +1260,7 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		return 0;
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, len);
 	if (vas->pt && vas->pt->fa &&
 	    __atomic_load_n(&vas->pt->fa->free_memory, __ATOMIC_RELAXED) <
 		    (8UL << UK_PAGING_PAGE_SHIFT))
@@ -829,20 +1272,83 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 					 &vma_start, &vma_end, strict);
 	if (unlikely(rc)) {
 		vmem_unlock(vas);
+		uk_vma_reap_zombies(vas);
 		return (rc == -ENOENT && !strict) ? 0 : rc;
 	}
+#if defined(__x86_64__)
+	{
+		struct uk_vma *cur = vma_start, *next;
+
+		for (;;) {
+			next = (cur == vma_end) ? __NULL :
+				uk_list_next_entry(cur, vma_list);
+			if (!vmem_try_quarantine_vma_locked(vas, cur, 0)) {
+				vmem_vma_tree_unlink(vas, cur);
+				uk_list_add_tail(&cur->vma_list, &reap);
+			}
+			if (cur == vma_end)
+				break;
+			cur = next;
+		}
+	}
+	if (uk_list_empty(&reap)) {
+		if (vas->quarantine_count > 0 &&
+		    uk_paging_pt_will_full_flush(vas->pt)) {
+			uk_paging_pt_flush(vas->pt);
+			vmem_quarantine_piggyback_locked(vas);
+		}
+		vmem_unlock(vas);
+		uk_vma_reap_zombies(vas);
+		return 0;
+	}
+#else
 	vmem_vma_detach_range(vas, vma_start, vma_end, &reap);
+#endif
 	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
 	vmem_vma_destroy_list(&reap);
+	uk_vma_reap_zombies(vas);
 	return 0;
 #else
 	int rc;
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_do_unmap(vas, vaddr, len, flags);
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return rc;
 #endif
+}
+
+int uk_vma_unmap_stack(struct uk_vas *vas, __vaddr_t sp_base, __u64 cpumask)
+{
+	struct uk_vma *vma;
+
+	UK_ASSERT(vas);
+	vmem_lock(vas);
+	vma = vmem_vma_find(vas, sp_base, 0);
+	if (unlikely(!vma || (vma->flags & UK_VMA_FLAG_DEAD))) {
+		vmem_unlock(vas);
+		return -ENOENT;
+	}
+	vmem_vma_tree_unlink(vas, vma);
+#ifdef CONFIG_LIBUKPAGING
+	{
+		__u64 prev_mask = uk_paging_pt_scope_cpumask(vas->pt, cpumask);
+		int rc = VMA_UNMAP(vma, vma->start, uk_vma_len(vma));
+
+		(void)uk_paging_pt_scope_cpumask(vas->pt, prev_mask);
+		if (unlikely(rc))
+			UK_CRASH("Failed to unmap stack VMA 0x%" __PRIvaddr
+				 ": %d", vma->start, rc);
+	}
+#else
+	(void)cpumask;
+	vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
+#endif
+	vmem_unlock(vas);
+	vmem_vma_destroy(vma);
+	return 0;
 }
 
 static __vaddr_t vma_rb_find_gap(struct uk_vas *vas, struct uk_vma *n,
@@ -1073,6 +1579,7 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	}
 
 	va = *vaddr;
+	vmem_quarantine_piggyback_locked(vas);
 	if (va == UK_PAGING_VADDR_ANY) {
 		/* Select the first virtual address range starting at the
 		 * mapping base that can accommodate the requested VMA.
@@ -1097,6 +1604,13 @@ static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 		}
 #endif
 		va = vmem_first_fit(vas, base, va_align, len);
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+		if (unlikely(va == UK_PAGING_VADDR_INV) &&
+		    vas->quarantine_count > 0) {
+			(void)vmem_quarantine_drain_all_locked(vas);
+			va = vmem_first_fit(vas, base, va_align, len);
+		}
+#endif
 		if (unlikely(va == UK_PAGING_VADDR_INV))
 			return -ENOMEM;
 #ifdef CONFIG_UKPLAT_SMP_SYNC
@@ -1110,6 +1624,8 @@ found_va:
 		if (unlikely(va > __VADDR_MAX - len))
 			return -ENOMEM;
 
+		vmem_evict_zombies_locked(vas, va, len);
+
 		/* The caller specified an exact address to map to. We only
 		 * allow this if the mapping does not collide with other
 		 * mappings. However, we enforce the new mapping if the replace
@@ -1118,6 +1634,10 @@ found_va:
 		if ((vma_start = vmem_vma_find(vas, va, len))) {
 			if (unlikely(!(flags & UK_VMA_MAP_REPLACE)))
 				return -EEXIST;
+
+			rc = vmem_check_owner_locked(vas, va, len, owner);
+			if (unlikely(rc))
+				return rc;
 
 #ifdef CONFIG_LIBUKPAGING
 			if (vas->pt && vas->pt->fa &&
@@ -1200,6 +1720,7 @@ found_va:
 	extf = flags & (UK_VMA_MAP_EXTF_MASK << UK_VMA_MAP_EXTF_SHIFT);
 
 	UK_INIT_LIST_HEAD(&vma->vma_list);
+	UK_INIT_LIST_HEAD(&vma->owner_list);
 	vma->start	= va;
 	vma->end	= va + len;
 	vma->vas	= vas;
@@ -1294,6 +1815,7 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	rc = vmem_do_map_owned(vas, vaddr, len, attr, flags, name, ops, args,
 			       owner);
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return rc;
 }
 
@@ -1305,31 +1827,69 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 				args, __NULL);
 }
 
-void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
+void uk_vma_unmap_owner_locked_unlock(struct uk_vas *vas, const void *owner,
+				      int owner_exiting)
 {
+	struct uk_vma_owner *oh;
 	struct uk_vma *vma, *next;
 	UK_LIST_HEAD(owned);
 
 	UK_ASSERT(vas && owner);
-	vmem_lock(vas);
-	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
-		if (vma->owner != owner)
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+	UK_ASSERT(vas->pt->sync.owner == ukplat_smp_idx() + 1);
+	UK_ASSERT(vas->pt->sync.depth == 1);
+#endif
+	oh = (struct uk_vma_owner *)DECONST(void *, owner);
+
+	vmem_quarantine_piggyback_locked(vas);
+	/* Unlink owned VMAs in O(V_proc) directly via oh->vmas instead of
+	 * scanning the entire VAS.
+	 */
+	uk_list_for_each_entry_safe(vma, next, &oh->vmas, owner_list) {
+		UK_ASSERT(vma->owner == owner);
+		if (vma->vas != vas)
 			continue;
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__) && \
+    defined(CONFIG_LIBUKPAGING)
+		if (vmem_try_quarantine_vma_locked(vas, vma, owner_exiting))
+			continue;
+#endif
+		(void)owner_exiting;
 		vmem_vma_tree_unlink(vas, vma);
 		uk_list_add_tail(&vma->vma_list, &owned);
 	}
-#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+
 	if (uk_list_empty(&owned)) {
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__) && \
+    defined(CONFIG_LIBUKPAGING)
+		if (vas->quarantine_count > 0 &&
+		    uk_paging_pt_will_full_flush(vas->pt)) {
+			uk_paging_pt_flush(vas->pt);
+			vmem_quarantine_piggyback_locked(vas);
+		}
+#endif
 		vmem_unlock(vas);
+		uk_vma_reap_zombies(vas);
 		return;
 	}
+
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
 	vmem_vma_unmap_detached_unlock(vas, &owned, 1);
 	vmem_vma_destroy_list(&owned);
+	uk_vma_reap_zombies(vas);
 #else
 	uk_list_for_each_entry_safe(vma, next, &owned, vma_list)
 		vmem_vma_unmap_and_free(vma);
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 #endif
+}
+
+void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
+{
+	UK_ASSERT(vas && owner);
+	vmem_lock(vas);
+	uk_vma_unmap_owner_locked_unlock(vas, owner, 0);
 }
 
 int uk_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
@@ -1352,7 +1912,38 @@ static int vmem_vma_set_attr(struct uk_vma *vma, unsigned long attr)
 	if (!vma->ops->set_attr)
 		return 0;
 
+#ifdef CONFIG_LIBUKPAGING
+	{
+		const void *prev = uk_paging_pt_scope_owner(
+			vma->vas->pt, vmem_vma_sync_owner(vma));
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+		int local_attr = ukplat_smp_count() > 1 &&
+				 vma->vas->pt == uk_paging_pt_get_active() &&
+				 !(vma->flags & (UK_VMA_FLAG_SHARED |
+						 UK_VMA_FLAG_DEAD)) &&
+				 vma->owner != __NULL &&
+				 (vma->ops->set_attr == uk_vma_op_set_attr ||
+				  (vma->ops->can_quarantine &&
+				   !(attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))) &&
+				 vmem_owner_is_sole(vma->owner);
+		unsigned long changed = 0;
+
+		if (local_attr)
+			uk_paging_pt_begin_local_set_attr(vma->vas->pt);
+		rc = VMA_SETATTR(vma, attr);
+		if (local_attr) {
+			changed = uk_paging_pt_end_local_set_attr(vma->vas->pt);
+			if (changed > 0)
+				vmem_owner_note_local_tlb(vma->owner);
+		}
+#else
+		rc = VMA_SETATTR(vma, attr);
+#endif
+		(void)uk_paging_pt_scope_owner(vma->vas->pt, prev);
+	}
+#else
 	rc = VMA_SETATTR(vma, attr);
+#endif
 	if (unlikely(rc))
 		return rc;
 
@@ -1418,10 +2009,12 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	int rc;
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_do_set_attr(vas, vaddr, len, attr, flags);
 	if (unlikely(rc == -ENOMEM) && vmem_reclaim_all_locked(vas) > 0)
 		rc = vmem_do_set_attr(vas, vaddr, len, attr, flags);
 	vmem_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	return rc;
 }
 
@@ -1518,7 +2111,18 @@ static int vmem_vma_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(len, MAX(vma->page_lvl,
 						     UK_PAGING_PAGE_LEVEL)));
 
+#ifdef CONFIG_LIBUKPAGING
+	{
+		const void *prev = uk_paging_pt_scope_owner(
+			vma->vas->pt, vmem_vma_sync_owner(vma));
+		int rc = VMA_ADVISE(vma, vaddr, len, advice);
+
+		(void)uk_paging_pt_scope_owner(vma->vas->pt, prev);
+		return rc;
+	}
+#else
 	return VMA_ADVISE(vma, vaddr, len, advice);
+#endif
 }
 
 static int vmem_vma_need_adv_split(const struct uk_vma *vma,
@@ -1617,9 +2221,24 @@ int uk_vma_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	int rc;
 
 	vmem_lock(vas);
+	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_do_advise(vas, vaddr, len, advice, flags);
-	if (unlikely(rc == -ENOMEM) && vmem_reclaim_all_locked(vas) > 0)
-		rc = vmem_do_advise(vas, vaddr, len, advice, flags);
+	if (unlikely(rc == -ENOMEM)) {
+		unsigned long (*reclaim)(struct uk_vas *) =
+			__atomic_load_n(&vmem_reclaim_locked, __ATOMIC_ACQUIRE);
+		unsigned long freed = vmem_quarantine_drain_all_locked(vas);
+
+		if (reclaim)
+			freed += reclaim(vas);
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+		if (freed == 0 && vas->pt)
+			freed += uk_paging_pt_reclaim_empty(vas->pt, 64);
+#endif
+		if (freed > 0) {
+			uk_paging_pt_flush(vas->pt);
+			rc = vmem_do_advise(vas, vaddr, len, advice, flags);
+		}
+	}
 	vmem_unlock(vas);
 	return rc;
 }
@@ -1829,7 +2448,7 @@ static int vmem_try_anon_thp_fault(struct uk_vas *vas, struct uk_pagetable *pt,
 	vmem_lock(vas);
 
 	ctx->vma = vmem_vma_find(vas, vaddr, 0);
-	if (unlikely(!ctx->vma ||
+	if (unlikely(!ctx->vma || (ctx->vma->flags & UK_VMA_FLAG_DEAD) ||
 		     !vmem_access_allowed(ctx->vma->attr, type) ||
 		     !ctx->vma->ops->fault)) {
 		if (rc == 0) {
@@ -1861,10 +2480,14 @@ static int vmem_try_anon_thp_fault(struct uk_vas *vas, struct uk_pagetable *pt,
 	    ctx->vma->end - vbase_2m < UK_PAGING_PAGE_LARGE_SIZE) {
 		rc = -EEXIST;
 	} else {
+		const void *prev = uk_paging_pt_scope_owner(
+			pt, vmem_vma_sync_owner(ctx->vma));
+
 		rc = uk_paging_page_map(
 			pt, vbase_2m, paddr, 1, ctx->vma->attr,
 			UK_PAGING_PAGE_FLAG_SIZE(UK_PAGING_PAGE_LARGE_LEVEL) |
 			UK_PAGING_PAGE_FLAG_FORCE_SIZE);
+		(void)uk_paging_pt_scope_owner(pt, prev);
 	}
 	if (unlikely(rc != 0)) {
 		vmem_unlock(vas);
@@ -1872,6 +2495,7 @@ static int vmem_try_anon_thp_fault(struct uk_vas *vas, struct uk_pagetable *pt,
 		vmem_lock(vas);
 		ctx->vma = vmem_vma_find(vas, vaddr, 0);
 		if (unlikely(!ctx->vma ||
+			     (ctx->vma->flags & UK_VMA_FLAG_DEAD) ||
 			     !vmem_access_allowed(ctx->vma->attr, type) ||
 			     !ctx->vma->ops->fault))
 			return -EFAULT;
@@ -1904,7 +2528,7 @@ static int vmem_do_pagefault(struct uk_vas *vas, __vaddr_t vaddr,
 	 * a virtual memory area, fail early.
 	 */
 	ctx.vma = vmem_vma_find(vas, vaddr, 0);
-	if (unlikely(!ctx.vma))
+	if (unlikely(!ctx.vma || (ctx.vma->flags & UK_VMA_FLAG_DEAD)))
 		return -EFAULT;
 
 	UK_ASSERT(vaddr >= ctx.vma->start && vaddr < ctx.vma->end);
@@ -2022,8 +2646,22 @@ int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 
 	vmem_lock(vas);
 	rc = vmem_do_pagefault(vas, vaddr, type, regs);
-	if (unlikely(rc == -ENOMEM) && vmem_reclaim_all_locked(vas) > 0)
-		rc = vmem_do_pagefault(vas, vaddr, type, regs);
+	if (unlikely(rc == -ENOMEM)) {
+		unsigned long (*reclaim)(struct uk_vas *) =
+			__atomic_load_n(&vmem_reclaim_locked, __ATOMIC_ACQUIRE);
+		unsigned long freed = vmem_quarantine_drain_all_locked(vas);
+
+		if (reclaim)
+			freed += reclaim(vas);
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+		if (freed == 0 && vas->pt)
+			freed += uk_paging_pt_reclaim_empty(vas->pt, 64);
+#endif
+		if (freed > 0) {
+			uk_paging_pt_flush(vas->pt);
+			rc = vmem_do_pagefault(vas, vaddr, type, regs);
+		}
+	}
 	vmem_unlock(vas);
 	return rc;
 }

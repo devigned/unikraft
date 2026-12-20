@@ -70,10 +70,28 @@ pid_t uk_sys_getppid(void);
 pid_t uk_sys_getpid(void);
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+struct uk_vas;
 /* The owner to tag a new mmap() mapping of the calling process with, for
  * uk_vma_map_owned(): NULL outside a process, for the kernel's mappings.
  */
 const void *uk_process_mmap_owner(void);
+int uk_process_mmap_cache_try_put(struct uk_vas *vas, __vaddr_t vaddr,
+				  __sz len);
+int uk_process_mmap_cache_try_get(struct uk_vas *vas, __sz len, int flags,
+				  __vaddr_t *vaddr_out);
+void uk_process_mmap_evict_range_locked(struct uk_vas *vas, __vaddr_t vaddr,
+					__sz len);
+unsigned long uk_process_mmap_reclaim_caches(struct uk_vas *vas);
+#if CONFIG_UKPLAT_SMP_SYNC
+struct uk_thread;
+__u64 uk_process_mmap_owner_cpumask(const void *owner);
+int uk_process_mmap_owner_is_sole(const void *owner);
+void uk_process_mmap_owner_note_local_tlb(const void *owner);
+void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
+int uk_process_switch_prep_cpu(struct uk_thread *next, unsigned int cpu);
+void uk_process_post_switch_cpu(unsigned int cpu);
+void uk_process_reset_thread_cpumask(struct uk_thread *t, unsigned int cpu);
+#endif
 #endif
 
 /* pause() and rt_sigsuspend(), for another library's system call to wait

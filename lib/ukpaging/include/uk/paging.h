@@ -334,6 +334,9 @@ struct uk_pagetable {
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
 #ifdef CONFIG_UKPLAT_SMP_SYNC
+#if defined(__x86_64__)
+#define UK_PAGING_PT_QDEFER_MAX		512
+#endif
 	/* See uk_paging_pt_lock() */
 	struct {
 		uk_smp_lock_t lock;
@@ -342,11 +345,23 @@ struct uk_pagetable {
 		unsigned long irqf;
 		int stale;		/* other TLBs may hold dropped PTEs */
 		int stale_all;		/* non-4K leaf or PT unlink */
+		const void *local_owner;
+		const void *stale_owner;
+		__u64 local_cpumask;
+		__u64 stale_cpumask;
 		__vaddr_t stale_va_min;
 		__vaddr_t stale_va_max;
 		__u64 full_flush_seq;
 		unsigned int nr_defer;
 		struct uk_pagetable_defer defer[UK_PAGING_PT_DEFER_MAX];
+#if defined(__x86_64__)
+		__u8 quarantine_unmap;
+		__u8 local_set_attr;
+		unsigned long op_leaves;
+		unsigned long op_pages;
+		unsigned int nr_qdefer;
+		struct uk_pagetable_defer qdefer[UK_PAGING_PT_QDEFER_MAX];
+#endif
 	} sync;
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
 };
@@ -524,6 +539,19 @@ void uk_paging_pt_mark_stale_range(struct uk_pagetable *pt, __vaddr_t vaddr,
 void uk_paging_pt_mark_stale_global(struct uk_pagetable *pt);
 int uk_paging_pt_will_full_flush(const struct uk_pagetable *pt);
 __u64 uk_paging_pt_full_flush_seq(const struct uk_pagetable *pt);
+#if defined(__x86_64__)
+unsigned long uk_paging_pt_qdrain_locked(struct uk_pagetable *pt);
+void uk_paging_pt_qfree_frames(struct uk_pagetable *pt, __paddr_t paddr,
+			       unsigned long frames);
+void uk_paging_pt_begin_quarantine_unmap(struct uk_pagetable *pt);
+unsigned long uk_paging_pt_end_quarantine_unmap(struct uk_pagetable *pt,
+						unsigned long *leaves_out);
+void uk_paging_pt_begin_local_set_attr(struct uk_pagetable *pt);
+unsigned long uk_paging_pt_end_local_set_attr(struct uk_pagetable *pt);
+#endif
+const void *uk_paging_pt_scope_owner(struct uk_pagetable *pt,
+				     const void *owner);
+__u64 uk_paging_pt_scope_cpumask(struct uk_pagetable *pt, __u64 cpumask);
 unsigned long uk_paging_pt_reclaim_empty(struct uk_pagetable *pt,
 					  unsigned long max_pages);
 #else /* !CONFIG_UKPLAT_SMP_SYNC */
@@ -545,6 +573,18 @@ static inline int uk_paging_pt_will_full_flush(const struct uk_pagetable *pt __u
 static inline __u64 uk_paging_pt_full_flush_seq(const struct uk_pagetable *pt __unused)
 {
 	return 0;
+}
+static inline const void *
+uk_paging_pt_scope_owner(struct uk_pagetable *pt __unused,
+			 const void *owner __unused)
+{
+	return __NULL;
+}
+static inline __u64
+uk_paging_pt_scope_cpumask(struct uk_pagetable *pt __unused,
+			   __u64 cpumask __unused)
+{
+	return ~0ULL;
 }
 static inline unsigned long
 uk_paging_pt_reclaim_empty(struct uk_pagetable *pt __unused,
@@ -855,6 +895,14 @@ int uk_paging_page_split(struct uk_pagetable *pt, __vaddr_t vaddr);
 int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 			    unsigned long pages, unsigned long new_attr,
 			    unsigned long flags);
+
+int uk_paging_page_harvest_anon(struct uk_pagetable *pt, __vaddr_t vaddr,
+				unsigned long pages, __paddr_t *frames_out,
+				unsigned long *present_out);
+
+int uk_paging_page_reinstall_anon(struct uk_pagetable *pt, __vaddr_t vaddr,
+				  unsigned long pages, const __paddr_t *frames,
+				  unsigned long attr);
 
 /**
  * Translates a virtual address to the corresponding physical address on

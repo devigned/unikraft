@@ -71,8 +71,26 @@ static inline unsigned long prot_to_attr(int prot)
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS
 #include <uk/process.h>
 #define MMAP_OWNER() uk_process_mmap_owner()
+#define MMAP_CACHE_TRY_GET(vas, l, fl, out) \
+	uk_process_mmap_cache_try_get((vas), (l), (fl), (out))
+#define MMAP_CACHE_TRY_PUT(vas, va, l) \
+	uk_process_mmap_cache_try_put((vas), (va), (l))
+#define MMAP_EVICT_ZOMBIES_LOCKED(vas, va, l) \
+	uk_vmem_evict_dead_locked((vas), (va), (l))
+#define MMAP_RECLAIM_CACHES(vas) \
+	uk_process_mmap_reclaim_caches(vas)
 #else
 #define MMAP_OWNER() NULL
+#define MMAP_CACHE_TRY_GET(vas, l, fl, out) 0
+#define MMAP_CACHE_TRY_PUT(vas, va, l) 0
+#define MMAP_EVICT_ZOMBIES_LOCKED(vas, va, l) \
+	uk_vmem_evict_dead_locked((vas), (va), (l))
+#define MMAP_RECLAIM_CACHES(vas) \
+	({ struct uk_vas *_v = (vas); unsigned long _fr = 0; \
+	   if (_v) { uk_vas_lock(_v); \
+	             _fr = uk_vmem_drain_quarantine_locked(_v); \
+	             uk_vas_unlock(_v); \
+	             uk_vma_reap_zombies(_v); } _fr; })
 #endif
 
 static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
@@ -143,11 +161,12 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	if (flags & MAP_ANONYMOUS) {
 		if ((flags & MAP_SHARED) ||
 		    (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE) {
-			/* MAP_SHARED(_VALIDATE): Note, we ignore it for
-			 * anonymous memory since we only have a single
-			 * process. There is no one to share the mapping with.
-			 * It is thus fine to create a private mapping.
+			/* Shared anonymous mappings may be touched across
+			 * processes with distinct mmap_owners, so mark the
+			 * VMA shared to prevent single-owner shootdown elision
+			 * and cross-type merging.
 			 */
+			vflags |= UK_VMA_MAP_SHARED;
 		} else if (unlikely(!(flags & MAP_PRIVATE)))
 			return -EINVAL;
 
@@ -197,7 +216,7 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 
 		if ((flags & MAP_SHARED) ||
 		    (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE)
-			vflags |= UK_VMA_FILE_SHARED;
+			vflags |= UK_VMA_FILE_SHARED | UK_VMA_MAP_SHARED;
 		else if (unlikely(!(flags & MAP_PRIVATE)))
 			return -EINVAL;
 
@@ -214,6 +233,13 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 		if (unlikely(!UK_PAGING_PAGE_ALIGNED(offset)))
 			return -EINVAL;
 
+#if CONFIG_UKPLAT_SMP_SYNC
+		/* Filling a file mapping reads the file, which may sleep,
+		 * under the space's spinlock.  Refuse before anything else
+		 * is done (a fixed mapping would split what it lands on).
+		 */
+		return -ENODEV;
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 		switch (uk_fdtab_shim_get(fd, &sf)) {
 		case UK_SHIM_LEGACY:
 #if CONFIG_LIBVFSCORE
@@ -250,6 +276,14 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	/* Linux will always align len to the selected page size */
 	len = UK_PAGING_PAGE_Lx_ALIGN_UP(len, lvl);
 
+	if ((flags & MAP_ANONYMOUS) && !(flags & MAP_HUGETLB) &&
+	    !(vflags & UK_VMA_MAP_SHARED) && vaddr == UK_PAGING_VADDR_ANY &&
+	    align_order == 0 && vattr == UK_PAGING_PAGE_ATTR_PROT_RW &&
+	    MMAP_CACHE_TRY_GET(vas, len, flags, &vaddr)) {
+		*addr = (void *)vaddr;
+		return 0;
+	}
+
 	if (flags & MAP_POPULATE)
 		vflags |= UK_VMA_MAP_POPULATE;
 
@@ -257,8 +291,16 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	/* MAP_NONBLOCKED: Ignored for now */
 	/* MAP_NORESERVE : Ignored for now */
 
-	rc = uk_vma_map_owned(vas, &vaddr, len, vattr, vflags, NULL, vops,
-			      vargs, MMAP_OWNER());
+	if (vaddr != UK_PAGING_VADDR_ANY) {
+		uk_vas_lock(vas);
+		MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, len);
+		rc = uk_vma_map_owned(vas, &vaddr, len, vattr, vflags, NULL,
+				      vops, vargs, MMAP_OWNER());
+		uk_vas_unlock(vas);
+	} else {
+		rc = uk_vma_map_owned(vas, &vaddr, len, vattr, vflags, NULL,
+				      vops, vargs, MMAP_OWNER());
+	}
 	if (unlikely(rc && !(flags & MAP_FIXED) &&
 		     vaddr != UK_PAGING_VADDR_ANY)) {
 		/* If addr was meant as a hint and we fail to map, we retry
@@ -293,16 +335,36 @@ UK_SYSCALL_DEFINE(void *, mmap, void *, addr, size_t, len, int, prot,
 	return addr;
 }
 
+static inline int mmap_align_len(__vaddr_t vaddr, size_t len, __sz *alen)
+{
+	if (unlikely(len > __SZ_MAX - (UK_PAGING_PAGE_SIZE - 1)))
+		return -EINVAL;
+	*alen = UK_PAGING_PAGE_ALIGN_UP(len);
+	if (unlikely(vaddr > __VADDR_MAX - *alen))
+		return -EINVAL;
+	return 0;
+}
+
 UK_SYSCALL_R_DEFINE(int, munmap, void *, addr, size_t, len)
 {
 	struct uk_vas *vas = uk_vas_get_active();
 	__vaddr_t vaddr = (__vaddr_t)addr;
+	__sz alen;
 	int rc;
 
-	if (unlikely(len == 0))
+	if (unlikely(len == 0 || mmap_align_len(vaddr, len, &alen)))
 		return -EINVAL;
 
-	rc = uk_vma_unmap(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), 0);
+	if (MMAP_CACHE_TRY_PUT(vas, vaddr, alen))
+		return 0;
+
+	uk_vas_lock(vas);
+	MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, alen);
+	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
+	if (likely(!rc))
+		rc = uk_vma_unmap(vas, vaddr, alen, 0);
+	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return 0;
@@ -313,10 +375,9 @@ UK_SYSCALL_R_DEFINE(int, munmap, void *, addr, size_t, len)
 	return 0;
 }
 
-static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
-		     void *new_addr)
+static int do_mremap_locked(struct uk_vas *vas, void *addr, size_t old_len,
+			    size_t new_len, int flags, void *new_addr)
 {
-	struct uk_vas *vas = uk_vas_get_active();
 	__vaddr_t start = (__vaddr_t)addr, extension;
 	__vaddr_t target = (__vaddr_t)new_addr;
 	const struct uk_vma *vma;
@@ -350,6 +411,7 @@ static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
 			return -EINVAL;
 	}
 
+	MMAP_EVICT_ZOMBIES_LOCKED(vas, start, MAX(old_len, new_len));
 	vma = uk_vma_find(vas, start);
 	if (!vma)
 		return -EFAULT;
@@ -374,12 +436,17 @@ static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
 	if (flags & MREMAP_FIXED)
 		return -ENOMEM;
 
-	/* Shrinking unmaps the tail, whatever it covers, as on Linux, and
-	 * the same size leaves it be
+	/* Shrinking unmaps the tail when owned by the caller, and the same
+	 * size leaves it be
 	 */
-	if (new_len < old_len)
+	if (new_len < old_len) {
+		rc = uk_vma_check_owner(vas, start + new_len,
+					old_len - new_len, MMAP_OWNER());
+		if (unlikely(rc))
+			return rc;
 		return uk_vma_unmap(vas, start + new_len,
 				    old_len - new_len, 0);
+	}
 	if (new_len == old_len)
 		return 0;
 	if (old_len > vma->end - start)
@@ -408,12 +475,34 @@ static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
 	vflags = vma->flags & (UK_VMA_MAP_EXTF_MASK << UK_VMA_MAP_EXTF_SHIFT);
 	if (vma->flags & UK_VMA_FLAG_UNINITIALIZED)
 		vflags |= UK_VMA_MAP_UNINITIALIZED;
+	if (vma->flags & UK_VMA_FLAG_SHARED)
+		vflags |= UK_VMA_MAP_SHARED;
+	if (vma->flags & UK_VMA_FLAG_HUGEPAGE)
+		vflags |= UK_VMA_MAP_HUGEPAGE;
+	if (vma->flags & UK_VMA_FLAG_NOHUGEPAGE)
+		vflags |= UK_VMA_MAP_NOHUGEPAGE;
 	if (vma->page_lvl >= 0)
 		vflags |= UK_VMA_MAP_SIZE(UK_PAGING_PAGE_Lx_SHIFT(vma->page_lvl));
 	rc = uk_vma_map_owned(vas, &extension, new_len - old_len, vma->attr,
 			      vflags, vma->name, &uk_vma_anon_ops, NULL,
 			      vma->owner);
 	return rc == -EEXIST ? -ENOMEM : rc;
+}
+
+/* The space stays locked from lookup to resize: the VMA found must be
+ * the one that grows or shrinks, whatever other CPUs do.
+ */
+static int do_mremap(void *addr, size_t old_len, size_t new_len, int flags,
+		     void *new_addr)
+{
+	struct uk_vas *vas = uk_vas_get_active();
+	int rc;
+
+	uk_vas_lock(vas);
+	rc = do_mremap_locked(vas, addr, old_len, new_len, flags, new_addr);
+	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
+	return rc;
 }
 
 UK_LLSYSCALL_R_DEFINE(void *, mremap, void *, addr, size_t, old_len,
@@ -430,14 +519,22 @@ UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 	struct uk_vas *vas = uk_vas_get_active();
 	unsigned long vattr = prot_to_attr(prot);
 	__vaddr_t vaddr = (__vaddr_t)addr;
+	__sz alen;
 	int rc;
 
 	/* mprotect does not tolerate invalid prot values */
-	if (unlikely(prot & ~VALID_PROT_MASK))
+	if (unlikely((prot & ~VALID_PROT_MASK) ||
+		     mmap_align_len(vaddr, len, &alen)))
 		return -EINVAL;
 
-	rc = uk_vma_set_attr(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), vattr,
-			     UK_VMA_FLAG_STRICT_VMA_CHECK);
+	uk_vas_lock(vas);
+	MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, alen);
+	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
+	if (likely(!rc))
+		rc = uk_vma_set_attr(vas, vaddr, alen, vattr,
+				     UK_VMA_FLAG_STRICT_VMA_CHECK);
+	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return -ENOMEM;
@@ -453,7 +550,11 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 	struct uk_vas *vas = uk_vas_get_active();
 	unsigned long vadvice = 0;
 	__vaddr_t vaddr = (__vaddr_t)addr;
+	__sz alen;
 	int rc;
+
+	if (unlikely(mmap_align_len(vaddr, len, &alen)))
+		return -EINVAL;
 
 	switch (advice) {
 	case MADV_DONTNEED:
@@ -473,8 +574,14 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 		break;
 	}
 
-	rc = uk_vma_advise(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), vadvice,
-			   UK_VMA_FLAG_STRICT_VMA_CHECK);
+	uk_vas_lock(vas);
+	MMAP_EVICT_ZOMBIES_LOCKED(vas, vaddr, alen);
+	rc = uk_vma_check_owner(vas, vaddr, alen, MMAP_OWNER());
+	if (likely(!rc))
+		rc = uk_vma_advise(vas, vaddr, alen, vadvice,
+				   UK_VMA_FLAG_STRICT_VMA_CHECK);
+	uk_vas_unlock(vas);
+	uk_vma_reap_zombies(vas);
 	if (unlikely(rc)) {
 		if (rc == -ENOENT)
 			return -ENOMEM;

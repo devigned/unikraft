@@ -13,6 +13,8 @@
 extern "C" {
 #endif
 
+struct uk_vas;
+
 /**
  * Initialize a stack allocator.
  * Given a parent allocator for the allocation of internal structures, return
@@ -57,6 +59,8 @@ struct uk_alloc *uk_allocstack_init(struct uk_alloc *a
 				     __sz premapped_len
 #endif /* CONFIG_LIBUKVMEM */
 				     );
+
+void uk_allocstack_free_cpumask(struct uk_alloc *a, void *ptr, __u64 cpumask);
 #ifdef __cplusplus
 }
 #endif

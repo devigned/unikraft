@@ -37,6 +37,8 @@ static void vmem_print(struct uk_vas *vas)
 
 	uk_pr_info("   VAS layout:\n");
 	uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
+		if (vma->flags & UK_VMA_FLAG_DEAD)
+			continue;
 		/* The boot heap and initrd VMAs are not the test's */
 		if (vma->name && (strcmp("heap", vma->name) == 0 ||
 				  strcmp("initrd", vma->name) == 0))
@@ -60,6 +62,8 @@ int uk_vmem_test_check_vas(struct uk_vas *vas,
 	vmem_print(vas);
 
 	uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
+		if (vma->flags & UK_VMA_FLAG_DEAD)
+			continue;
 		/* The boot heap and initrd VMAs are not the test's */
 		if (vma->name && (strcmp("heap", vma->name) == 0 ||
 				  strcmp("initrd", vma->name) == 0))
@@ -96,6 +100,8 @@ void uk_vmem_test_vas_clean(struct uk_vas *vas)
 	do {
 		restart = 0;
 		uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
+			if (vma->flags & UK_VMA_FLAG_DEAD)
+				continue;
 			/* The boot heap and initrd VMAs are not the test's */
 			if (vma->name && (strcmp("heap", vma->name) == 0 ||
 					  strcmp("initrd", vma->name) == 0))
@@ -745,5 +751,167 @@ UK_TESTCASE(ukvmem, test_vma_replace)
 
 	uk_vmem_test_vas_clean(vas);
 }
+
+static __sz vmem_test_check_rb_node(struct uk_vas *vas, struct uk_vma *n,
+				    int *bad)
+{
+	struct uk_vma *prev, *left, *right;
+	__vaddr_t gap_start;
+	__sz exp_gap, lgap, rgap;
+
+	if (!n)
+		return 0;
+
+	prev = (n->vma_list.prev == &vas->vma_list) ?
+		__NULL : uk_list_prev_entry(n, vma_list);
+	gap_start = prev ? prev->end : 0;
+	exp_gap = (n->start > gap_start) ? (n->start - gap_start) : 0;
+
+	left = UK_RB_LEFT(n, rb_entry);
+	if (left) {
+		if (UK_RB_PARENT(left, rb_entry) != n || left->end > n->start)
+			*bad = 1;
+		lgap = vmem_test_check_rb_node(vas, left, bad);
+		if (lgap > exp_gap)
+			exp_gap = lgap;
+	}
+	right = UK_RB_RIGHT(n, rb_entry);
+	if (right) {
+		if (UK_RB_PARENT(right, rb_entry) != n || n->end > right->start)
+			*bad = 1;
+		rgap = vmem_test_check_rb_node(vas, right, bad);
+		if (rgap > exp_gap)
+			exp_gap = rgap;
+	}
+	if (n->rb_max_gap != exp_gap)
+		*bad = 1;
+	return exp_gap;
+}
+
+UK_TESTCASE(ukvmem, test_rbtree_max_gap_randomized)
+{
+	struct uk_vas *vas = uk_vmem_test_vas_init();
+	__vaddr_t high_va = MAPPING_BASE + (1ULL << 36);
+	__u64 rng = 0x9e3779b97f4a7c15ULL;
+	int bad = 0, rc;
+	unsigned int step;
+
+	/* Anchor a high VMA (mirroring a high stack) so first-fit allocations
+	 * must search interior RB-tree gaps rather than trailing free space.
+	 */
+	rc = uk_vma_reserve(vas, &high_va, 0x200000);
+	UK_TEST_EXPECT_ZERO(rc);
+
+	for (step = 0; step < 512; step++) {
+		unsigned int op;
+		__sz pages, len;
+		__vaddr_t va;
+
+		rng ^= rng >> 12;
+		rng ^= rng << 25;
+		rng ^= rng >> 27;
+		op = (unsigned int)((rng * 0x2545f4914f6cdd1dULL) >> 56);
+		pages = 1 + (op & 7);
+		len = pages * UK_PAGING_PAGE_SIZE;
+
+		if ((op % 3) != 2) {
+			unsigned long flags = ((op & 0x10) && pages >= 4) ?
+				UK_VMA_MAP_ALIGN(UK_PAGING_PAGE_SHIFT + 2) : 0;
+
+			va = UK_PAGING_VADDR_ANY;
+			rc = uk_vma_map(vas, &va, len,
+					(op & 0x20) ? PROT_R : 0,
+					flags, __NULL, &uk_vma_rsvd_ops,
+					__NULL);
+			UK_TEST_EXPECT_ZERO(rc);
+			UK_TEST_EXPECT_TRUE(va >= MAPPING_BASE &&
+					    va + len <= high_va);
+		} else {
+			__vaddr_t off = ((rng >> 16) % 96) *
+					UK_PAGING_PAGE_SIZE;
+
+			(void)uk_vma_unmap(vas, MAPPING_BASE + off, len, 0);
+		}
+
+		(void)vmem_test_check_rb_node(vas, vas->vma_tree_root, &bad);
+		if (bad)
+			break;
+	}
+
+	UK_TEST_EXPECT_ZERO(bad);
+	uk_vmem_test_vas_clean(vas);
+}
+
+#ifdef UK_PAGING_PAGE_LARGE_LEVEL
+UK_TESTCASE(ukvmem, test_anon_thp_fault_and_split)
+{
+	struct uk_vas *vas = uk_vmem_test_vas_init();
+	__vaddr_t va = UK_PAGING_VADDR_ANY;
+	unsigned int lvl;
+	__pte_t pte;
+	__sz len;
+	int rc;
+
+	rc = uk_vma_map_anon(vas, &va, 2 * UK_PAGING_PAGE_LARGE_SIZE, PROT_RW,
+			     UK_VMA_MAP_ALIGN(UK_PAGING_PAGE_LARGE_SHIFT),
+			     "thp");
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_TRUE(UK_PAGING_PAGE_LARGE_ALIGNED(va));
+
+	rc = uk_vma_advise(vas, va, UK_PAGING_PAGE_LARGE_SIZE,
+			   UK_VMA_ADV_HUGEPAGE, UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_TEST_EXPECT_ZERO(rc);
+	rc = uk_vma_advise(vas, va + UK_PAGING_PAGE_LARGE_SIZE,
+			   UK_PAGING_PAGE_LARGE_SIZE,
+			   UK_VMA_ADV_NOHUGEPAGE, UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_TEST_EXPECT_ZERO(rc);
+
+	*(volatile __u64 *)(va + 0x5000) = 0xcafe12345678ULL;
+	UK_TEST_EXPECT_ZERO(*(volatile __u64 *)(va + 0x1ff000));
+
+	lvl = UK_PAGING_PAGE_LEVEL;
+	rc = uk_paging_pt_walk(vas->pt, va + 0x5000, &lvl, __NULL, &pte);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_TRUE(UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl));
+	if (uk_paging_page_largest_level() >= UK_PAGING_PAGE_LARGE_LEVEL &&
+	    vas->pt->fa->free_memory >= 2 * UK_PAGING_PAGE_LARGE_SIZE)
+		UK_TEST_EXPECT_SNUM_EQ(lvl, UK_PAGING_PAGE_LARGE_LEVEL);
+
+	/* Second 2 MiB half has NOHUGEPAGE and must fault in at 4 KiB */
+	*(volatile __u64 *)(va + UK_PAGING_PAGE_LARGE_SIZE + 0x3000) = 0x42ULL;
+	lvl = UK_PAGING_PAGE_LEVEL;
+	rc = uk_paging_pt_walk(vas->pt,
+			       va + UK_PAGING_PAGE_LARGE_SIZE + 0x3000,
+			       &lvl, __NULL, &pte);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_SNUM_EQ(lvl, UK_PAGING_PAGE_LEVEL);
+
+	/* Partial attribute change splits the 2 MiB leaf via BBM */
+	rc = uk_vma_set_attr(vas, va + 0x1000, 2 * UK_PAGING_PAGE_SIZE,
+			     PROT_R, UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_TEST_EXPECT_ZERO(rc);
+	lvl = UK_PAGING_PAGE_LEVEL;
+	rc = uk_paging_pt_walk(vas->pt, va + 0x5000, &lvl, __NULL, &pte);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_SNUM_EQ(lvl, UK_PAGING_PAGE_LEVEL);
+	UK_TEST_EXPECT_SNUM_EQ(*(volatile __u64 *)(va + 0x5000),
+			       0xcafe12345678ULL);
+	len = uk_vmem_test_probe_w(va + 0x1000, 2 * UK_PAGING_PAGE_SIZE);
+	UK_TEST_EXPECT_ZERO(len);
+	len = uk_vmem_test_probe_r(va + 0x1000, 2 * UK_PAGING_PAGE_SIZE);
+	UK_TEST_EXPECT_SNUM_EQ(len, 2 * UK_PAGING_PAGE_SIZE);
+
+	/* Partial unmap punches a 4 KiB hole without disturbing neighbors */
+	rc = uk_vma_unmap(vas, va + 0x4000, UK_PAGING_PAGE_SIZE,
+			  UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_TEST_EXPECT_ZERO(rc);
+	len = uk_vmem_test_probe_r(va + 0x4000, UK_PAGING_PAGE_SIZE);
+	UK_TEST_EXPECT_ZERO(len);
+	UK_TEST_EXPECT_SNUM_EQ(*(volatile __u64 *)(va + 0x5000),
+			       0xcafe12345678ULL);
+
+	uk_vmem_test_vas_clean(vas);
+}
+#endif /* UK_PAGING_PAGE_LARGE_LEVEL */
 
 uk_testsuite_register(ukvmem, NULL);

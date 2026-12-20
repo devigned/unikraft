@@ -69,12 +69,22 @@ struct uk_vas {
 	/** List of VMAs, sorted by address */
 	struct uk_list_head vma_list;
 
+	/** Unlinked zombie VMAs awaiting destruction outside vmem_lock */
+	struct uk_list_head zombie_reap;
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+	/** Unmapped sole-owner VMAs kept in vma_tree_root until global flush */
+	struct uk_list_head quarantine_vmas;
+	unsigned int quarantine_count;
+	unsigned long quarantine_pages;
+#endif
+
 	/** Root of VMA rank-balanced tree augmented with max free gap */
 	struct uk_vma *vma_tree_root;
 
 	/** VAS flags */
 #define UK_VAS_FLAG_NO_PAGING		0x1 /* On-demand paging disabled */
 	unsigned long flags;
+	unsigned int zombie_reap_pending;
 };
 
 #ifdef CONFIG_UKPLAT_SMP_SYNC
@@ -144,6 +154,11 @@ static inline int uk_vas_paging_disabled(struct uk_vas *vas)
 }
 #endif /* !CONFIG_UKPLAT_SMP_SYNC */
 
+/** Intrusive list head embedded at offset 0 of non-NULL VMA owners */
+struct uk_vma_owner {
+	struct uk_list_head vmas;
+};
+
 /** Virtual memory area (VMA) */
 struct uk_vma {
 	__vaddr_t start;
@@ -155,6 +170,7 @@ struct uk_vma {
 	struct uk_list_head vma_list;
 	UK_RB_ENTRY(uk_vma) rb_entry;
 	__sz rb_max_gap;
+	struct uk_list_head owner_list;
 
 	/** Page attributes for pages in the VMA (see PAGE_ATTR_*) */
 	unsigned long attr;
@@ -164,6 +180,10 @@ struct uk_vma {
 #define UK_VMA_FLAG_SHARED		0x2 /* Shared across processes */
 #define UK_VMA_FLAG_HUGEPAGE		0x4 /* Prefer opportunistic 2 MiB THP */
 #define UK_VMA_FLAG_NOHUGEPAGE		0x8 /* Forbid opportunistic 2 MiB THP */
+#define UK_VMA_FLAG_ZOMBIE		0x10 /* Unmapped cached VMA slot */
+#define UK_VMA_FLAG_QUARANTINE		0x20 /* Unmapped VMA awaiting global flush */
+#define UK_VMA_FLAG_DEAD		(UK_VMA_FLAG_ZOMBIE | \
+					 UK_VMA_FLAG_QUARANTINE)
 	unsigned long flags;
 
 	/** Desired page level (-1 = no preference) */
@@ -174,6 +194,9 @@ struct uk_vma {
 
 	/** Lifetime owner; NULL for mappings managed by the kernel. */
 	const void *owner;
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+	__u64 quarantine_seq;
+#endif
 };
 
 /**
@@ -442,6 +465,8 @@ struct uk_vma_ops {
 
 	/* Non-zero when unmap() never sleeps and may run under vas->pt's lock */
 	int unmap_batch;
+	/* Non-zero when private sole-owner unmap may enter TLB quarantine */
+	int can_quarantine;
 };
 
 /**
@@ -500,6 +525,22 @@ void uk_vas_destroy(struct uk_vas *vas);
  *   Performing any operations on the virtual address space may free the VMA.
  */
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
+struct uk_vma *uk_vma_find_mut_locked(struct uk_vas *vas, __vaddr_t vaddr,
+				      __sz len);
+void uk_vma_drop_zombie_locked(struct uk_vas *vas, struct uk_vma *vma);
+void uk_vma_reap_zombies(struct uk_vas *vas);
+void uk_vmem_evict_dead_locked(struct uk_vas *vas, __vaddr_t vaddr, __sz len);
+unsigned long uk_vmem_drain_quarantine_locked(struct uk_vas *vas);
+#ifdef CONFIG_LIBUKPAGING
+int uk_vma_quarantine_zombie_locked(struct uk_vas *vas, struct uk_vma *vma,
+				    const __paddr_t *frames,
+				    unsigned int npages,
+				    unsigned int present_pages);
+#endif
+void uk_vmem_set_reclaim_locked(unsigned long (*fn)(struct uk_vas *vas));
+void uk_vmem_set_evict_locked(void (*fn)(struct uk_vas *vas, __vaddr_t vaddr,
+					 __sz len));
+
 /**
  * Gives the VMA that starts at @vaddr new operations and a new name, and
  * lets it merge with its neighbors.  A VMA named with a pointer no other
@@ -686,6 +727,29 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
  *   The owner passed to uk_vma_map_owned(). Must not be NULL.
  */
 void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner);
+void uk_vma_unmap_owner_locked_unlock(struct uk_vas *vas, const void *owner,
+				      int owner_exiting);
+
+/**
+ * Checks that every VMA overlapping [@vaddr, @vaddr + @len) belongs to @owner.
+ *
+ * @param vas
+ *   The virtual address space to inspect.
+ * @param vaddr
+ *   Start of the virtual address range.
+ * @param len
+ *   Length of the range in bytes.
+ * @param owner
+ *   Expected VMA owner; NULL skips the check.
+ *
+ * @return
+ *   0 if @owner is NULL, @len is 0, or every overlapping VMA has
+ *   vma->owner == @owner (unmapped holes are permitted);
+ *   -EINVAL if @vaddr + @len overflows;
+ *   -EPERM if any overlapping VMA has a different (or NULL) owner.
+ */
+int uk_vma_check_owner(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
+		       const void *owner);
 
 /**
  * Removes any mapping in the specified virtual address range.

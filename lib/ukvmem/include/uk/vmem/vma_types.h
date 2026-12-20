@@ -174,6 +174,8 @@ static inline int uk_vma_map_stack(struct uk_vas *vas, __vaddr_t *vaddr,
 	return rc;
 }
 
+int uk_vma_unmap_stack(struct uk_vas *vas, __vaddr_t sp_base, __u64 cpumask);
+
 /**
  * Direct-Mapped Physical Memory -----------------------------------------------
  *
