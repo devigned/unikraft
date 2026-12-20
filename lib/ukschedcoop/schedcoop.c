@@ -40,6 +40,9 @@
 #if CONFIG_PLAT_HYPERLIGHT
 #include <hyperlight/time.h>
 #endif
+#if CONFIG_LIBHOSTSOCK
+#include <uk/hostsock.h>
+#endif
 #include "schedcoop.h"
 
 static inline struct schedcoop_cpu *schedcoop_cpu(struct schedcoop *c,
@@ -85,6 +88,10 @@ static inline int schedcoop_bsp_ext_pending(void)
 {
 #if CONFIG_PLAT_HYPERLIGHT
 	if (__atomic_load_n(&hl_async_poll_pending, __ATOMIC_ACQUIRE))
+		return 1;
+#endif
+#if CONFIG_LIBHOSTSOCK
+	if (hostsock_rings_have_pending())
 		return 1;
 #endif
 	return 0;

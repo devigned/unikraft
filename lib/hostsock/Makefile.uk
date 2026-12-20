@@ -1,5 +1,7 @@
 $(eval $(call addlib_s,libhostsock,$(CONFIG_LIBHOSTSOCK)))
 
+CINCLUDES-$(CONFIG_LIBHOSTSOCK) += -I$(LIBHOSTSOCK_BASE)/include
+CXXINCLUDES-$(CONFIG_LIBHOSTSOCK) += -I$(LIBHOSTSOCK_BASE)/include
 LIBHOSTSOCK_CINCLUDES-y += -I$(CONFIG_UK_BASE)/plat/hyperlight/include
 
 LIBHOSTSOCK_SRCS-y += $(LIBHOSTSOCK_BASE)/hostsock.c

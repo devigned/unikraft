@@ -3,3 +3,4 @@ config LIBHOSTSOCK
 	default n
 	depends on LIBPOSIX_SOCKET
 	depends on PLAT_HYPERLIGHT
+	select LIBUKLOCK_MUTEX

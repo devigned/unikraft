@@ -217,6 +217,8 @@ hostfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 		return ENOMEM;
 
 	strlcpy(np->hf_path, path, sizeof(np->hf_path));
+	np->hf_gen = 0;
+	np->hf_ren = 0;
 	np->hf_type = is_dir ? VDIR : VREG;
 	np->hf_mount_idx = dnp->hf_mount_idx;
 	np->hf_mnt = dnp->hf_mnt;
@@ -226,14 +228,15 @@ hostfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 	 * as inode number since hostfs has no real inodes. */
 	static uint64_t next_ino = 1;
 
-	if (vfscore_vget(dvp->v_mount, next_ino++, &vp)) {
+	if (vfscore_vget(dvp->v_mount,
+			 __atomic_fetch_add(&next_ino, 1, __ATOMIC_RELAXED), &vp)) {
 		/* found in cache — reuse */
 		*vpp = vp;
 		if (vp->v_data)
 			free(np);
 		else
 			vp->v_data = np;
-		vp->v_type = np->hf_type;
+		vp->v_type = is_dir ? VDIR : VREG;
 		vp->v_mode = mode;
 		vp->v_size = size;
 		return 0;
@@ -429,6 +432,8 @@ hostfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 		return ESTALE;
 
 	HOSTFS_IO_BUFFER(wbuf);
+	/* Any stat reply taken before this write may predate its chunks. */
+	np->hf_gen++;
 	while (uio->uio_resid > 0) {
 		size_t want = (size_t)uio->uio_resid;
 
@@ -482,11 +487,9 @@ hostfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 
 		uio->uio_resid -= filled;
 		uio->uio_offset += filled;
+		if (uio->uio_offset > vp->v_size)
+			vp->v_size = uio->uio_offset;
 	}
-
-	/* Update vnode size. */
-	if (uio->uio_offset > vp->v_size)
-		vp->v_size = uio->uio_offset;
 
 	return 0;
 }
@@ -584,13 +587,37 @@ hostfs_getattr(struct vnode *vp, struct vattr *attr)
 	uint32_t mode = 0;
 	int is_dir = 0, is_file = 0;
 	struct timespec times[3];
+	char path[sizeof(np->hf_path)];
+	unsigned long gen, ren;
 	int err;
 
 	if (hostfs_stale(np))
 		return ESTALE;
 
-	err = host_stat(np, np->hf_path, &size, &mode,
-			&is_dir, &is_file, times);
+	/* Pathname stat comes in without the vnode lock. Take the path
+	 * under it, but don't hold it across the host call, which can
+	 * wait (and be terminated) on the BSP. A rename started since
+	 * means the reply, or error, may be another file's: ask again.
+	 * Cache the size and mode only if nothing changed them either.
+	 */
+	vn_lock(vp);
+	for (;;) {
+		memcpy(path, np->hf_path, sizeof(path));
+		gen = np->hf_gen;
+		ren = np->hf_ren;
+		vn_unlock(vp);
+
+		err = host_stat(np, path, &size, &mode,
+				&is_dir, &is_file, times);
+		vn_lock(vp);
+		if (np->hf_ren == ren)
+			break;
+	}
+	if (!err && np->hf_gen == gen) {
+		vp->v_size = size;
+		vp->v_mode = mode;
+	}
+	vn_unlock(vp);
 	if (err)
 		return err;
 
@@ -602,9 +629,6 @@ hostfs_getattr(struct vnode *vp, struct vattr *attr)
 	attr->va_atime = times[0];
 	attr->va_mtime = times[1];
 	attr->va_ctime = times[2];
-
-	vp->v_size = size;
-	vp->v_mode = mode;
 
 	return 0;
 }
@@ -631,6 +655,7 @@ hostfs_setattr(struct vnode *vp, struct vattr *attr)
 		p[2].type = HL_PV_HLINT;
 		p[2].i32_val = (int)attr->va_mode;
 
+		np->hf_gen++;
 		int rc = hostfs_call_int(np, "fs_chmod", p, 3, &ret);
 		if (rc < 0)
 			return -rc;
@@ -769,6 +794,8 @@ hostfs_rename(struct vnode *dvp, struct vnode *vp, const char *sname __unused,
 	p[2].str.ptr = new_path;
 	p[2].str.len = strlen(new_path);
 
+	np->hf_gen++;
+	np->hf_ren++;
 	int rc = hostfs_call_int(dnp, "fs_rename", p, 3, &ret);
 	if (rc < 0)
 		return -rc;
@@ -941,6 +968,7 @@ hostfs_truncate(struct vnode *vp, off_t length)
 	p[2].type = HL_PV_HLULONG;
 	p[2].u64_val = (uint64_t)length;
 
+	np->hf_gen++;
 	int rc = hostfs_call_int(np, "fs_truncate", p, 3, &ret);
 	if (rc < 0)
 		return -rc;
