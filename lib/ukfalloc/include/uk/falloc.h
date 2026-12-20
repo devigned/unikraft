@@ -34,10 +34,13 @@
 #ifndef __UK_FALLOC_H__
 #define __UK_FALLOC_H__
 
+#include <errno.h>
+#include <uk/arch.h>
 #include <uk/arch/types.h>
 #include <uk/assert.h>
 #include <uk/essentials.h>
 #include <uk/paging.h>
+#include <uk/plat/smp.h>
 
 #ifdef CONFIG_LIBUKFALLOC_STATS
 #include <uk/atomic.h>
@@ -138,6 +141,9 @@ struct uk_falloc {
 	/** The total amount of memory managed by the allocator in bytes */
 	__sz total_memory;
 
+	/** Serializes reserve-checked owned allocations */
+	uk_smp_lock_t reserve_lock;
+
 #ifdef CONFIG_LIBUKFALLOC_STATS
 	struct uk_list_head store_obj_list;
 	struct uk_store_object *stats;
@@ -171,9 +177,60 @@ static inline int _uk_falloc_init_stats(struct uk_falloc *fa __unused)
 		(_fa)->addmem = (_addmem_f);				\
 		(_fa)->free_memory = 0;					\
 		(_fa)->total_memory = 0;				\
+		(_fa)->reserve_lock =					\
+			(uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();	\
 		_rc = _uk_falloc_init_stats(_fa);			\
 		_rc;							\
 	})
+
+/* Pre-fault stack headroom before acquiring non-reentrant falloc locks so a
+ * demand-paged caller stack never faults while reserve_lock, bfa->lock, or a
+ * per-CPU magazine lock is held. Reserve admission probes an extra 256 bytes
+ * to cover the call frame into fa->falloc().
+ */
+#define UK_FALLOC_STACK_HEADROOM	768UL
+#define UK_FALLOC_RESERVE_HEADROOM	(UK_FALLOC_STACK_HEADROOM + 256UL)
+
+static inline void uk_falloc_probe_stack_bytes(__sz headroom)
+{
+	__uptr sp = (__uptr)uk_arch_read_sp();
+
+	if (unlikely((sp & (UK_PAGING_PAGE_SIZE - 1)) < headroom)) {
+		(void)__atomic_fetch_or((volatile char *)(sp - headroom), 0,
+					__ATOMIC_RELAXED);
+		__barrier();
+	}
+}
+
+static inline void uk_falloc_probe_stack(void)
+{
+	uk_falloc_probe_stack_bytes(UK_FALLOC_STACK_HEADROOM);
+}
+
+static inline int uk_falloc_reserve(struct uk_falloc *fa, __paddr_t *paddr,
+				    unsigned long frames, unsigned long flags,
+				    unsigned long min_free_after)
+{
+	__sz need_bytes;
+	unsigned long irqf;
+	int rc;
+
+	uk_falloc_probe_stack_bytes(UK_FALLOC_RESERVE_HEADROOM);
+	if (!min_free_after)
+		return fa->falloc(fa, paddr, frames, flags);
+	if (unlikely(frames > (__SZ_MAX >> UK_PAGING_PAGE_SHIFT) -
+			      min_free_after))
+		return -ENOMEM;
+
+	need_bytes = ((__sz)(frames + min_free_after)) << UK_PAGING_PAGE_SHIFT;
+	irqf = uk_smp_lock(&fa->reserve_lock);
+	if (__atomic_load_n(&fa->free_memory, __ATOMIC_RELAXED) >= need_bytes)
+		rc = fa->falloc(fa, paddr, frames, flags);
+	else
+		rc = -ENOMEM;
+	uk_smp_unlock(&fa->reserve_lock, irqf);
+	return rc;
+}
 
 /**
  * Allocates physical memory
@@ -192,6 +249,7 @@ static inline __paddr_t uk_falloc(struct uk_falloc *fa, unsigned long frames)
 	UK_ASSERT(fa);
 	UK_ASSERT(fa->falloc);
 
+	uk_falloc_probe_stack_bytes(UK_FALLOC_RESERVE_HEADROOM);
 	rc = fa->falloc(fa, &lpaddr, frames, 0);
 	if (unlikely(rc))
 		return UK_PAGING_PADDR_INV;

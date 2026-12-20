@@ -183,6 +183,7 @@ extern "C" {
 	UK_PAL_PAGE_HUGE_ALIGNED(val)
 
 #if !__ASSEMBLY__
+#include <uk/plat/smp.h>
 
 /**
  * UK_PAGING_VADDR_INV / UK_PAGING_PADDR_INV definitions
@@ -313,6 +314,13 @@ extern "C" {
 
 struct uk_falloc;
 
+#define UK_PAGING_PT_DEFER_MAX		512
+
+struct uk_pagetable_defer {
+	__paddr_t paddr;
+	unsigned long frames;
+};
+
 struct uk_pagetable {
 	__vaddr_t pt_vbase;
 	__paddr_t pt_pbase;
@@ -324,6 +332,23 @@ struct uk_pagetable {
 	unsigned long nr_lx_splits[UK_PAL_PT_LEVELS];
 	unsigned long nr_pt_pages[UK_PAL_PT_LEVELS];
 #endif /* CONFIG_LIBUKPAGING_STATS */
+
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+	/* See uk_paging_pt_lock() */
+	struct {
+		uk_smp_lock_t lock;
+		unsigned int owner;	/* CPU index + 1; 0 if free */
+		unsigned int depth;
+		unsigned long irqf;
+		int stale;		/* other TLBs may hold dropped PTEs */
+		int stale_all;		/* non-4K leaf or PT unlink */
+		__vaddr_t stale_va_min;
+		__vaddr_t stale_va_max;
+		__u64 full_flush_seq;
+		unsigned int nr_defer;
+		struct uk_pagetable_defer defer[UK_PAGING_PT_DEFER_MAX];
+	} sync;
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
 };
 
 /* Page operation flags */
@@ -462,6 +487,11 @@ void uk_paging_tlb_flush(void)
 struct uk_pagetable *uk_paging_pt_get_active(void);
 
 /**
+ * Returns the largest page table level supported for leaf mappings.
+ */
+unsigned int uk_paging_page_largest_level(void);
+
+/**
  * Switches the active page table to the specified one.
  *
  * @param pt
@@ -472,6 +502,63 @@ struct uk_pagetable *uk_paging_pt_get_active(void);
  *   0 on success, a non-zero value otherwise
  */
 int uk_paging_pt_set_active(struct uk_pagetable *pt);
+
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+/**
+ * Locks a page table against other CPUs, with interrupts off.  The lock
+ * nests on one CPU.  The page operations below take it themselves;
+ * callers take it to make a walk and an update atomic.
+ *
+ * While the lock is held, an operation that drops or weakens a present
+ * PTE marks the table stale, and frames it frees are held back.  The
+ * outermost unlock, or a full batch, makes every other online CPU flush
+ * its TLB (ukplat_smp_sync()) before the frames return to the
+ * allocator.  No CPU can therefore reach a reused frame through a stale
+ * translation.
+ */
+void uk_paging_pt_lock(struct uk_pagetable *pt);
+void uk_paging_pt_unlock(struct uk_pagetable *pt);
+void uk_paging_pt_flush(struct uk_pagetable *pt);
+void uk_paging_pt_mark_stale_range(struct uk_pagetable *pt, __vaddr_t vaddr,
+				   __sz len);
+void uk_paging_pt_mark_stale_global(struct uk_pagetable *pt);
+int uk_paging_pt_will_full_flush(const struct uk_pagetable *pt);
+__u64 uk_paging_pt_full_flush_seq(const struct uk_pagetable *pt);
+unsigned long uk_paging_pt_reclaim_empty(struct uk_pagetable *pt,
+					  unsigned long max_pages);
+#else /* !CONFIG_UKPLAT_SMP_SYNC */
+static inline void uk_paging_pt_lock(struct uk_pagetable *pt __unused) {}
+static inline void uk_paging_pt_unlock(struct uk_pagetable *pt __unused) {}
+static inline void uk_paging_pt_flush(struct uk_pagetable *pt __unused) {}
+static inline void uk_paging_pt_mark_stale_range(struct uk_pagetable *pt __unused,
+						 __vaddr_t vaddr __unused,
+						 __sz len __unused)
+{
+}
+static inline void uk_paging_pt_mark_stale_global(struct uk_pagetable *pt __unused)
+{
+}
+static inline int uk_paging_pt_will_full_flush(const struct uk_pagetable *pt __unused)
+{
+	return 0;
+}
+static inline __u64 uk_paging_pt_full_flush_seq(const struct uk_pagetable *pt __unused)
+{
+	return 0;
+}
+static inline unsigned long
+uk_paging_pt_reclaim_empty(struct uk_pagetable *pt __unused,
+			   unsigned long max_pages __unused)
+{
+	return 0;
+}
+#endif /* !CONFIG_UKPLAT_SMP_SYNC */
+
+/* Release @frames physical frames starting at @paddr back to @pt->fa,
+ * deferring until TLB synchronisation completes if @pt is locked.
+ */
+void uk_paging_pt_free_frames(struct uk_pagetable *pt, __paddr_t paddr,
+			      unsigned long frames);
 
 /**
  * Initializes a new page table from the currently configured page table
@@ -738,6 +825,8 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
  */
 int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 			 unsigned long pages, unsigned long flags);
+
+int uk_paging_page_split(struct uk_pagetable *pt, __vaddr_t vaddr);
 
 /**
  * Sets new attributes for a range of continuous virtual addresses. The

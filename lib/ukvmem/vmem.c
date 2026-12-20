@@ -5,7 +5,12 @@
  */
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <errno.h>
+
+struct uk_vma;
+static bool vma_rb_augment(struct uk_vma *v);
+#define UK_RB_AUGMENT_CHECK(elm) vma_rb_augment(elm)
 
 #include "vmem.h"
 
@@ -21,18 +26,118 @@
 #endif /* CONFIG_LIBUKPAGING */
 #include <uk/alloc.h>
 #include <uk/assert.h>
+#include <uk/lcpu.h>
 #include <uk/list.h>
 #include <uk/config.h>
 
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+/* Active virtual address space, one per CPU */
+static struct uk_vas *vmem_active_vas_cpu[CONFIG_UKPLAT_CPU_MAXCOUNT];
+unsigned long uk_vas_nopaging_cpu[CONFIG_UKPLAT_CPU_MAXCOUNT];
+#define vmem_active_vas	(vmem_active_vas_cpu[ukplat_smp_idx()])
+#else /* !CONFIG_UKPLAT_SMP_SYNC */
 /*
  * Pointer to currently active virtual address space.
  * TODO: This should move to a CPU-local variable
  */
 static struct uk_vas *vmem_active_vas;
+#endif /* !CONFIG_UKPLAT_SMP_SYNC */
+
+/* The VMA list of a space is guarded by the lock of its page table,
+ * a spinlock held with interrupts off: no VMA operation may sleep under
+ * it, so file mappings are refused (vfscore, posix-fdio).
+ */
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+#define vmem_lock(vas)		uk_paging_pt_lock((vas)->pt)
+#define vmem_unlock(vas)	uk_paging_pt_unlock((vas)->pt)
+#else
+#define vmem_lock(vas)		do { (void)(vas); } while (0)
+#define vmem_unlock(vas)	do { (void)(vas); } while (0)
+#endif
 
 /* Forward declarations */
 static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len);
+static void vmem_vma_destroy(struct uk_vma *vma);
 static void vmem_vma_unlink_and_free(struct uk_vma *vma);
+static struct uk_vma *vmem_vma_find(struct uk_vas *vas, __vaddr_t vaddr,
+				    __sz len);
+UK_RB_HEAD(uk_vma_tree, uk_vma);
+UK_CTASSERT(__offsetof(struct uk_vma_tree, rbh_root) == 0);
+
+static inline struct uk_vma_tree *vmem_tree(struct uk_vas *vas)
+{
+	return (struct uk_vma_tree *)&vas->vma_tree_root;
+}
+
+static __vaddr_t vma_rb_key(struct uk_vma *v)
+{
+	return v->start;
+}
+
+static int vma_rb_cmp(__vaddr_t a, __vaddr_t b)
+{
+	return (a < b) ? -1 : (a > b) ? 1 : 0;
+}
+
+static bool vma_rb_augment(struct uk_vma *v)
+{
+	struct uk_vma *prev, *left, *right;
+	__vaddr_t gap_start;
+	__sz max_gap;
+
+	if (!v)
+		return false;
+	prev = (v->vma_list.prev == &v->vas->vma_list) ?
+		__NULL : uk_list_prev_entry(v, vma_list);
+	gap_start = prev ? prev->end : 0;
+	max_gap = (v->start > gap_start) ? (v->start - gap_start) : 0;
+
+	left = UK_RB_LEFT(v, rb_entry);
+	if (left && left->rb_max_gap > max_gap)
+		max_gap = left->rb_max_gap;
+	right = UK_RB_RIGHT(v, rb_entry);
+	if (right && right->rb_max_gap > max_gap)
+		max_gap = right->rb_max_gap;
+
+	if (v->rb_max_gap == max_gap)
+		return false;
+	v->rb_max_gap = max_gap;
+	return true;
+}
+
+UK_RB_KEY_GENERATE_STATIC(uk_vma_tree, uk_vma, rb_entry,
+			  vma_rb_cmp, vma_rb_key);
+
+static void vmem_vma_tree_link_after(struct uk_vas *vas,
+				     struct uk_vma *prev_vma,
+				     struct uk_vma *vma)
+{
+	struct uk_vma *next;
+
+	uk_list_add(&vma->vma_list,
+		    prev_vma ? &prev_vma->vma_list : &vas->vma_list);
+	if (vma->vma_list.next != &vas->vma_list) {
+		next = uk_list_next_entry(vma, vma_list);
+		UK_RB_UPDATE_AUGMENT(next, rb_entry);
+	}
+
+	vma->rb_max_gap = 0;
+	if (prev_vma)
+		UK_RB_INSERT_NEXT(uk_vma_tree, vmem_tree(vas), prev_vma, vma);
+	else
+		UK_RB_INSERT(uk_vma_tree, vmem_tree(vas), vma);
+}
+
+static void vmem_vma_tree_unlink(struct uk_vas *vas, struct uk_vma *vma)
+{
+	struct uk_vma *next = (vma->vma_list.next != &vas->vma_list) ?
+		uk_list_next_entry(vma, vma_list) : __NULL;
+
+	UK_RB_REMOVE(uk_vma_tree, vmem_tree(vas), vma);
+	uk_list_del_init(&vma->vma_list);
+	if (next)
+		UK_RB_UPDATE_AUGMENT(next, rb_entry);
+}
 
 struct uk_vas *uk_vas_get_active(void)
 {
@@ -72,18 +177,41 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 	vas->flags = 0;
 
 	UK_INIT_LIST_HEAD(&vas->vma_list);
+	vas->vma_tree_root = __NULL;
 
 	return 0;
 }
+
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+static void vmem_vma_unmap_detached_unlock(struct uk_vas *vas,
+					   struct uk_list_head *list,
+					   int pt_locked);
+static void vmem_vma_destroy_list(struct uk_list_head *list);
+#endif /* CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBUKPAGING */
 
 void uk_vas_destroy(struct uk_vas *vas)
 {
 	struct uk_vma *vma, *next;
 
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+	UK_LIST_HEAD(reap);
+
+	vmem_lock(vas);
+	vas->vma_tree_root = __NULL;
+	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
+		uk_list_del(&vma->vma_list);
+		uk_list_add_tail(&vma->vma_list, &reap);
+	}
+	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
+	vmem_vma_destroy_list(&reap);
+#else
+	vas->vma_tree_root = __NULL;
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
 		vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
-		vmem_vma_unlink_and_free(vma);
+		uk_list_del_init(&vma->vma_list);
+		vmem_vma_destroy(vma);
 	}
+#endif
 
 	UK_ASSERT(uk_list_empty(&vas->vma_list));
 
@@ -106,31 +234,73 @@ static void vmem_vma_unlink_and_free(struct uk_vma *vma)
 	UK_ASSERT(vma);
 	UK_ASSERT(!uk_list_empty(&vma->vma_list));
 
-	uk_list_del(&vma->vma_list);
+	vmem_vma_tree_unlink(vma->vas, vma);
 	vmem_vma_destroy(vma);
 }
 
 static struct uk_vma *vmem_vma_find(struct uk_vas *vas, __vaddr_t vaddr,
 				    __sz len)
 {
-	struct uk_vma *vma;
+	struct uk_vma *n, *cand = __NULL;
 	__vaddr_t vstart = vaddr;
 	__vaddr_t vend = vaddr + MAX(len, (__sz)1);
 
 	UK_ASSERT(vas);
 	UK_ASSERT(vaddr <= __VADDR_MAX - len);
 
-	uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
-		if ((vend > vma->start) && (vstart < vma->end))
-			return vma;
+	n = vas->vma_tree_root;
+	while (n) {
+		if (n->end > vstart) {
+			cand = n;
+			n = UK_RB_LEFT(n, rb_entry);
+		} else {
+			n = UK_RB_RIGHT(n, rb_entry);
+		}
 	}
 
+	if (cand && cand->start < vend)
+		return cand;
 	return __NULL;
 }
 
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr)
 {
-	return vmem_vma_find(vas, vaddr, 0);
+	const struct uk_vma *vma;
+
+	vmem_lock(vas);
+	vma = vmem_vma_find(vas, vaddr, 0);
+	vmem_unlock(vas);
+	return vma;
+}
+
+#ifdef CONFIG_LIBUKPAGING
+static unsigned long vmem_reclaim_all_locked(struct uk_vas *vas)
+{
+	unsigned long freed;
+
+	if (!vas || !vas->pt)
+		return 0;
+	freed = uk_paging_pt_reclaim_empty(vas->pt, 64);
+	if (freed > 0)
+		uk_paging_pt_flush(vas->pt);
+	return freed;
+}
+#else
+static inline unsigned long
+vmem_reclaim_all_locked(struct uk_vas *vas __unused)
+{
+	return 0;
+}
+#endif /* CONFIG_LIBUKPAGING */
+
+void uk_vas_lock(struct uk_vas *vas)
+{
+	vmem_lock(vas);
+}
+
+void uk_vas_unlock(struct uk_vas *vas)
+{
+	vmem_unlock(vas);
 }
 
 static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
@@ -222,7 +392,7 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 	UK_ASSERT(vend > vstart);
 	UK_ASSERT(vstart >= vma_start->start && vstart < vma_start->end);
 	UK_ASSERT(vend > vma_end->start && vend <= vma_end->end);
-	UK_ASSERT(uk_paging_vaddr_range_isvalid(vstart, vl));
+	UK_ASSERT(uk_paging_vaddr_range_isvalid(vstart, vend - vstart));
 
 	*vaddr = vstart;
 	*len   = vend - vstart;
@@ -234,26 +404,32 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 
 static void vmem_vma_insert(struct uk_vas *vas, struct uk_vma *vma)
 {
-	struct uk_list_head *prev;
-	struct uk_vma *cur;
+	struct uk_vma *n, *next = __NULL, *prev_vma = __NULL;
 
 	UK_ASSERT(vas);
 	UK_ASSERT(uk_list_empty(&vma->vma_list));
 	UK_ASSERT(!vmem_vma_find(vas, vma->start, vma->end - vma->start));
 
-	prev = &vas->vma_list;
-	uk_list_for_each_entry(cur, &vas->vma_list, vma_list) {
-		if (vma->start < cur->end) {
-			UK_ASSERT(vma->end <= cur->start);
-
-			uk_list_add(&vma->vma_list, prev);
-			return;
+	n = vas->vma_tree_root;
+	while (n) {
+		if (vma->start < n->end) {
+			UK_ASSERT(vma->end <= n->start);
+			next = n;
+			n = UK_RB_LEFT(n, rb_entry);
+		} else {
+			prev_vma = n;
+			n = UK_RB_RIGHT(n, rb_entry);
 		}
-
-		prev = &cur->vma_list;
+	}
+	if (next) {
+		prev_vma = (next->vma_list.prev == &vas->vma_list) ?
+			__NULL : uk_list_prev_entry(next, vma_list);
+	} else if (!uk_list_empty(&vas->vma_list)) {
+		prev_vma = uk_list_last_entry(&vas->vma_list, struct uk_vma,
+					      vma_list);
 	}
 
-	uk_list_add_tail(&vma->vma_list, &vas->vma_list);
+	vmem_vma_tree_link_after(vas, prev_vma, vma);
 }
 
 static inline int vmem_vma_can_merge(struct uk_vma *vma, struct uk_vma *next)
@@ -322,6 +498,60 @@ static struct uk_vma *vmem_vma_try_merge(struct uk_vma *vma)
 	return vmem_vma_try_merge_with_prev(vma);
 }
 
+int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
+		  const struct uk_vma_ops *ops, const char *name)
+{
+	struct uk_vma *vma;
+	int rc = 0;
+
+	UK_ASSERT(ops);
+	UK_ASSERT(!ops->new && !ops->destroy);
+
+	vmem_lock(vas);
+	vma = vmem_vma_find(vas, vaddr, 0);
+	if (unlikely(!vma || vma->start != vaddr))
+		rc = -ENOENT;
+	else {
+		/* Neither type keeps state of its own in the VMA */
+		UK_ASSERT(!vma->ops->new && !vma->ops->destroy);
+		vma->ops = ops;
+		vma->name = name;
+		vmem_vma_try_merge(vma);
+	}
+	vmem_unlock(vas);
+	return rc;
+}
+
+#ifdef CONFIG_LIBUKPAGING
+static inline int vmem_vma_allow_thp(const struct uk_vma *vma)
+{
+#ifdef UK_PAGING_PAGE_LARGE_LEVEL
+	if (uk_paging_page_largest_level() < UK_PAGING_PAGE_LARGE_LEVEL ||
+	    vma->ops != &uk_vma_anon_ops || vma->page_lvl >= 0 ||
+	    (vma->flags & UK_VMA_FLAG_NOHUGEPAGE))
+		return 0;
+	if ((vma->flags & UK_VMA_FLAG_HUGEPAGE) ||
+	    (vma->flags & UK_VMA_FLAG_SHARED))
+		return 1;
+	return ukplat_smp_count() > 1 &&
+	       (vma->end - vma->start) >= (4UL << 20);
+#else
+	(void)vma;
+	return 0;
+#endif
+}
+#endif
+
+/* Argument list is empty to accept (and ignore) any number of args.
+ *
+ * Do not convert to `uk_vma_op_deny(void)` no matter how much your static code
+ * checker screams at you.
+ */
+int uk_vma_op_deny()
+{
+	return -EPERM;
+}
+
 static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 			  struct uk_vma **new_vma)
 {
@@ -337,6 +567,17 @@ static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(vma->end - vaddr,
 					    MAX(vma->page_lvl,
 						UK_PAGING_PAGE_LEVEL)));
+
+	if ((const void *)vma->ops->split == (const void *)uk_vma_op_deny)
+		return -EPERM;
+
+#ifdef CONFIG_LIBUKPAGING
+	if (vma->page_lvl < 0 && vma->vas && vma->vas->pt) {
+		rc = uk_paging_page_split(vma->vas->pt, vaddr);
+		if (unlikely(rc))
+			return rc;
+	}
+#endif
 
 	rc = VMA_SPLIT(vma, vaddr, &v);
 	if (unlikely(rc))
@@ -363,7 +604,7 @@ static int vmem_vma_split(struct uk_vma *vma, __vaddr_t vaddr,
 
 	vma->end	= vaddr;
 
-	uk_list_add(&v->vma_list, &vma->vma_list);
+	vmem_vma_tree_link_after(vma->vas, vma, v);
 
 	*new_vma = v;
 	return 0;
@@ -441,16 +682,6 @@ static int vmem_vma_split_vmas(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	return 0;
 }
 
-/* Argument list is empty to accept (and ignore) any number of args.
- *
- * Do not convert to `uk_vma_op_deny(void)` no matter how much your static code
- * checker screams at you.
- */
-int uk_vma_op_deny()
-{
-	return -EPERM;
-}
-
 int uk_vma_op_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 {
 	UK_ASSERT(vaddr >= vma->start);
@@ -492,30 +723,66 @@ static void vmem_vma_unmap_and_free(struct uk_vma *vma)
 	vmem_vma_destroy(vma);
 }
 
-static void vmem_vma_unmap_and_free_vmas(struct uk_vma *start,
-					 struct uk_vma *end)
+static void vmem_vma_detach_range(struct uk_vas *vas, struct uk_vma *start,
+				  struct uk_vma *end, struct uk_list_head *out)
 {
-	struct uk_vma *vma = start, *next;
+	struct uk_vma *cur = start, *next;
 
-	UK_ASSERT(start);
-	UK_ASSERT(end);
-
-	/* It is safe now to unmap and free the VMAs */
-	while (vma != end) {
-		next = uk_list_next_entry(vma, vma_list);
-		vmem_vma_unmap_and_free(vma);
-
-		vma = next;
+	for (;;) {
+		next = (cur == end) ? __NULL :
+			uk_list_next_entry(cur, vma_list);
+		vmem_vma_tree_unlink(vas, cur);
+		uk_list_add_tail(&cur->vma_list, out);
+		if (cur == end)
+			break;
+		cur = next;
 	}
-
-	vmem_vma_unmap_and_free(end);
 }
 
-int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
-		 unsigned long flags)
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+/* Unmap detached VMAs in @list, holding vas->pt's lock across consecutive
+ * uk_vma_op_unmap entries so one shootdown covers the whole batch.  Caller
+ * enters with @pt_locked reflecting whether vmem_lock(vas) is held, and
+ * exits unlocked.
+ */
+static void vmem_vma_unmap_detached_unlock(struct uk_vas *vas,
+					   struct uk_list_head *list,
+					   int pt_locked)
+{
+	struct uk_vma *vma;
+
+	uk_list_for_each_entry(vma, list, vma_list) {
+		if (vma->ops->unmap == uk_vma_op_unmap ||
+		    vma->ops->unmap_batch) {
+			if (!pt_locked) {
+				uk_paging_pt_lock(vas->pt);
+				pt_locked = 1;
+			}
+		} else if (pt_locked) {
+			uk_paging_pt_unlock(vas->pt);
+			pt_locked = 0;
+		}
+		vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
+	}
+	if (pt_locked)
+		uk_paging_pt_unlock(vas->pt);
+}
+
+static void vmem_vma_destroy_list(struct uk_list_head *list)
+{
+	struct uk_vma *vma, *next;
+
+	uk_list_for_each_entry_safe(vma, next, list, vma_list)
+		vmem_vma_destroy(vma);
+}
+#else /* !CONFIG_UKPLAT_SMP_SYNC || !CONFIG_LIBUKPAGING */
+static int vmem_do_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
+			 unsigned long flags)
 {
 	struct uk_vma *vma_start = __NULL, *vma_end;
 	int strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_LIST_HEAD(reap);
+	struct uk_vma *vma, *next;
 	int rc;
 
 	if (unlikely(len == 0))
@@ -530,46 +797,113 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		return rc;
 	}
 
-	/* Unlink all VMAs starting from vma_start to vma_end */
-	vma_start->vma_list.prev->next = vma_end->vma_list.next;
-	vma_end->vma_list.next->prev   = vma_start->vma_list.prev;
-
-	vmem_vma_unmap_and_free_vmas(vma_start, vma_end);
+	vmem_vma_detach_range(vas, vma_start, vma_end, &reap);
+	uk_list_for_each_entry_safe(vma, next, &reap, vma_list)
+		vmem_vma_unmap_and_free(vma);
 
 	return 0;
+}
+#endif /* !CONFIG_UKPLAT_SMP_SYNC || !CONFIG_LIBUKPAGING */
+
+int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
+		 unsigned long flags)
+{
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+	struct uk_vma *vma_start = __NULL, *vma_end;
+	int strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
+	UK_LIST_HEAD(reap);
+	int rc;
+
+	if (unlikely(len == 0))
+		return 0;
+
+	vmem_lock(vas);
+	if (vas->pt && vas->pt->fa &&
+	    __atomic_load_n(&vas->pt->fa->free_memory, __ATOMIC_RELAXED) <
+		    (8UL << UK_PAGING_PAGE_SHIFT))
+		(void)vmem_reclaim_all_locked(vas);
+	rc = vmem_vma_split_vmas(vas, vaddr, len, __NULL,
+				 &vma_start, &vma_end, strict);
+	if (unlikely(rc == -ENOMEM) && vmem_reclaim_all_locked(vas) > 0)
+		rc = vmem_vma_split_vmas(vas, vaddr, len, __NULL,
+					 &vma_start, &vma_end, strict);
+	if (unlikely(rc)) {
+		vmem_unlock(vas);
+		return (rc == -ENOENT && !strict) ? 0 : rc;
+	}
+	vmem_vma_detach_range(vas, vma_start, vma_end, &reap);
+	vmem_vma_unmap_detached_unlock(vas, &reap, 1);
+	vmem_vma_destroy_list(&reap);
+	return 0;
+#else
+	int rc;
+
+	vmem_lock(vas);
+	rc = vmem_do_unmap(vas, vaddr, len, flags);
+	vmem_unlock(vas);
+	return rc;
+#endif
+}
+
+static __vaddr_t vma_rb_find_gap(struct uk_vas *vas, struct uk_vma *n,
+				 __vaddr_t base, __sz align, __sz len)
+{
+	struct uk_vma *left, *right, *prev;
+	__vaddr_t va, gap_start;
+
+	if (!n || n->rb_max_gap < len)
+		return UK_PAGING_VADDR_INV;
+
+	left = UK_RB_LEFT(n, rb_entry);
+	if (left && left->rb_max_gap >= len &&
+	    n->start > base && n->start - base >= len) {
+		va = vma_rb_find_gap(vas, left, base, align, len);
+		if (va != UK_PAGING_VADDR_INV)
+			return va;
+	}
+
+	if (n->start > base && n->start - base >= len) {
+		prev = (n->vma_list.prev == &vas->vma_list) ?
+			__NULL : uk_list_prev_entry(n, vma_list);
+		gap_start = prev ? MAX(prev->end, base) : base;
+		if (likely(gap_start <= __VADDR_MAX - align)) {
+			va = ALIGN_UP(gap_start, align);
+			if (va <= __VADDR_MAX - len && va + len <= n->start)
+				return va;
+		}
+	}
+
+	right = UK_RB_RIGHT(n, rb_entry);
+	if (right && right->rb_max_gap >= len)
+		return vma_rb_find_gap(vas, right, base, align, len);
+
+	return UK_PAGING_VADDR_INV;
 }
 
 static __vaddr_t vmem_first_fit(struct uk_vas *vas, __vaddr_t base, __sz align,
 				__sz len)
 {
-	__vaddr_t vaddr = base;
-	struct uk_vma *cur;
+	__vaddr_t vaddr;
+	struct uk_vma *last;
 
 	UK_ASSERT(vas);
 
-	/* Since we are scanning the VAS for an empty address range, we need
-	 * to be careful not to overflow. Checks are thus always active and not
-	 * just asserts.
-	 */
-	uk_list_for_each_entry(cur, &vas->vma_list, vma_list) {
-		if (unlikely(vaddr > __VADDR_MAX - align))
-			return UK_PAGING_VADDR_INV;
+	vaddr = vma_rb_find_gap(vas, vas->vma_tree_root, base, align, len);
+	if (vaddr != UK_PAGING_VADDR_INV)
+		return vaddr;
 
-		vaddr = ALIGN_UP(vaddr, align);
-
-		if (unlikely(vaddr > __VADDR_MAX - len))
-			return UK_PAGING_VADDR_INV;
-
-		if (vaddr + len <= cur->start)
-			return vaddr;
-
-		vaddr = MAX(cur->end, base);
-	}
+	last = uk_list_empty(&vas->vma_list) ? __NULL :
+		uk_list_last_entry(&vas->vma_list, struct uk_vma, vma_list);
+	vaddr = last ? MAX(last->end, base) : base;
 
 	if (unlikely(vaddr > __VADDR_MAX - align))
 		return UK_PAGING_VADDR_INV;
 
-	return ALIGN_UP(vaddr, align);
+	vaddr = ALIGN_UP(vaddr, align);
+	if (unlikely(vaddr > __VADDR_MAX - len))
+		return UK_PAGING_VADDR_INV;
+
+	return vaddr;
 }
 
 #if CONFIG_LIBUKVMEM_RESERVE_PAGES
@@ -603,16 +937,30 @@ static int vmem_fault_in_kernel(struct uk_lcpu_regs *regs)
  * program's fails instead, which ends it; a populate request (no @regs)
  * leaves the page to be faulted in when touched.
  */
+static unsigned long vmem_vma_reserve_pages(struct uk_vma *vma,
+					    struct uk_lcpu_regs *regs)
+{
+#if CONFIG_LIBUKVMEM_RESERVE_PAGES
+	if (vma->owner && (!regs || !vmem_fault_in_kernel(regs)))
+		return (unsigned long)CONFIG_LIBUKVMEM_RESERVE_PAGES;
+#else /* !CONFIG_LIBUKVMEM_RESERVE_PAGES */
+	(void)vma;
+	(void)regs;
+#endif /* !CONFIG_LIBUKVMEM_RESERVE_PAGES */
+	return 0;
+}
+
 static int vmem_vma_reserved(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
 #if CONFIG_LIBUKVMEM_RESERVE_PAGES
 	struct uk_falloc *fa = vma->vas->pt->fa;
 
-	return vma->owner &&
-	       fa->free_memory < fault->len +
-	       ((__sz)CONFIG_LIBUKVMEM_RESERVE_PAGES << UK_PAGING_PAGE_SHIFT) &&
-	       (!fault->regs || !vmem_fault_in_kernel(fault->regs));
+	return fault->reserve_pages &&
+	       __atomic_load_n(&fa->free_memory, __ATOMIC_RELAXED) <
+	       fault->len + (fault->reserve_pages << UK_PAGING_PAGE_SHIFT);
 #else /* !CONFIG_LIBUKVMEM_RESERVE_PAGES */
+	(void)vma;
+	(void)fault;
 	return 0;
 #endif /* !CONFIG_LIBUKVMEM_RESERVE_PAGES */
 }
@@ -634,6 +982,7 @@ static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 		.pte   = *pte,
 		.level = level,
 		.regs  = __NULL,
+		.reserve_pages = vmem_vma_reserve_pages(vma, __NULL),
 	};
 	int rc;
 
@@ -657,8 +1006,16 @@ static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 
 	rc = vma->ops->fault(vma, &fault);
 	if (unlikely(rc)) {
-		if (rc == -ENOMEM)
+		if (rc == -ENOMEM) {
+			if ((level > UK_PAGING_PAGE_LEVEL &&
+			     vma->page_lvl < 0) ||
+			    vma->ops != &uk_vma_anon_ops)
+				return UK_PAGING_PAGE_MAPX_ETOOBIG;
+			if (fault.reserve_pages &&
+			    vmem_vma_reserved(vma, &fault))
+				return VMEM_POPULATE_STOP;
 			return UK_PAGING_PAGE_MAPX_ETOOBIG;
+		}
 
 		return rc;
 	}
@@ -671,12 +1028,13 @@ static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 	return 0;
 }
 
-int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
-		     unsigned long attr, unsigned long flags, const char *name,
-		     const struct uk_vma_ops *ops, void *args,
-		     const void *owner)
+static int vmem_do_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
+			     unsigned long attr, unsigned long flags,
+			     const char *name, const struct uk_vma_ops *ops,
+			     void *args, const void *owner)
 {
 	unsigned int order = UK_VMA_MAP_SIZE_TO_ORDER(flags);
+	unsigned int align_order = UK_VMA_MAP_ALIGN_TO_ORDER(flags);
 	int rc, to_lvl, algn_lvl, strict;
 	struct uk_vma *vma_start = __NULL;
 	struct uk_vma *vma_end = __NULL;
@@ -684,6 +1042,7 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	unsigned long extf;
 	unsigned long flgs;
 	__vaddr_t va, base;
+	__sz va_align;
 
 	UK_ASSERT(vas);
 	UK_ASSERT(vaddr);
@@ -705,21 +1064,51 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(len, algn_lvl)))
 		return -EINVAL;
 
+	va_align = UK_PAGING_PAGE_Lx_SIZE(algn_lvl);
+	if (align_order > 0) {
+		if (unlikely(align_order < UK_PAGING_PAGE_SHIFT ||
+			     align_order >= sizeof(__sz) * 8))
+			return -EINVAL;
+		va_align = MAX(va_align, (__sz)1UL << align_order);
+	}
+
 	va = *vaddr;
 	if (va == UK_PAGING_VADDR_ANY) {
 		/* Select the first virtual address range starting at the
 		 * mapping base that can accommodate the requested VMA.
+		 * On APs, prefer a per-CPU 64 GiB sub-arena so concurrent
+		 * processes reuse CPU-local page-table subtrees.
 		 */
 		base = (ops->get_base) ? ops->get_base(vas, args, flags) :
 					 vas->vma_base;
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+		if (!ops->get_base && ukplat_smp_idx() > 0) {
+			__vaddr_t ap_base = base +
+				((__vaddr_t)ukplat_smp_idx() << 36);
 
-		va = vmem_first_fit(vas, base, UK_PAGING_PAGE_Lx_SIZE(algn_lvl),
-				    len);
+			if (ap_base > base &&
+			    uk_paging_vaddr_range_isvalid(ap_base, len)) {
+				va = vmem_first_fit(vas, ap_base, va_align,
+						    len);
+				if (va != UK_PAGING_VADDR_INV &&
+				    uk_paging_vaddr_range_isvalid(va, len))
+					goto found_va;
+			}
+		}
+#endif
+		va = vmem_first_fit(vas, base, va_align, len);
 		if (unlikely(va == UK_PAGING_VADDR_INV))
 			return -ENOMEM;
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+found_va:
+		;
+#endif
 	} else {
-		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl)))
+		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl) ||
+			     (va & (va_align - 1))))
 			return -EINVAL;
+		if (unlikely(va > __VADDR_MAX - len))
+			return -ENOMEM;
 
 		/* The caller specified an exact address to map to. We only
 		 * allow this if the mapping does not collide with other
@@ -730,9 +1119,21 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 			if (unlikely(!(flags & UK_VMA_MAP_REPLACE)))
 				return -EEXIST;
 
+#ifdef CONFIG_LIBUKPAGING
+			if (vas->pt && vas->pt->fa &&
+			    __atomic_load_n(&vas->pt->fa->free_memory,
+					    __ATOMIC_RELAXED) <
+				    (8UL << UK_PAGING_PAGE_SHIFT))
+				(void)vmem_reclaim_all_locked(vas);
+#endif
 			strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
 			rc = vmem_vma_split_vmas(vas, va, len, __NULL,
 						 &vma_start, &vma_end, strict);
+			if (unlikely(rc == -ENOMEM) &&
+			    vmem_reclaim_all_locked(vas) > 0)
+				rc = vmem_vma_split_vmas(vas, va, len, __NULL,
+							 &vma_start, &vma_end,
+							 strict);
 			if (unlikely(rc))
 				return rc;
 
@@ -780,13 +1181,17 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	 * the page table.
 	 */
 	if (vma_start) {
+		UK_LIST_HEAD(repl);
+		struct uk_vma *rv, *rnext;
+
 		UK_ASSERT(vma_end);
 
-		/* Unlink all VMAs starting from vma_start to vma_end */
-		vma_start->vma_list.prev->next = vma_end->vma_list.next;
-		vma_end->vma_list.next->prev   = vma_start->vma_list.prev;
-
-		vmem_vma_unmap_and_free_vmas(vma_start, vma_end);
+		vmem_vma_detach_range(vas, vma_start, vma_end, &repl);
+		uk_list_for_each_entry_safe(rv, rnext, &repl, vma_list)
+			vmem_vma_unmap_and_free(rv);
+#ifdef CONFIG_LIBUKPAGING
+		uk_paging_pt_flush(vas->pt);
+#endif
 	}
 
 	UK_ASSERT(vmem_vma_find(vas, va, len) == __NULL);
@@ -808,6 +1213,12 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 
 	if (flags & UK_VMA_MAP_UNINITIALIZED)
 		vma->flags |= UK_VMA_FLAG_UNINITIALIZED;
+	if (flags & UK_VMA_MAP_SHARED)
+		vma->flags |= UK_VMA_FLAG_SHARED;
+	if (flags & UK_VMA_MAP_HUGEPAGE)
+		vma->flags |= UK_VMA_FLAG_HUGEPAGE;
+	if (flags & UK_VMA_MAP_NOHUGEPAGE)
+		vma->flags |= UK_VMA_FLAG_NOHUGEPAGE;
 
 	if (flags & UK_VMA_MAP_POPULATE) {
 		UK_ASSERT(vma->ops->fault);
@@ -815,6 +1226,11 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 		if (vma->page_lvl >= 0) {
 			/* Enforce desired page size when populating the VMA */
 			flgs = UK_PAGING_PAGE_FLAG_SIZE(vma->page_lvl) |
+				UK_PAGING_PAGE_FLAG_FORCE_SIZE;
+		} else if (vma->ops == &uk_vma_stack_ops ||
+			   (vma->ops == &uk_vma_anon_ops &&
+			    !vmem_vma_allow_thp(vma))) {
+			flgs = UK_PAGING_PAGE_FLAG_SIZE(UK_PAGING_PAGE_LEVEL) |
 				UK_PAGING_PAGE_FLAG_FORCE_SIZE;
 		} else {
 			flgs = 0;
@@ -829,6 +1245,22 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 					 });
 		if (rc == VMEM_POPULATE_STOP)
 			rc = 0;
+		if (unlikely(rc == -ENOMEM)) {
+			if (vmem_reclaim_all_locked(vas) > 0) {
+				VMA_UNMAP(vma, vma->start, uk_vma_len(vma));
+				uk_paging_pt_flush(vas->pt);
+				rc = uk_paging_page_mapx(
+					vas->pt, vma->start, 0,
+					len >> UK_PAGING_PAGE_Lx_SHIFT(algn_lvl),
+					vma->attr, flgs,
+					&(struct uk_paging_page_mapx){
+						.map = vmem_mapx_populate,
+						.ctx = vma,
+					});
+				if (rc == VMEM_POPULATE_STOP)
+					rc = 0;
+			}
+		}
 		if (unlikely(rc)) {
 			/* If the address range replaces existing mappings, we
 			 * have an unrecoverable error and the address range
@@ -851,6 +1283,20 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	return 0;
 }
 
+int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
+		     unsigned long attr, unsigned long flags, const char *name,
+		     const struct uk_vma_ops *ops, void *args,
+		     const void *owner)
+{
+	int rc;
+
+	vmem_lock(vas);
+	rc = vmem_do_map_owned(vas, vaddr, len, attr, flags, name, ops, args,
+			       owner);
+	vmem_unlock(vas);
+	return rc;
+}
+
 int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	       unsigned long attr, unsigned long flags, const char *name,
 	       const struct uk_vma_ops *ops, void *args)
@@ -864,21 +1310,26 @@ void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner)
 	struct uk_vma *vma, *next;
 	UK_LIST_HEAD(owned);
 
-	UK_ASSERT(owner);
-
-	/* Unlink them all first, as uk_vma_unmap() does: unmapping a VMA
-	 * can sleep (a file's), and the list may change meanwhile. Whole
-	 * VMAs only, so there is nothing to split.
-	 */
+	UK_ASSERT(vas && owner);
+	vmem_lock(vas);
 	uk_list_for_each_entry_safe(vma, next, &vas->vma_list, vma_list) {
 		if (vma->owner != owner)
 			continue;
-		uk_list_del(&vma->vma_list);
+		vmem_vma_tree_unlink(vas, vma);
 		uk_list_add_tail(&vma->vma_list, &owned);
 	}
-
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(CONFIG_LIBUKPAGING)
+	if (uk_list_empty(&owned)) {
+		vmem_unlock(vas);
+		return;
+	}
+	vmem_vma_unmap_detached_unlock(vas, &owned, 1);
+	vmem_vma_destroy_list(&owned);
+#else
 	uk_list_for_each_entry_safe(vma, next, &owned, vma_list)
 		vmem_vma_unmap_and_free(vma);
+	vmem_unlock(vas);
+#endif
 }
 
 int uk_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
@@ -888,47 +1339,42 @@ int uk_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
 	return uk_paging_page_set_attr(vma->vas->pt, vma->start, pgs, attr, 0);
 }
 
-static void vmem_vma_set_attr(struct uk_vma *vma, unsigned long attr)
+static int vmem_vma_set_attr(struct uk_vma *vma, unsigned long attr)
 {
 	int rc;
 
 	UK_ASSERT(vma);
 
 	if (vma->attr == attr)
-		return;
+		return 0;
 
 	/* Do not change attributes if there is no VMA handler for this */
 	if (!vma->ops->set_attr)
-		return;
+		return 0;
 
 	rc = VMA_SETATTR(vma, attr);
-	if (unlikely(rc)) {
-		/* We consider a failure to set attributes in an address range
-		 * as fatal to simplify error handling. In contrast to unmap(),
-		 * this can be changed if necessary.
-		 */
-		UK_CRASH("Failed to set attributes in address range "
-			 "0x%" __PRIvaddr "-0x%" __PRIvaddr " to 0x%lx: %d",
-			 vma->start, vma->end, attr, rc);
-	}
+	if (unlikely(rc))
+		return rc;
 
 	vma->attr = attr;
+	return 0;
 }
 
-static void vmem_vma_set_attr_vmas(struct uk_vma *start, struct uk_vma *end,
-				   unsigned long attr)
+static int vmem_vma_set_attr_vmas(struct uk_vma *start, struct uk_vma *end,
+				  unsigned long attr)
 {
 	struct uk_vma *vma = start;
+	int rc = 0;
 
 	UK_ASSERT(start);
 	UK_ASSERT(end);
 
-	while (vma != end) {
-		vmem_vma_set_attr(vma, attr);
+	for (;;) {
+		rc = vmem_vma_set_attr(vma, attr);
+		if (unlikely(rc) || vma == end)
+			break;
 		vma = uk_list_next_entry(vma, vma_list);
 	}
-
-	vmem_vma_set_attr(end, attr);
 
 	/* Do a second pass and try to merge VMAs */
 	vma = vmem_vma_try_merge_with_next(end);
@@ -941,10 +1387,11 @@ static void vmem_vma_set_attr_vmas(struct uk_vma *start, struct uk_vma *end,
 	}
 
 	vmem_vma_try_merge_with_prev(end);
+	return rc;
 }
 
-int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
-		    unsigned long attr, unsigned long flags)
+static int vmem_do_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
+			    unsigned long attr, unsigned long flags)
 {
 	struct uk_vma *vma_start = __NULL, *vma_end;
 	int strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
@@ -962,9 +1409,20 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		return rc;
 	}
 
-	vmem_vma_set_attr_vmas(vma_start, vma_end, attr);
+	return vmem_vma_set_attr_vmas(vma_start, vma_end, attr);
+}
 
-	return 0;
+int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
+		    unsigned long attr, unsigned long flags)
+{
+	int rc;
+
+	vmem_lock(vas);
+	rc = vmem_do_set_attr(vas, vaddr, len, attr, flags);
+	if (unlikely(rc == -ENOMEM) && vmem_reclaim_all_locked(vas) > 0)
+		rc = vmem_do_set_attr(vas, vaddr, len, attr, flags);
+	vmem_unlock(vas);
+	return rc;
 }
 
 static int vmem_mapx_advise(struct uk_pagetable *pt,
@@ -982,7 +1440,8 @@ static int vmem_mapx_advise(struct uk_pagetable *pt,
 	if (unlikely(rc))
 		return rc;
 
-	if (UK_PAGING_PT_Lx_PTE_PRESENT(opte, level))
+	if (UK_PAGING_PT_Lx_PTE_PRESENT(opte, level) &&
+	    UK_PAGING_PAGE_Lx_IS(opte, level))
 		return UK_PAGING_PAGE_MAPX_ESKIP;
 
 	return vmem_mapx_populate(pt, vaddr, pt_vaddr, level, pte, user);
@@ -995,12 +1454,27 @@ int uk_vma_op_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 	unsigned long flgs;
 	int rc;
 
+	if (vma->ops == &uk_vma_anon_ops && vma->page_lvl < 0) {
+		if (advice & UK_VMA_ADV_HUGEPAGE)
+			vma->flags = (vma->flags & ~UK_VMA_FLAG_NOHUGEPAGE) |
+				     UK_VMA_FLAG_HUGEPAGE;
+		else if (advice & UK_VMA_ADV_NOHUGEPAGE)
+			vma->flags = (vma->flags & ~UK_VMA_FLAG_HUGEPAGE) |
+				     UK_VMA_FLAG_NOHUGEPAGE;
+	}
+
 	/* WILLNEED takes precedence over DONTNEED */
 	if (advice & UK_VMA_ADV_WILLNEED) {
 		if (vma->page_lvl >= 0) {
 			flgs = UK_PAGING_PAGE_FLAG_SIZE(vma->page_lvl) |
 				UK_PAGING_PAGE_FLAG_FORCE_SIZE;
 			lvl  = vma->page_lvl;
+		} else if (vma->ops == &uk_vma_stack_ops ||
+			   (vma->ops == &uk_vma_anon_ops &&
+			    !vmem_vma_allow_thp(vma))) {
+			flgs = UK_PAGING_PAGE_FLAG_SIZE(UK_PAGING_PAGE_LEVEL) |
+				UK_PAGING_PAGE_FLAG_FORCE_SIZE;
+			lvl  = UK_PAGING_PAGE_LEVEL;
 		} else {
 			flgs = 0;
 			lvl  = UK_PAGING_PAGE_LEVEL;
@@ -1030,8 +1504,6 @@ int uk_vma_op_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 			return rc;
 	}
 
-	/* Add further advices here */
-
 	return 0;
 }
 
@@ -1049,11 +1521,30 @@ static int vmem_vma_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 	return VMA_ADVISE(vma, vaddr, len, advice);
 }
 
-int uk_vma_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
-		  unsigned long advice, unsigned long flags)
+static int vmem_vma_need_adv_split(const struct uk_vma *vma,
+				   unsigned long advice)
+{
+	unsigned long next_flags;
+
+	if (vma->ops != &uk_vma_anon_ops || vma->page_lvl >= 0)
+		return 0;
+	if (advice & UK_VMA_ADV_HUGEPAGE)
+		next_flags = (vma->flags & ~UK_VMA_FLAG_NOHUGEPAGE) |
+			     UK_VMA_FLAG_HUGEPAGE;
+	else if (advice & UK_VMA_ADV_NOHUGEPAGE)
+		next_flags = (vma->flags & ~UK_VMA_FLAG_HUGEPAGE) |
+			     UK_VMA_FLAG_NOHUGEPAGE;
+	else
+		return 0;
+	return next_flags != vma->flags;
+}
+
+static int vmem_do_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
+			  unsigned long advice, unsigned long flags)
 {
 	struct uk_vma *vma_start = __NULL, *vma_end, *vma;
 	int strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
+	int split_flags = 0;
 	__vaddr_t vend;
 	int rc;
 
@@ -1070,7 +1561,30 @@ int uk_vma_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	}
 
 	vend = vaddr + len;
-	vma  = vma_start;
+	if (advice & (UK_VMA_ADV_HUGEPAGE | UK_VMA_ADV_NOHUGEPAGE)) {
+		if (vaddr > vma_start->start &&
+		    vmem_vma_need_adv_split(vma_start, advice)) {
+			rc = vmem_vma_split(vma_start, vaddr, &vma);
+			if (unlikely(rc))
+				return rc;
+			if (vma_start == vma_end)
+				vma_end = vma;
+			vma_start = vma;
+			split_flags = 1;
+		}
+		if (vend < vma_end->end &&
+		    vmem_vma_need_adv_split(vma_end, advice)) {
+			rc = vmem_vma_split(vma_end, vend, &vma);
+			if (unlikely(rc)) {
+				if (split_flags)
+					vmem_vma_try_merge(vma_start);
+				return rc;
+			}
+			split_flags = 1;
+		}
+	}
+
+	vma = vma_start;
 	while (vma != vma_end) {
 		rc = vmem_vma_advise(vma, vaddr, vma->end - vaddr, advice);
 		if (unlikely(rc))
@@ -1080,7 +1594,34 @@ int uk_vma_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		vaddr = vma->start;
 	}
 
-	return vmem_vma_advise(vma, vaddr, vend - vaddr, advice);
+	rc = vmem_vma_advise(vma, vaddr, vend - vaddr, advice);
+	if (unlikely(rc))
+		return rc;
+
+	if (advice & (UK_VMA_ADV_HUGEPAGE | UK_VMA_ADV_NOHUGEPAGE)) {
+		vma = vmem_vma_try_merge_with_next(vma_end);
+		UK_ASSERT(vma == vma_end);
+		vma = vma_start;
+		while (vma != vma_end) {
+			vma = vmem_vma_try_merge_with_prev(vma);
+			vma = uk_list_next_entry(vma, vma_list);
+		}
+		vmem_vma_try_merge_with_prev(vma_end);
+	}
+	return 0;
+}
+
+int uk_vma_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
+		  unsigned long advice, unsigned long flags)
+{
+	int rc;
+
+	vmem_lock(vas);
+	rc = vmem_do_advise(vas, vaddr, len, advice, flags);
+	if (unlikely(rc == -ENOMEM) && vmem_reclaim_all_locked(vas) > 0)
+		rc = vmem_do_advise(vas, vaddr, len, advice, flags);
+	vmem_unlock(vas);
+	return rc;
 }
 
 #ifdef CONFIG_LIBUKPAGING
@@ -1128,24 +1669,35 @@ struct mapx_pagefault_ctx {
 };
 
 static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
-			       __vaddr_t vaddr, __vaddr_t pt_vaddr __unused,
+			       __vaddr_t vaddr, __vaddr_t pt_vaddr,
 			       unsigned int level, __pte_t *pte, void *user)
 {
 	struct mapx_pagefault_ctx *ctx = (struct mapx_pagefault_ctx *)user;
+	__pte_t opte;
+	int rc;
+
+	UK_ASSERT(ctx->vma->ops);
+	UK_ASSERT(ctx->vma->ops->fault);
+
+	rc = uk_paging_pte_read(pt_vaddr, level,
+				UK_PAGING_PT_Lx_IDX(vaddr, level), &opte);
+	if (unlikely(rc))
+		return rc;
+	if (UK_PAGING_PT_Lx_PTE_PRESENT(opte, level) &&
+	    UK_PAGING_PAGE_Lx_IS(opte, level))
+		return UK_PAGING_PAGE_MAPX_ESKIP;
+
 	struct uk_vm_fault fault = {
 		.vaddr = ctx->vaddr,
 		.vbase = vaddr,
 		.len   = UK_PAGING_PAGE_Lx_SIZE(level),
 		.paddr = UK_PAGING_PT_Lx_PTE_PADDR(*pte, level),
-		.type  = ctx->type,
+		.type  = ctx->type | UK_VMA_FAULT_NONPRESENT,
 		.pte   = *pte,
 		.level = level,
 		.regs  = ctx->regs,
+		.reserve_pages = vmem_vma_reserve_pages(ctx->vma, ctx->regs),
 	};
-	int rc;
-
-	UK_ASSERT(ctx->vma->ops);
-	UK_ASSERT(ctx->vma->ops->fault);
 
 	/* A smaller page may fit; with none, the fault fails with -ENOMEM */
 	if (vmem_vma_reserved(ctx->vma, &fault))
@@ -1167,12 +1719,172 @@ static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
 	return 0;
 }
 
-int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
-		   struct uk_lcpu_regs *regs)
+#ifdef UK_PAGING_PAGE_LARGE_LEVEL
+/* Zero @bytes using general-purpose registers only (-mgeneral-regs-only ISR
+ * unit), polling ukplat_smp_poll() every 64 KiB so peer TLB shootdowns never
+ * wait while host Stage-2 faults in 2 MiB of fresh scratch memory.
+ */
+static void vmem_zero_large_unlocked(__vaddr_t kva, __sz bytes)
+{
+	const __sz chunk = 16UL * UK_PAGING_PAGE_SIZE;
+	__sz off = 0;
+
+	while (off < bytes) {
+		__sz cur = MIN(chunk, bytes - off);
+#if defined(__x86_64__)
+		void *dst = (void *)(kva + off);
+		unsigned long qwords = cur >> 3;
+
+		__asm__ __volatile__("xorl %%eax, %%eax\n\t"
+				     "rep stosq"
+				     : "+D"(dst), "+c"(qwords)
+				     :
+				     : "rax", "memory", "cc");
+#else
+		__u64 *dst = (__u64 *)(kva + off);
+		__sz i, qwords = cur >> 3;
+
+		for (i = 0; i < qwords; i++)
+			dst[i] = 0;
+#endif
+		ukplat_smp_poll();
+		off += cur;
+	}
+}
+
+static int vmem_try_anon_thp_fault(struct uk_vas *vas, struct uk_pagetable *pt,
+				   __vaddr_t vaddr, unsigned int type,
+				   struct uk_lcpu_regs *regs,
+				   struct mapx_pagefault_ctx *ctx)
+{
+	const unsigned long thp_pages =
+		UK_PAGING_PAGE_LARGE_SIZE >> UK_PAGING_PAGE_SHIFT;
+	__vaddr_t vbase_2m = UK_PAGING_PAGE_LARGE_ALIGN_DOWN(vaddr);
+	__vaddr_t child_v = UK_PAGING_VADDR_INV;
+	unsigned long reserve_pages;
+	unsigned int wlvl;
+	__paddr_t paddr = UK_PAGING_PADDR_ANY;
+	__pte_t wpte;
+	int need_zero, can_unlock = 1;
+	int rc;
+
+	if (vbase_2m < ctx->vma->start ||
+	    ctx->vma->end - vbase_2m < UK_PAGING_PAGE_LARGE_SIZE)
+		return -EEXIST;
+
+	wlvl = UK_PAGING_PAGE_LEVEL;
+	if (uk_paging_pt_walk(pt, vbase_2m, &wlvl, &child_v, &wpte) == 0) {
+		if (wlvl > UK_PAGING_PAGE_LEVEL) {
+			if (UK_PAGING_PT_Lx_PTE_PRESENT(wpte, wlvl))
+				return 0;
+		} else {
+			unsigned int ci;
+
+			for (ci = 0;
+			     ci < UK_PAGING_PT_Lx_PTES(UK_PAGING_PAGE_LEVEL);
+			     ci++) {
+				__pte_t cpte;
+
+				if (uk_paging_pte_read(child_v,
+						       UK_PAGING_PAGE_LEVEL,
+						       ci, &cpte) ||
+				    cpte != UK_PAGING_PT_Lx_PTE_INVALID(
+						    UK_PAGING_PAGE_LEVEL))
+					return -EEXIST;
+			}
+		}
+	}
+
+	reserve_pages = vmem_vma_reserve_pages(ctx->vma, regs);
+#if CONFIG_LIBUKVMEM_RESERVE_PAGES
+	if (reserve_pages &&
+	    __atomic_load_n(&pt->fa->free_memory, __ATOMIC_RELAXED) <
+	    UK_PAGING_PAGE_LARGE_SIZE +
+	    (reserve_pages << UK_PAGING_PAGE_SHIFT))
+		return -ENOMEM;
+#endif
+	need_zero = !(ctx->vma->flags & UK_VMA_FLAG_UNINITIALIZED);
+
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+	can_unlock = (pt->sync.depth == 1);
+#endif
+	if (!can_unlock)
+		return -EEXIST;
+
+	vmem_unlock(vas);
+	rc = uk_falloc_reserve(pt->fa, &paddr, thp_pages, FALLOC_FLAG_ALIGNED,
+			       reserve_pages);
+	if (rc == 0 && need_zero) {
+		__vaddr_t kva = uk_paging_page_kmap(pt, paddr, thp_pages, 0);
+
+		if (unlikely(kva == UK_PAGING_VADDR_INV)) {
+			pt->fa->ffree(pt->fa, paddr, thp_pages);
+			rc = -ENOMEM;
+		} else {
+			vmem_zero_large_unlocked(kva,
+						 UK_PAGING_PAGE_LARGE_SIZE);
+			uk_paging_page_kunmap(pt, kva, thp_pages, 0);
+		}
+	}
+	vmem_lock(vas);
+
+	ctx->vma = vmem_vma_find(vas, vaddr, 0);
+	if (unlikely(!ctx->vma ||
+		     !vmem_access_allowed(ctx->vma->attr, type) ||
+		     !ctx->vma->ops->fault)) {
+		if (rc == 0) {
+			vmem_unlock(vas);
+			pt->fa->ffree(pt->fa, paddr, thp_pages);
+			vmem_lock(vas);
+		}
+		return -EFAULT;
+	}
+
+	wlvl = UK_PAGING_PAGE_LEVEL;
+	if (uk_paging_pt_walk(pt, UK_PAGING_PAGE_ALIGN_DOWN(vaddr),
+			      &wlvl, __NULL, &wpte) == 0 &&
+	    UK_PAGING_PT_Lx_PTE_PRESENT(wpte, wlvl)) {
+		if (rc == 0) {
+			vmem_unlock(vas);
+			pt->fa->ffree(pt->fa, paddr, thp_pages);
+			vmem_lock(vas);
+		}
+		return 0;
+	}
+
+	if (rc != 0)
+		return rc;
+
+	if (!vmem_vma_allow_thp(ctx->vma) ||
+	    (!need_zero && !(ctx->vma->flags & UK_VMA_FLAG_UNINITIALIZED)) ||
+	    vbase_2m < ctx->vma->start ||
+	    ctx->vma->end - vbase_2m < UK_PAGING_PAGE_LARGE_SIZE) {
+		rc = -EEXIST;
+	} else {
+		rc = uk_paging_page_map(
+			pt, vbase_2m, paddr, 1, ctx->vma->attr,
+			UK_PAGING_PAGE_FLAG_SIZE(UK_PAGING_PAGE_LARGE_LEVEL) |
+			UK_PAGING_PAGE_FLAG_FORCE_SIZE);
+	}
+	if (unlikely(rc != 0)) {
+		vmem_unlock(vas);
+		pt->fa->ffree(pt->fa, paddr, thp_pages);
+		vmem_lock(vas);
+		ctx->vma = vmem_vma_find(vas, vaddr, 0);
+		if (unlikely(!ctx->vma ||
+			     !vmem_access_allowed(ctx->vma->attr, type) ||
+			     !ctx->vma->ops->fault))
+			return -EFAULT;
+	}
+	return rc;
+}
+#endif /* UK_PAGING_PAGE_LARGE_LEVEL */
+
+static int vmem_do_pagefault(struct uk_vas *vas, __vaddr_t vaddr,
+			     unsigned int type, struct uk_lcpu_regs *regs)
 {
 	const unsigned int demand_lvl =
 		UK_PAGING_PAGE_SHIFT_Lx(CONFIG_LIBUKVMEM_DEMAND_PAGE_IN_SIZE);
-	struct uk_vas *vas;
 	struct uk_pagetable *pt;
 	struct mapx_pagefault_ctx ctx = {
 		.vaddr = vaddr,
@@ -1187,11 +1899,6 @@ int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 	unsigned int lvl = UK_PAGING_PAGE_LEVEL;
 	unsigned long flags;
 	int rc;
-
-	/* Check if a virtual address space is set */
-	vas = uk_vas_get_active();
-	if (unlikely(!vas || vas->flags & UK_VAS_FLAG_NO_PAGING))
-		return -EFAULT;
 
 	/* If the page fault was caused by an access to a region not covered by
 	 * a virtual memory area, fail early.
@@ -1214,13 +1921,65 @@ int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 	UK_ASSERT(ctx.vma->vas->pt);
 	pt = ctx.vma->vas->pt;
 
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+	/* Another CPU may have mapped the page, or changed its rights,
+	 * since this one walked.  The VMA allows the access and, with the
+	 * lock held, its pages carry its rights: the fault is spurious.
+	 * Mapping again would replace a frame that may already hold data.
+	 */
+	{
+		__pte_t pte;
+
+		lvl = UK_PAGING_PAGE_LEVEL;
+		rc = uk_paging_pt_walk(pt, UK_PAGING_PAGE_ALIGN_DOWN(vaddr),
+				       &lvl, __NULL, &pte);
+		if (rc == 0 && UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl))
+			return 0;
+		type |= UK_VMA_FAULT_NONPRESENT;
+		ctx.type = type;
+		lvl = UK_PAGING_PAGE_LEVEL;
+	}
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
+
+	int thp_declined = 0;
+
+#ifdef UK_PAGING_PAGE_LARGE_LEVEL
+	if ((type & UK_VMA_FAULT_NONPRESENT) &&
+	    UK_PAGING_PAGE_Lx_HAS(UK_PAGING_PAGE_LARGE_LEVEL) &&
+	    vmem_vma_allow_thp(ctx.vma)) {
+		rc = vmem_try_anon_thp_fault(vas, pt, vaddr, type, regs, &ctx);
+		if (rc != -ENOMEM && rc != -EEXIST)
+			return rc;
+		thp_declined = 1;
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+		{
+			__pte_t pte;
+
+			lvl = UK_PAGING_PAGE_LEVEL;
+			if (uk_paging_pt_walk(pt,
+					      UK_PAGING_PAGE_ALIGN_DOWN(vaddr),
+					      &lvl, __NULL, &pte) == 0 &&
+			    UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl))
+				return 0;
+			lvl = UK_PAGING_PAGE_LEVEL;
+		}
+#endif
+	}
+#endif /* UK_PAGING_PAGE_LARGE_LEVEL */
+
 	/* Find the page level at which we want to page-in. If the VMA does not
 	 * enforce a specific page size and the configuration allows to page-in
 	 * large pages, we first check up to which level we find page tables.
 	 * We cannot create pages larger than that. Afterwards, we adjust
 	 * according to alignment and VMA boundaries.
 	 */
-	if (ctx.vma->page_lvl < 0 && demand_lvl > UK_PAGING_PAGE_LEVEL) {
+	if (thp_declined && ctx.vma->page_lvl < 0) {
+		lvl   = UK_PAGING_PAGE_LEVEL;
+		flags = UK_PAGING_PAGE_FLAG_FORCE_SIZE;
+	} else if (ctx.vma->page_lvl < 0 && demand_lvl > UK_PAGING_PAGE_LEVEL &&
+		   ctx.vma->ops != &uk_vma_stack_ops &&
+		   (ctx.vma->ops != &uk_vma_anon_ops ||
+		    vmem_vma_allow_thp(ctx.vma))) {
 		rc = uk_paging_pt_walk(pt, vaddr, &lvl, __NULL, __NULL);
 		if (unlikely(rc))
 			return rc;
@@ -1247,5 +2006,25 @@ int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 
 	return uk_paging_page_mapx(pt, vbase, 0, 1, ctx.vma->attr,
 				UK_PAGING_PAGE_FLAG_SIZE(lvl) | flags, &mapx);
+}
+
+/* Entered with interrupts off; the lock keeps them off */
+int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
+		   struct uk_lcpu_regs *regs)
+{
+	struct uk_vas *vas;
+	int rc;
+
+	/* Check if a virtual address space is set */
+	vas = uk_vas_get_active();
+	if (unlikely(!vas || uk_vas_paging_disabled(vas)))
+		return -EFAULT;
+
+	vmem_lock(vas);
+	rc = vmem_do_pagefault(vas, vaddr, type, regs);
+	if (unlikely(rc == -ENOMEM) && vmem_reclaim_all_locked(vas) > 0)
+		rc = vmem_do_pagefault(vas, vaddr, type, regs);
+	vmem_unlock(vas);
+	return rc;
 }
 #endif /* CONFIG_LIBUKPAGING */

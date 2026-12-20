@@ -34,6 +34,20 @@
 #define MAP_UNINITIALIZED 0x4000000
 #endif /* !MAP_UNINITIALIZED */
 
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#endif /* !MADV_HUGEPAGE */
+
+#ifndef MADV_NOHUGEPAGE
+#define MADV_NOHUGEPAGE 15
+#endif /* !MADV_NOHUGEPAGE */
+
+#ifndef MAP_ALIGNMENT_SHIFT
+#define MAP_ALIGNMENT_SHIFT 21
+#define MAP_ALIGNMENT_MASK  (0x1fU << MAP_ALIGNMENT_SHIFT)
+#define MAP_ALIGNED(n)      (((unsigned int)(n) & 0x1fU) << MAP_ALIGNMENT_SHIFT)
+#endif /* !MAP_ALIGNMENT_SHIFT */
+
 #define VALID_PROT_MASK		(PROT_READ | PROT_WRITE | PROT_EXEC)
 
 static inline unsigned long prot_to_attr(int prot)
@@ -78,6 +92,7 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 #endif /* CONFIG_LIBPOSIX_FDTAB */
 	void *vargs;
 	const struct uk_vma_ops *vops;
+	unsigned int align_order;
 	unsigned int order, lvl = UK_PAGING_PAGE_LEVEL;
 	int rc;
 
@@ -94,11 +109,26 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	if (unlikely((__sz)offset > __OFF_MAX - len))
 		return -EOVERFLOW;
 
+	align_order = ((unsigned int)flags & MAP_ALIGNMENT_MASK) >>
+		      MAP_ALIGNMENT_SHIFT;
+	if (align_order != 0) {
+		if (unlikely(align_order < UK_PAGING_PAGE_SHIFT ||
+			     align_order >= sizeof(__vaddr_t) * 8))
+			return -EINVAL;
+		vflags |= UK_VMA_MAP_ALIGN(align_order);
+	}
+
 	if (*addr) {
 		if (flags & MAP_FIXED)
 			vflags |= UK_VMA_MAP_REPLACE;
 
 		vaddr = (__vaddr_t)*addr;
+		if (align_order != 0 &&
+		    (vaddr & (((__vaddr_t)1UL << align_order) - 1))) {
+			if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))
+				return -EINVAL;
+			vaddr = UK_PAGING_VADDR_ANY;
+		}
 	} else {
 		/* Linux returns -EPERM if addr is NULL for a fixed mapping */
 		if (unlikely(flags & MAP_FIXED))
@@ -152,6 +182,13 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 #endif /* UK_PAGING_PAGE_LARGE_SHIFT */
 		}
 
+#ifdef UK_PAGING_PAGE_LARGE_SHIFT
+		if (!(flags & MAP_HUGETLB) &&
+		    vaddr == UK_PAGING_VADDR_ANY &&
+		    UK_VMA_MAP_ALIGN_TO_ORDER(vflags) == 0 &&
+		    len >= (1UL << UK_PAGING_PAGE_LARGE_SHIFT))
+			vflags |= UK_VMA_MAP_ALIGN(UK_PAGING_PAGE_LARGE_SHIFT);
+#endif
 		vargs = NULL;
 		vops  = &uk_vma_anon_ops;
 	} else {
@@ -421,6 +458,12 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 	switch (advice) {
 	case MADV_DONTNEED:
 		vadvice |= UK_VMA_ADV_DONTNEED;
+		break;
+	case MADV_HUGEPAGE:
+		vadvice |= UK_VMA_ADV_HUGEPAGE;
+		break;
+	case MADV_NOHUGEPAGE:
+		vadvice |= UK_VMA_ADV_NOHUGEPAGE;
 		break;
 	default:
 		/* Just ignore unsupported advices for now. The call to

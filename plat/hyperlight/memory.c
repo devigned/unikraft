@@ -143,8 +143,64 @@ int ukplat_mem_init(void)
 	 * Initialise the frame allocator with the scratch block.
 	 * uk_paging_pt_init() also does one-time arch init and allocates
 	 * a dummy PML4 (which we discard below in favour of the host's).
+	 *
+	 * When the arena is at least 4 MiB, keep allocator metadata out of
+	 * the 2 MiB-aligned span so 512-page aligned hugepage allocations do
+	 * not lose their alignment to the leading metadata header, while
+	 * serving early 4 KiB allocations from the smaller zone first.
 	 */
-	rc = uk_paging_pt_init(&hyperlight_pt, scratch_block, fa_size);
+	if (fa_size >= (4UL << 20)) {
+		__paddr_t scratch_end = scratch_block + fa_size;
+		__paddr_t align_2m = ALIGN_UP(scratch_block, 2UL << 20);
+		__sz meta_sz = ALIGN_UP(
+			uk_fallocbuddy_metadata_size(fa_pages), __PAGE_SIZE);
+		__sz boot_min = 16UL * __PAGE_SIZE + meta_sz;
+
+		if (align_2m > scratch_block &&
+		    align_2m - scratch_block >= boot_min &&
+		    scratch_end - align_2m >= (2UL << 20)) {
+			__paddr_t meta_pa = align_2m - meta_sz;
+			unsigned long main_pages =
+				(scratch_end - align_2m) / __PAGE_SIZE;
+
+			rc = uk_paging_pt_init(&hyperlight_pt, scratch_block,
+					       meta_pa - scratch_block);
+			if (likely(!rc))
+				rc = hyperlight_pt.fa->addmem(
+					hyperlight_pt.fa,
+					(void *)pgarch_directmap_paddr_to_vaddr(
+						meta_pa),
+					align_2m, main_pages,
+					pgarch_directmap_paddr_to_vaddr(
+						align_2m));
+		} else if (scratch_end - align_2m >= (2UL << 20) + boot_min) {
+			__paddr_t tail_pa = scratch_end - boot_min;
+			__paddr_t meta_pa = scratch_end - meta_sz;
+			unsigned long main_pages =
+				(tail_pa - align_2m) / __PAGE_SIZE;
+
+			rc = uk_paging_pt_init(&hyperlight_pt, tail_pa,
+					       boot_min - meta_sz);
+			if (likely(!rc) &&
+			    align_2m - scratch_block >= 4UL * __PAGE_SIZE)
+				rc = uk_paging_pt_add_mem(
+					&hyperlight_pt, scratch_block,
+					align_2m - scratch_block);
+			if (likely(!rc))
+				rc = hyperlight_pt.fa->addmem(
+					hyperlight_pt.fa,
+					(void *)pgarch_directmap_paddr_to_vaddr(
+						meta_pa),
+					align_2m, main_pages,
+					pgarch_directmap_paddr_to_vaddr(
+						align_2m));
+		} else {
+			rc = uk_paging_pt_init(&hyperlight_pt, scratch_block,
+					       fa_size);
+		}
+	} else {
+		rc = uk_paging_pt_init(&hyperlight_pt, scratch_block, fa_size);
+	}
 	if (unlikely(rc)) {
 		uk_pr_err("uk_paging_pt_init failed: %d\n", rc);
 		return rc;
@@ -298,6 +354,8 @@ static int hl_fa_grow(unsigned long frames)
 
 	while (size < (__sz)frames * __PAGE_SIZE * 2)
 		size <<= 1;
+	if (frames > 1 && size > HL_FA_CHUNK)
+		return -ENOMEM;
 	bump = *(volatile __u64 *)HL_SCRATCH_ALLOC_GVA;
 
 	/* Copy-on-write faults take from the same scratch: the budget, and

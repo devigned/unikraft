@@ -37,7 +37,9 @@
 #include <uk/config.h>
 #include <uk/arch/types.h>
 #include <uk/list.h>
+#include <uk/tree.h>
 #include <uk/alloc.h>
+#include <uk/plat/smp.h>
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif /* CONFIG_LIBUKPAGING */
@@ -67,11 +69,42 @@ struct uk_vas {
 	/** List of VMAs, sorted by address */
 	struct uk_list_head vma_list;
 
+	/** Root of VMA rank-balanced tree augmented with max free gap */
+	struct uk_vma *vma_tree_root;
+
 	/** VAS flags */
 #define UK_VAS_FLAG_NO_PAGING		0x1 /* On-demand paging disabled */
 	unsigned long flags;
 };
 
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+/* With several CPUs on one space, demand paging is disabled per CPU:
+ * a probe on one must not fail another's fault.
+ */
+extern unsigned long uk_vas_nopaging_cpu[CONFIG_UKPLAT_CPU_MAXCOUNT];
+
+static inline unsigned long uk_vas_paging_savef(struct uk_vas *vas __unused)
+{
+	unsigned long *f = &uk_vas_nopaging_cpu[ukplat_smp_idx()];
+	unsigned long saved = *f;
+
+	*f = UK_VAS_FLAG_NO_PAGING;
+	return saved;
+}
+
+static inline void uk_vas_paging_restoref(struct uk_vas *vas __unused,
+					  unsigned long flag)
+{
+	uk_vas_nopaging_cpu[ukplat_smp_idx()] = flag;
+}
+
+/* Whether demand paging is disabled in @vas on this CPU */
+static inline int uk_vas_paging_disabled(struct uk_vas *vas)
+{
+	return (vas->flags & UK_VAS_FLAG_NO_PAGING) ||
+	       uk_vas_nopaging_cpu[ukplat_smp_idx()];
+}
+#else /* !CONFIG_UKPLAT_SMP_SYNC */
 /**
  * Returns the current paging flag and temporarily disables demand-paging for
  * the address space.
@@ -104,6 +137,13 @@ static inline void uk_vas_paging_restoref(struct uk_vas *vas,
 	vas->flags = (vas->flags & ~UK_VAS_FLAG_NO_PAGING) | flag;
 }
 
+/* Whether demand paging is disabled in @vas */
+static inline int uk_vas_paging_disabled(struct uk_vas *vas)
+{
+	return vas->flags & UK_VAS_FLAG_NO_PAGING;
+}
+#endif /* !CONFIG_UKPLAT_SMP_SYNC */
+
 /** Virtual memory area (VMA) */
 struct uk_vma {
 	__vaddr_t start;
@@ -113,12 +153,17 @@ struct uk_vma {
 	const struct uk_vma_ops *ops;
 
 	struct uk_list_head vma_list;
+	UK_RB_ENTRY(uk_vma) rb_entry;
+	__sz rb_max_gap;
 
 	/** Page attributes for pages in the VMA (see PAGE_ATTR_*) */
 	unsigned long attr;
 
 	/** VMA flags - high word bits are from mapping flags */
 #define UK_VMA_FLAG_UNINITIALIZED	0x1 /* Do not initialize memory */
+#define UK_VMA_FLAG_SHARED		0x2 /* Shared across processes */
+#define UK_VMA_FLAG_HUGEPAGE		0x4 /* Prefer opportunistic 2 MiB THP */
+#define UK_VMA_FLAG_NOHUGEPAGE		0x8 /* Forbid opportunistic 2 MiB THP */
 	unsigned long flags;
 
 	/** Desired page level (-1 = no preference) */
@@ -193,6 +238,9 @@ struct uk_vm_fault {
 
 	/** Trap frame */
 	struct uk_lcpu_regs *regs;
+
+	/** Free frames to keep in reserve on owned faults */
+	unsigned long reserve_pages;
 #endif /* CONFIG_LIBUKPAGING */
 };
 
@@ -391,6 +439,9 @@ struct uk_vma_ops {
 	 */
 	int (*advise)(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 		      unsigned long advice);
+
+	/* Non-zero when unmap() never sleeps and may run under vas->pt's lock */
+	int unmap_batch;
 };
 
 /**
@@ -449,6 +500,28 @@ void uk_vas_destroy(struct uk_vas *vas);
  *   Performing any operations on the virtual address space may free the VMA.
  */
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
+/**
+ * Gives the VMA that starts at @vaddr new operations and a new name, and
+ * lets it merge with its neighbors.  A VMA named with a pointer no other
+ * VMA uses stays whole until retyped, so it can be populated, changed or
+ * unmapped without a split.  Neither the old nor the new operations may
+ * keep state in the VMA (no new or destroy operation); the pages already
+ * mapped stay as they are.
+ *
+ * @return
+ *   0 on success, -ENOENT if no VMA starts at @vaddr
+ */
+int uk_vma_retype(struct uk_vas *vas, __vaddr_t vaddr,
+		  const struct uk_vma_ops *ops, const char *name);
+
+/**
+ * Locks @vas against changes from other CPUs, so that a VMA uk_vma_find()
+ * returns stays valid until uk_vas_unlock().  The lock nests, and the
+ * uk_vma_* functions may be called under it; nothing under it may sleep.
+ * Without CONFIG_UKPLAT_SMP_SYNC both do nothing.
+ */
+void uk_vas_lock(struct uk_vas *vas);
+void uk_vas_unlock(struct uk_vas *vas);
 
 /**
  * Returns the first VMA in the VAS sorted by ascending virtual address or
@@ -497,6 +570,9 @@ static inline const struct uk_vma *uk_vma_next(const struct uk_vma *vma)
 #define UK_VMA_MAP_POPULATE		0x01 /* Prefault memory */
 #define UK_VMA_MAP_UNINITIALIZED	0x02 /* Do not zero anonymous memory */
 #define UK_VMA_MAP_REPLACE		0x04 /* Replace existing VMAs */
+#define UK_VMA_MAP_SHARED		0x08 /* Shared across processes */
+#define UK_VMA_MAP_HUGEPAGE		0x2000 /* Prefer 2 MiB THP */
+#define UK_VMA_MAP_NOHUGEPAGE		0x4000 /* Forbid 2 MiB THP */
 
 #define UK_VMA_MAP_SIZE_SHIFT		5
 #define UK_VMA_MAP_SIZE_BITS		6
@@ -508,6 +584,18 @@ static inline const struct uk_vma *uk_vma_next(const struct uk_vma *vma)
 
 #define UK_VMA_MAP_SIZE_TO_ORDER(flag)					\
 	(((flag) >> UK_VMA_MAP_SIZE_SHIFT) & UK_VMA_MAP_SIZE_MASK)
+
+/* Minimum power-of-two virtual address alignment (log2 bytes) on placement */
+#define UK_VMA_MAP_ALIGN_SHIFT		16
+#define UK_VMA_MAP_ALIGN_BITS		6
+#define UK_VMA_MAP_ALIGN_MASK						\
+	((1UL << UK_VMA_MAP_ALIGN_BITS) - 1)
+
+#define UK_VMA_MAP_ALIGN(order)						\
+	(((order) & UK_VMA_MAP_ALIGN_MASK) << UK_VMA_MAP_ALIGN_SHIFT)
+
+#define UK_VMA_MAP_ALIGN_TO_ORDER(flag)					\
+	(((flag) >> UK_VMA_MAP_ALIGN_SHIFT) & UK_VMA_MAP_ALIGN_MASK)
 
 /* Predefined page sizes available on popular architectures */
 #define UK_VMA_MAP_SIZE_4KB		(12UL << UK_VMA_MAP_SIZE_SHIFT)
@@ -660,6 +748,8 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 /* VMA advices */
 #define UK_VMA_ADV_DONTNEED		0x01 /* Physical memory can be freed */
 #define UK_VMA_ADV_WILLNEED		0x02 /* Area should be prefaulted */
+#define UK_VMA_ADV_HUGEPAGE		0x04 /* Enable opportunistic 2 MiB THP */
+#define UK_VMA_ADV_NOHUGEPAGE		0x08 /* Disable opportunistic 2 MiB THP */
 
 /* The high word bits of the advice are usable for VMA-type specific advices */
 #define UK_VMA_ADV_EXTF_SHIFT		(sizeof(unsigned long) * 4)

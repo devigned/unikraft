@@ -40,7 +40,6 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
-#include <string.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <errno.h>
@@ -50,10 +49,12 @@
 #include <uk/arch/limits.h>
 #include <uk/atomic.h>
 #include <uk/bitops/bitscan.h>
+#include <uk/isr/string.h>
 #include <uk/print.h>
 #include <uk/assert.h>
 #include <uk/list.h>
 #include <uk/paging.h>
+#include <uk/plat/smp.h>
 
 struct chunk_head {
 	struct uk_hlist_node link;
@@ -83,6 +84,7 @@ struct uk_bbpalloc {
 	struct uk_hlist_head free_head[FREELIST_SIZE];
 	struct uk_bbpalloc_memr *memr_head;
 	uk_allocbbuddy_release_func_t release;
+	uk_smp_lock_t lock;
 };
 
 #if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
@@ -327,8 +329,12 @@ static inline unsigned long npages_order(unsigned long num_pages)
  * Page-order-sized chunks are trimmed off the end of `ch` and placed back into
  * their respective freelists as needed.
  */
+/* Free the pages of chunk @ch past @num_pages as smaller chunks.  With
+ * @link false, only write their heads; with @link true, also mark them free
+ * (when the whole chunk was marked allocated) and link them in.
+ */
 static inline void bbuddy_trim(struct uk_bbpalloc *b, struct chunk_head *ch,
-			       size_t ord, unsigned long num_pages)
+			       size_t ord, unsigned long num_pages, int link)
 {
 	size_t spare_pages;
 	size_t spare_ord;
@@ -350,7 +356,14 @@ static inline void bbuddy_trim(struct uk_bbpalloc *b, struct chunk_head *ch,
 
 		/* Populate chunk & link in */
 		spare_ch->page_order = spare_ord;
-		uk_hlist_add_head(&spare_ch->link, &b->free_head[spare_ord]);
+		if (link) {
+#if CONFIG_UKPLAT_SMP_SYNC
+			map_free(b, (uintptr_t)spare_ch,
+				 BBUDDY_PAGES(spare_ord));
+#endif
+			uk_hlist_add_head(&spare_ch->link,
+					  &b->free_head[spare_ord]);
+		}
 
 		spare_pages -= BBUDDY_PAGES(spare_ord);
 		spare_end -= BBUDDY_LEN(spare_ord);
@@ -361,10 +374,12 @@ static void *bbuddy_palloc(struct uk_alloc *a, unsigned long num_pages)
 {
 	struct uk_bbpalloc *const b = (struct uk_bbpalloc *)&a->priv;
 	struct chunk_head *alloc_ch;
+	unsigned long flags;
 	size_t ord;
 
 	UK_ASSERT(a);
 	UK_ASSERT(num_pages);
+	flags = uk_smp_lock(&b->lock);
 	freelist_sanitycheck(b->free_head);
 
 	ord = num_pages_to_order(num_pages);
@@ -381,14 +396,28 @@ static void *bbuddy_palloc(struct uk_alloc *a, unsigned long num_pages)
 	uk_hlist_del(&alloc_ch->link);
 	UK_ASSERT(FREELIST_ALIGNED(alloc_ch, ord));
 
+#if CONFIG_UKPLAT_SMP_SYNC
+	/* The heads of the spare chunks may be on pages without a frame, and
+	 * the fault that gives them one takes the address space's lock, which
+	 * is held around allocations: write them unlocked, with the whole
+	 * chunk ours, then link them in.
+	 */
+	map_alloc(b, (uintptr_t)alloc_ch, BBUDDY_PAGES(ord));
+	uk_smp_unlock(&b->lock, flags);
+	bbuddy_trim(b, alloc_ch, ord, num_pages, 0);
+	flags = uk_smp_lock(&b->lock);
+	bbuddy_trim(b, alloc_ch, ord, num_pages, 1);
+#else
 	/* Trim off any extra pages off the end */
-	bbuddy_trim(b, alloc_ch, ord, num_pages);
+	bbuddy_trim(b, alloc_ch, ord, num_pages, 1);
 
 	/* Mark as in use and return */
 	map_alloc(b, (uintptr_t)alloc_ch, num_pages);
+#endif
 
 	uk_alloc_stats_count_palloc(a, (void *) alloc_ch, num_pages);
 	freelist_sanitycheck(b->free_head);
+	uk_smp_unlock(&b->lock, flags);
 
 	return (void *)alloc_ch;
 
@@ -397,6 +426,7 @@ err_nomem:
 		   a, num_pages);
 
 	uk_alloc_stats_count_penomem(a, num_pages);
+	uk_smp_unlock(&b->lock, flags);
 	errno = ENOMEM;
 	return NULL;
 }
@@ -430,11 +460,20 @@ err_nomem:
  *
  * @return Order of `*ch` after merging
  */
+#if CONFIG_UKPLAT_SMP_SYNC
+static inline size_t bbuddy_merge(struct uk_bbpalloc *b,
+				  struct chunk_head **chp, size_t ord,
+				  uintptr_t *buddies)
+#else
 static inline size_t bbuddy_merge(struct uk_bbpalloc *b,
 				  struct chunk_head **chp, size_t ord)
+#endif
 {
 	struct chunk_head *ch = *chp;
 	struct chunk_head *buddy;
+#if CONFIG_UKPLAT_SMP_SYNC
+	size_t start_ord = ord;
+#endif
 
 	/* After successfully merging with our first buddy, we may be able to
 	 * merge again with a higher-order buddy, and so on, up to max order.
@@ -453,6 +492,9 @@ static inline size_t bbuddy_merge(struct uk_bbpalloc *b,
 			ch = buddy;
 		/* else: ch is already correct base, increase ord to merge up */
 
+#if CONFIG_UKPLAT_SMP_SYNC
+		buddies[ord - start_ord] = (uintptr_t)buddy;
+#endif
 		/* Unlink buddy from freelist & continue to next order */
 		uk_hlist_del(&buddy->link);
 		ord++;
@@ -461,6 +503,47 @@ static inline size_t bbuddy_merge(struct uk_bbpalloc *b,
 	return ord;
 }
 
+#if CONFIG_UKPLAT_SMP_SYNC
+/* Free chunk @ch of order @ord, marked allocated, with the lock held.  Its
+ * frames go back without the lock (releasing waits for the other CPUs, and
+ * faults take the address space's lock), so until they have the chunk, with
+ * the buddies merged into it, stays marked allocated: no one allocates it,
+ * or merges with what is no longer in a list.  Then it may merge further.
+ */
+static void bbuddy_free_chunk(struct uk_alloc *a, struct uk_bbpalloc *b,
+			      struct chunk_head *ch, size_t ord,
+			      unsigned long *flags)
+{
+	uintptr_t buddies[FREELIST_SIZE];
+	struct chunk_head *old;
+	int released = 0;
+	size_t merged;
+
+	for (;;) {
+		old = ch;
+		merged = bbuddy_merge(b, &ch, ord, buddies);
+		if (merged != ord) {
+			map_free(b, (uintptr_t)old, BBUDDY_PAGES(ord));
+			map_alloc(b, (uintptr_t)ch, BBUDDY_PAGES(merged));
+		} else if (released) {
+			break;
+		}
+		if (!b->release || merged == 0) {
+			ord = merged;
+			break;
+		}
+		uk_smp_unlock(&b->lock, *flags);
+		b->release(a, ch, merged, old, ord, released, buddies);
+		*flags = uk_smp_lock(&b->lock);
+		ord = merged;
+		released = 1;
+	}
+	ch->page_order = ord;
+	map_free(b, (uintptr_t)ch, BBUDDY_PAGES(ord));
+	uk_hlist_add_head(&ch->link, &b->free_head[ord]);
+}
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
+
 static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
 {
 	struct uk_bbpalloc *const b = (struct uk_bbpalloc *)&a->priv;
@@ -468,12 +551,14 @@ static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
 	size_t freed_pages;
 	size_t ord;
 	struct chunk_head *ch;
+	unsigned long flags;
 
 	UK_ASSERT(a);
 	UK_ASSERT(obj);
 	UK_ASSERT(num_pages);
 	UK_ASSERT(IS_ALIGNED((uintptr_t)obj, __PAGE_SIZE));
 
+	flags = uk_smp_lock(&b->lock);
 	uk_alloc_stats_count_pfree(a, obj, num_pages);
 	freelist_sanitycheck(b->free_head);
 
@@ -490,6 +575,9 @@ static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
 		UK_ASSERT(ord < FREELIST_SIZE);
 		UK_ASSERT(freed_pages <= num_pages);
 
+#if CONFIG_UKPLAT_SMP_SYNC
+		bbuddy_free_chunk(a, b, ch, ord, &flags);
+#else
 		ord = bbuddy_merge(b, &ch, ord);
 
 		/* Populate chunk (must be done before marking free) */
@@ -503,12 +591,14 @@ static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
 		if (b->release && ord > 0)
 			b->release(a, (char *)ch + __PAGE_SIZE,
 				   BBUDDY_PAGES(ord) - 1);
+#endif
 
 		num_pages -= freed_pages;
 		base += freed_pages * __PAGE_SIZE;
 	} while (num_pages);
 
 	freelist_sanitycheck(b->free_head);
+	uk_smp_unlock(&b->lock, flags);
 }
 
 /* See uk/allocbbuddy.h: as bbuddy_pfree() takes the range apart */
@@ -632,8 +722,8 @@ static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
 	b->memr_head = memr;
 
 	/* All allocated by default. */
-	memset(memr->mm_alloc_bitmap, (unsigned char) ~0,
-			memr->mm_alloc_bitmap_size);
+	memset_isr(memr->mm_alloc_bitmap, (unsigned char)~0,
+		   memr->mm_alloc_bitmap_size);
 
 	/* free up the memory we've been given to play with */
 	map_free(b, min, memr->nr_pages);
@@ -690,7 +780,7 @@ struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len)
 	uk_pr_info("Initialize binary buddy allocator %"__PRIuptr"\n",
 		   (uintptr_t)a);
 	min += metalen;
-	memset(a, 0, metalen);
+	memset_isr(a, 0, metalen);
 	b = (struct uk_bbpalloc *)&a->priv;
 
 	for (i = 0; i < FREELIST_SIZE; i++)
