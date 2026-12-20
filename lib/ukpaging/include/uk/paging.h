@@ -334,6 +334,9 @@ struct uk_pagetable {
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
 #ifdef CONFIG_UKPLAT_SMP_SYNC
+#if defined(__x86_64__)
+#define UK_PAGING_PT_QDEFER_MAX		512
+#endif
 	/* See uk_paging_pt_lock() */
 	struct {
 		uk_smp_lock_t lock;
@@ -348,8 +351,17 @@ struct uk_pagetable {
 		__u64 stale_cpumask;
 		__vaddr_t stale_va_min;
 		__vaddr_t stale_va_max;
+		__u64 full_flush_seq;
 		unsigned int nr_defer;
 		struct uk_pagetable_defer defer[UK_PAGING_PT_DEFER_MAX];
+#if defined(__x86_64__)
+		__u8 quarantine_unmap;
+		__u8 local_set_attr;
+		unsigned long op_leaves;
+		unsigned long op_pages;
+		unsigned int nr_qdefer;
+		struct uk_pagetable_defer qdefer[UK_PAGING_PT_QDEFER_MAX];
+#endif
 	} sync;
 #endif /* CONFIG_UKPLAT_SMP_SYNC */
 };
@@ -524,6 +536,19 @@ void uk_paging_pt_unlock(struct uk_pagetable *pt);
 void uk_paging_pt_flush(struct uk_pagetable *pt);
 void uk_paging_pt_mark_stale_range(struct uk_pagetable *pt, __vaddr_t vaddr,
 				   __sz len);
+void uk_paging_pt_mark_stale_global(struct uk_pagetable *pt);
+int uk_paging_pt_will_full_flush(const struct uk_pagetable *pt);
+__u64 uk_paging_pt_full_flush_seq(const struct uk_pagetable *pt);
+#if defined(__x86_64__)
+unsigned long uk_paging_pt_qdrain_locked(struct uk_pagetable *pt);
+void uk_paging_pt_qfree_frames(struct uk_pagetable *pt, __paddr_t paddr,
+			       unsigned long frames);
+void uk_paging_pt_begin_quarantine_unmap(struct uk_pagetable *pt);
+unsigned long uk_paging_pt_end_quarantine_unmap(struct uk_pagetable *pt,
+						unsigned long *leaves_out);
+void uk_paging_pt_begin_local_set_attr(struct uk_pagetable *pt);
+unsigned long uk_paging_pt_end_local_set_attr(struct uk_pagetable *pt);
+#endif
 const void *uk_paging_pt_scope_owner(struct uk_pagetable *pt,
 				     const void *owner);
 __u64 uk_paging_pt_scope_cpumask(struct uk_pagetable *pt, __u64 cpumask);
@@ -537,6 +562,17 @@ static inline void uk_paging_pt_mark_stale_range(struct uk_pagetable *pt __unuse
 						 __vaddr_t vaddr __unused,
 						 __sz len __unused)
 {
+}
+static inline void uk_paging_pt_mark_stale_global(struct uk_pagetable *pt __unused)
+{
+}
+static inline int uk_paging_pt_will_full_flush(const struct uk_pagetable *pt __unused)
+{
+	return 0;
+}
+static inline __u64 uk_paging_pt_full_flush_seq(const struct uk_pagetable *pt __unused)
+{
+	return 0;
 }
 static inline const void *
 uk_paging_pt_scope_owner(struct uk_pagetable *pt __unused,

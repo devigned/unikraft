@@ -72,4 +72,5 @@ const struct uk_vma_ops uk_vma_anon_ops = {
 	.merge		= __NULL,
 	.set_attr	= uk_vma_op_set_attr,	/* default */
 	.advise		= uk_vma_op_advise,	/* default */
+	.can_quarantine	= 1,
 };

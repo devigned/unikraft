@@ -76,7 +76,7 @@ static inline unsigned long prot_to_attr(int prot)
 #define MMAP_CACHE_TRY_PUT(vas, va, l) \
 	uk_process_mmap_cache_try_put((vas), (va), (l))
 #define MMAP_EVICT_ZOMBIES_LOCKED(vas, va, l) \
-	uk_process_mmap_evict_range_locked((vas), (va), (l))
+	uk_vmem_evict_dead_locked((vas), (va), (l))
 #define MMAP_RECLAIM_CACHES(vas) \
 	uk_process_mmap_reclaim_caches(vas)
 #else
@@ -84,8 +84,13 @@ static inline unsigned long prot_to_attr(int prot)
 #define MMAP_CACHE_TRY_GET(vas, l, fl, out) 0
 #define MMAP_CACHE_TRY_PUT(vas, va, l) 0
 #define MMAP_EVICT_ZOMBIES_LOCKED(vas, va, l) \
-	do { (void)(vas); (void)(va); (void)(l); } while (0)
-#define MMAP_RECLAIM_CACHES(vas) ((void)(vas), 0UL)
+	uk_vmem_evict_dead_locked((vas), (va), (l))
+#define MMAP_RECLAIM_CACHES(vas) \
+	({ struct uk_vas *_v = (vas); unsigned long _fr = 0; \
+	   if (_v) { uk_vas_lock(_v); \
+	             _fr = uk_vmem_drain_quarantine_locked(_v); \
+	             uk_vas_unlock(_v); \
+	             uk_vma_reap_zombies(_v); } _fr; })
 #endif
 
 /* The Linux ELF loader maps executables and libraries privately from
@@ -1462,6 +1467,7 @@ static const struct uk_vma_ops mmap_roshare_ops = {
 	.set_attr	= mmap_roshare_set_attr,
 	.advise		= mmap_roshare_advise,
 	.unmap_batch	= 1,
+	.can_quarantine	= 1,
 };
 #endif /* MMAP_ROSHARE */
 

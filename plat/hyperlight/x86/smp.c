@@ -578,6 +578,11 @@ static void smp_flush_local(void)
 				   __ATOMIC_SEQ_CST);
 }
 
+void ukplat_smp_flush_local(void)
+{
+	smp_flush_local();
+}
+
 /* Acknowledge @gen; never move backwards, even when an IPI handler
  * runs between the caller's read of the generation and this store.
  */

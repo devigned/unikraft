@@ -136,6 +136,20 @@ void ukplat_smp_note_local_full_flush(unsigned int cpu)
 				   __ATOMIC_SEQ_CST);
 }
 
+void ukplat_smp_flush_local(void)
+{
+	unsigned int me = ukplat_smp_idx();
+
+	__asm__ __volatile__("dsb nshst\n\t"
+			     "tlbi vmalle1\n\t"
+			     "dsb nsh\n\t"
+			     "isb"
+			     ::: "memory");
+	if (likely(me < MAXCPU))
+		__atomic_add_fetch(&smp_full_flush_seq[me].seq, 1,
+				   __ATOMIC_SEQ_CST);
+}
+
 #define SMP_TLBI_MAX_PAGES	64UL
 
 void ukplat_smp_sync(void)

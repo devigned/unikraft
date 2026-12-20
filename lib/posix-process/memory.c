@@ -176,7 +176,8 @@ void uk_process_mmap_evict_range_locked(struct uk_vas *vas, __vaddr_t vaddr,
 }
 
 static void owner_purge_cache_locked(struct uk_vas *vas,
-				     struct process_mmap_owner *owner)
+				     struct process_mmap_owner *owner,
+				     int allow_quarantine)
 {
 	struct uk_vma *pz = __atomic_load_n(&owner->pending_zombie,
 					    __ATOMIC_ACQUIRE);
@@ -202,6 +203,11 @@ static void owner_purge_cache_locked(struct uk_vas *vas,
 				 __ATOMIC_RELEASE);
 		UK_ASSERT(owner->cache_pages >= pres);
 		owner->cache_pages -= pres;
+		if (allow_quarantine && svma &&
+		    (svma->flags & UK_VMA_FLAG_ZOMBIE) &&
+		    uk_vma_quarantine_zombie_locked(vas, svma, sp->frames,
+						    sp->npages, pres))
+			continue;
 		if (pres > 0 && vas->pt)
 			uk_paging_pt_mark_stale_range(vas->pt, sp->vaddr,
 						      sp->len);
@@ -209,20 +215,42 @@ static void owner_purge_cache_locked(struct uk_vas *vas,
 		if (svma && (svma->flags & UK_VMA_FLAG_ZOMBIE))
 			uk_vma_drop_zombie_locked(vas, svma);
 	}
-#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
-	__atomic_store_n(&owner->zombie_stale_cpus, 0ULL, __ATOMIC_RELEASE);
-#endif
 }
 
-static void owner_purge_cache(struct uk_vas *vas,
-			      struct process_mmap_owner *owner)
+static void owner_purge_and_converge(struct uk_vas *vas,
+				     struct process_mmap_owner *owner)
 {
-	if (!vas || !owner ||
-	    (!__atomic_load_n(&owner->cache_count, __ATOMIC_ACQUIRE) &&
-	     !__atomic_load_n(&owner->pending_zombie, __ATOMIC_ACQUIRE)))
+	int need_purge;
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+	int need_global;
+#endif
+
+	if (!vas || !owner)
 		return;
+	need_purge = __atomic_load_n(&owner->cache_count, __ATOMIC_ACQUIRE) !=
+		     0 ||
+		     __atomic_load_n(&owner->pending_zombie,
+				     __ATOMIC_ACQUIRE) != __NULL;
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+	need_global = __atomic_load_n(&owner->zombie_stale_cpus,
+				      __ATOMIC_ACQUIRE) != 0;
+	if (!need_purge && !need_global)
+		return;
+#else
+	if (!need_purge)
+		return;
+#endif
 	uk_vas_lock(vas);
-	owner_purge_cache_locked(vas, owner);
+	if (need_purge)
+		owner_purge_cache_locked(vas, owner, 0);
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+	if (__atomic_load_n(&owner->zombie_stale_cpus, __ATOMIC_ACQUIRE) != 0 &&
+	    vas->pt) {
+		uk_paging_pt_mark_stale_global(vas->pt);
+		__atomic_store_n(&owner->zombie_stale_cpus, 0ULL,
+				 __ATOMIC_SEQ_CST);
+	}
+#endif
 	uk_vas_unlock(vas);
 	uk_vma_reap_zombies(vas);
 }
@@ -248,7 +276,8 @@ unsigned long uk_process_mmap_reclaim_caches(struct uk_vas *vas)
 	if (!vas)
 		return 0;
 	uk_vas_lock(vas);
-	freed = owner_reclaim_caches_locked(vas);
+	freed = uk_vmem_drain_quarantine_locked(vas);
+	freed += owner_reclaim_caches_locked(vas);
 	if (freed > 0 && vas->pt)
 		uk_paging_pt_flush(vas->pt);
 	uk_vas_unlock(vas);
@@ -319,7 +348,7 @@ int uk_process_mmap_cache_try_put(struct uk_vas *vas, __vaddr_t vaddr,
 	    vma->owner != owner || vma->ops != &uk_vma_anon_ops ||
 	    vma->name != __NULL ||
 	    vma->attr != UK_PAGING_PAGE_ATTR_PROT_RW || vma->page_lvl >= 0 ||
-	    (vma->flags & (UK_VMA_FLAG_SHARED | UK_VMA_FLAG_ZOMBIE))) {
+	    (vma->flags & (UK_VMA_FLAG_SHARED | UK_VMA_FLAG_DEAD))) {
 		uk_vas_unlock(vas);
 		return 0;
 	}
@@ -488,12 +517,6 @@ int uk_process_mmap_cache_try_get(struct uk_vas *vas, __sz len, int flags,
 		uk_vma_reap_zombies(vas);
 		return 0;
 	}
-#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
-	if (cnt == 0 &&
-	    __atomic_load_n(&owner->pending_zombie, __ATOMIC_ACQUIRE) == __NULL)
-		__atomic_store_n(&owner->zombie_stale_cpus, 0ULL,
-				 __ATOMIC_RELEASE);
-#endif
 	if ((flags & MAP_POPULATE) && slot.present_pages < slot.npages)
 		(void)uk_vma_advise(vas, slot.vaddr, slot.len,
 				    UK_VMA_ADV_WILLNEED, 0);
@@ -605,6 +628,68 @@ static void owner_exec_begin_self(struct process_mmap_owner *owner)
 	uk_pal_restore_irqf(irqf);
 }
 
+int uk_process_mmap_owner_is_sole(const void *owner_ptr)
+{
+	const struct process_mmap_owner *owner;
+	struct posix_thread *pt;
+
+	if (!owner_ptr || ukplat_smp_count() <= 1)
+		return 0;
+	pt = uk_pthread_current();
+	if (!pt)
+		return 0;
+	if (owner_ptr != pt->mmap_exec_owner &&
+	    (!pt->process || owner_ptr != pt->process->mmap_owner))
+		return 0;
+	owner = (const struct process_mmap_owner *)owner_ptr;
+	if (__atomic_load_n(&owner->multi_threaded, __ATOMIC_ACQUIRE) ||
+	    uk_refcount_read(&owner->references) != 1)
+		return 0;
+	return 1;
+}
+
+void uk_process_mmap_owner_note_local_tlb(const void *owner_ptr)
+{
+#if defined(__x86_64__)
+	struct process_mmap_owner *owner;
+	struct posix_thread *pt;
+	unsigned int me;
+	__u64 remote;
+
+	if (!owner_ptr)
+		return;
+	pt = uk_pthread_current();
+	if (!pt)
+		return;
+	if (owner_ptr != pt->mmap_exec_owner &&
+	    (!pt->process || owner_ptr != pt->process->mmap_owner))
+		return;
+	owner = (struct process_mmap_owner *)DECONST(void *, owner_ptr);
+	me = ukplat_smp_idx();
+	remote = (me < 64) ? ~(1ULL << me) : ~0ULL;
+	__atomic_fetch_or(&owner->zombie_stale_cpus, remote, __ATOMIC_SEQ_CST);
+#else
+	(void)owner_ptr;
+#endif
+}
+
+static inline void owner_flush_stale_self(struct process_mmap_owner *owner,
+					  unsigned int cpu)
+{
+#if defined(__x86_64__)
+	if (owner && cpu < 64 &&
+	    (__atomic_load_n(&owner->zombie_stale_cpus, __ATOMIC_ACQUIRE) &
+	     (1ULL << cpu))) {
+		ukplat_smp_flush_local();
+		__atomic_fetch_and(&owner->zombie_stale_cpus,
+				   ~(1ULL << cpu), __ATOMIC_SEQ_CST);
+	}
+#else
+	(void)owner;
+	(void)cpu;
+#endif
+}
+
 static void owner_exec_commit_self(struct process_mmap_owner *old,
 				   struct process_mmap_owner *next)
 {
@@ -622,6 +707,7 @@ static void owner_exec_commit_self(struct process_mmap_owner *old,
 				ukplat_smp_full_flush_leave_seq(me);
 		uk_smp_unlock(&cpu_mmap[me].lock, cflags);
 		owner_set_cpumask_bit(next, me);
+		owner_flush_stale_self(next, me);
 	}
 	uk_pal_restore_irqf(irqf);
 }
@@ -703,8 +789,12 @@ int uk_process_switch_prep_cpu(struct uk_thread *next, unsigned int cpu)
 	if (__atomic_load_n(&s->cur, __ATOMIC_RELAXED) == next_o &&
 	    __atomic_load_n(&s->cur_exec, __ATOMIC_RELAXED) == next_eo &&
 	    __atomic_load_n(&s->prev, __ATOMIC_RELAXED) == __NULL &&
-	    __atomic_load_n(&s->prev_exec, __ATOMIC_RELAXED) == __NULL)
+	    __atomic_load_n(&s->prev_exec, __ATOMIC_RELAXED) == __NULL) {
+		owner_flush_stale_self(next_o, cpu);
+		if (next_eo != next_o)
+			owner_flush_stale_self(next_eo, cpu);
 		return 0;
+	}
 
 	cflags = uk_smp_lock(&s->lock);
 	if (s->prev || s->prev_exec) {
@@ -731,20 +821,12 @@ int uk_process_switch_prep_cpu(struct uk_thread *next, unsigned int cpu)
 
 	if (next_o) {
 		owner_set_cpumask_bit(next_o, cpu);
-#if defined(__x86_64__)
-		if (cpu < 64 &&
-		    (__atomic_load_n(&next_o->zombie_stale_cpus,
-				     __ATOMIC_ACQUIRE) &
-		     (1ULL << cpu))) {
-			uk_paging_tlb_flush();
-			ukplat_smp_note_local_full_flush(cpu);
-			__atomic_fetch_and(&next_o->zombie_stale_cpus,
-					   ~(1ULL << cpu), __ATOMIC_SEQ_CST);
-		}
-#endif
+		owner_flush_stale_self(next_o, cpu);
 	}
-	if (next_eo && next_eo != next_o)
+	if (next_eo && next_eo != next_o) {
 		owner_set_cpumask_bit(next_eo, cpu);
+		owner_flush_stale_self(next_eo, cpu);
+	}
 
 	return prev_o != __NULL || prev_eo != __NULL;
 }
@@ -894,8 +976,8 @@ static void owner_put(struct process_mmap_owner *owner)
 	vas = uk_vas_get_active();
 	if (vas) {
 		uk_vas_lock(vas);
-		owner_purge_cache_locked(vas, owner);
-		uk_vma_unmap_owner_locked_unlock(vas, owner);
+		owner_purge_cache_locked(vas, owner, 1);
+		uk_vma_unmap_owner_locked_unlock(vas, owner, 1);
 	}
 #if CONFIG_UKPLAT_SMP_SYNC
 	owner_scrub_cpu_slots(owner);
@@ -932,8 +1014,9 @@ static int memory_clone(void *arg)
 				__atomic_store_n(
 					&parent->process->mmap_owner->multi_threaded,
 					1, __ATOMIC_SEQ_CST);
-				owner_purge_cache(uk_vas_get_active(),
-						  parent->process->mmap_owner);
+				owner_purge_and_converge(
+					uk_vas_get_active(),
+					parent->process->mmap_owner);
 			}
 		}
 		return UK_EVENT_HANDLED_CONT;
@@ -947,7 +1030,8 @@ static int memory_clone(void *arg)
 		process->mmap_owner = parent->process->mmap_owner;
 		UK_ASSERT(process->mmap_owner);
 		uk_refcount_acquire(&process->mmap_owner->references);
-		owner_purge_cache(uk_vas_get_active(), process->mmap_owner);
+		owner_purge_and_converge(uk_vas_get_active(),
+					 process->mmap_owner);
 #if CONFIG_UKPLAT_SMP_SYNC
 		owner_touch_cpu(process->mmap_owner, uk_sched_cpu_idx());
 #endif

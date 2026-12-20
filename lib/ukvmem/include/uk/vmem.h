@@ -71,6 +71,12 @@ struct uk_vas {
 
 	/** Unlinked zombie VMAs awaiting destruction outside vmem_lock */
 	struct uk_list_head zombie_reap;
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+	/** Unmapped sole-owner VMAs kept in vma_tree_root until global flush */
+	struct uk_list_head quarantine_vmas;
+	unsigned int quarantine_count;
+	unsigned long quarantine_pages;
+#endif
 
 	/** Root of VMA rank-balanced tree augmented with max free gap */
 	struct uk_vma *vma_tree_root;
@@ -175,6 +181,9 @@ struct uk_vma {
 #define UK_VMA_FLAG_HUGEPAGE		0x4 /* Prefer opportunistic 2 MiB THP */
 #define UK_VMA_FLAG_NOHUGEPAGE		0x8 /* Forbid opportunistic 2 MiB THP */
 #define UK_VMA_FLAG_ZOMBIE		0x10 /* Unmapped cached VMA slot */
+#define UK_VMA_FLAG_QUARANTINE		0x20 /* Unmapped VMA awaiting global flush */
+#define UK_VMA_FLAG_DEAD		(UK_VMA_FLAG_ZOMBIE | \
+					 UK_VMA_FLAG_QUARANTINE)
 	unsigned long flags;
 
 	/** Desired page level (-1 = no preference) */
@@ -185,6 +194,9 @@ struct uk_vma {
 
 	/** Lifetime owner; NULL for mappings managed by the kernel. */
 	const void *owner;
+#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
+	__u64 quarantine_seq;
+#endif
 };
 
 /**
@@ -453,6 +465,8 @@ struct uk_vma_ops {
 
 	/* Non-zero when unmap() never sleeps and may run under vas->pt's lock */
 	int unmap_batch;
+	/* Non-zero when private sole-owner unmap may enter TLB quarantine */
+	int can_quarantine;
 };
 
 /**
@@ -515,6 +529,14 @@ struct uk_vma *uk_vma_find_mut_locked(struct uk_vas *vas, __vaddr_t vaddr,
 				      __sz len);
 void uk_vma_drop_zombie_locked(struct uk_vas *vas, struct uk_vma *vma);
 void uk_vma_reap_zombies(struct uk_vas *vas);
+void uk_vmem_evict_dead_locked(struct uk_vas *vas, __vaddr_t vaddr, __sz len);
+unsigned long uk_vmem_drain_quarantine_locked(struct uk_vas *vas);
+#ifdef CONFIG_LIBUKPAGING
+int uk_vma_quarantine_zombie_locked(struct uk_vas *vas, struct uk_vma *vma,
+				    const __paddr_t *frames,
+				    unsigned int npages,
+				    unsigned int present_pages);
+#endif
 void uk_vmem_set_reclaim_locked(unsigned long (*fn)(struct uk_vas *vas));
 void uk_vmem_set_evict_locked(void (*fn)(struct uk_vas *vas, __vaddr_t vaddr,
 					 __sz len));
@@ -705,7 +727,8 @@ int uk_vma_map_owned(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
  *   The owner passed to uk_vma_map_owned(). Must not be NULL.
  */
 void uk_vma_unmap_owner(struct uk_vas *vas, const void *owner);
-void uk_vma_unmap_owner_locked_unlock(struct uk_vas *vas, const void *owner);
+void uk_vma_unmap_owner_locked_unlock(struct uk_vas *vas, const void *owner,
+				      int owner_exiting);
 
 /**
  * Checks that every VMA overlapping [@vaddr, @vaddr + @len) belongs to @owner.

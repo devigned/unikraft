@@ -54,6 +54,7 @@ void ukplat_smp_poll_cpu(unsigned int me);
 __u64 ukplat_smp_full_flush_seq(unsigned int cpu);
 __u64 ukplat_smp_full_flush_leave_seq(unsigned int cpu);
 void ukplat_smp_note_local_full_flush(unsigned int cpu);
+void ukplat_smp_flush_local(void);
 #if !defined(__aarch64__)
 void ukplat_smp_spin_hint(unsigned int me, unsigned long spins);
 #endif
@@ -171,6 +172,7 @@ static inline __u64 ukplat_smp_full_flush_seq(unsigned int cpu __unused)
 static inline void ukplat_smp_note_local_full_flush(unsigned int cpu __unused)
 {
 }
+static inline void ukplat_smp_flush_local(void) {}
 static inline void ukplat_smp_kick(unsigned int cpu __unused) {}
 static inline int ukplat_smp_pt_bound(const struct uk_pagetable *pt __unused)
 {

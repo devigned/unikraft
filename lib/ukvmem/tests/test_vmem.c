@@ -37,6 +37,8 @@ static void vmem_print(struct uk_vas *vas)
 
 	uk_pr_info("   VAS layout:\n");
 	uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
+		if (vma->flags & UK_VMA_FLAG_DEAD)
+			continue;
 		/* The boot heap and initrd VMAs are not the test's */
 		if (vma->name && (strcmp("heap", vma->name) == 0 ||
 				  strcmp("initrd", vma->name) == 0))
@@ -60,6 +62,8 @@ int uk_vmem_test_check_vas(struct uk_vas *vas,
 	vmem_print(vas);
 
 	uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
+		if (vma->flags & UK_VMA_FLAG_DEAD)
+			continue;
 		/* The boot heap and initrd VMAs are not the test's */
 		if (vma->name && (strcmp("heap", vma->name) == 0 ||
 				  strcmp("initrd", vma->name) == 0))
@@ -96,6 +100,8 @@ void uk_vmem_test_vas_clean(struct uk_vas *vas)
 	do {
 		restart = 0;
 		uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
+			if (vma->flags & UK_VMA_FLAG_DEAD)
+				continue;
 			/* The boot heap and initrd VMAs are not the test's */
 			if (vma->name && (strcmp("heap", vma->name) == 0 ||
 					  strcmp("initrd", vma->name) == 0))

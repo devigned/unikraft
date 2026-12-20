@@ -85,6 +85,8 @@ unsigned long uk_process_mmap_reclaim_caches(struct uk_vas *vas);
 #if CONFIG_UKPLAT_SMP_SYNC
 struct uk_thread;
 __u64 uk_process_mmap_owner_cpumask(const void *owner);
+int uk_process_mmap_owner_is_sole(const void *owner);
+void uk_process_mmap_owner_note_local_tlb(const void *owner);
 void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu);
 int uk_process_switch_prep_cpu(struct uk_thread *next, unsigned int cpu);
 void uk_process_post_switch_cpu(unsigned int cpu);
