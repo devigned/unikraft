@@ -212,6 +212,10 @@ typedef bool (*uk_sched_cpu_runnable_func_t)
 typedef int (*uk_sched_finish_migrate_func_t)
 		(struct uk_sched *s, struct uk_thread *t,
 		 unsigned int from_cpu, unsigned int to_cpu);
+typedef int (*uk_sched_wake_place_func_t)
+		(struct uk_sched *s, struct uk_thread *t,
+		 int *kick_out, unsigned int *kick_cpu_out,
+		 unsigned int *assist_out);
 #endif
 
 typedef int   (*uk_sched_start_t)(struct uk_sched *s, struct uk_thread *main);
@@ -240,6 +244,7 @@ struct uk_sched {
 #if CONFIG_UKPLAT_SMP_SYNC
 	uk_sched_cpu_runnable_func_t    cpu_runnable;
 	uk_sched_finish_migrate_func_t  finish_migrate;
+	uk_sched_wake_place_func_t      wake_place;
 #endif
 
 	uk_sched_start_t sched_start;

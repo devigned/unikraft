@@ -25,6 +25,8 @@ struct schedcoop_cpu {
 	unsigned int rq_stealable;
 	unsigned int active_nonidle;
 	unsigned int dispatch_seq;
+	unsigned int last_spin_seq;
+	unsigned int has_spun;
 } __align(64);
 
 struct schedcoop {

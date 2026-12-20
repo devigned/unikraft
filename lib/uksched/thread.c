@@ -1143,6 +1143,27 @@ int uk_thread_wake_count(struct uk_thread *thread)
 
 	UK_ASSERT(thread);
 
+#if CONFIG_UKPLAT_SMP_SYNC
+	{
+		struct uk_sched *s = __atomic_load_n(&thread->sched,
+						     __ATOMIC_ACQUIRE);
+
+		if (s && s->wake_place) {
+			unsigned int placed_cpu = 0;
+			int rc = s->wake_place(s, thread, &kick, &placed_cpu,
+					       &assist);
+
+			if (rc >= 0) {
+				if (kick)
+					ukplat_smp_kick(placed_cpu);
+				if (assist &&
+				    (!kick || assist - 1 != placed_cpu))
+					ukplat_smp_kick(assist - 1);
+				return rc;
+			}
+		}
+	}
+#endif
 	flags = uk_sched_thread_lock(thread, &cpu);
 	if (!uk_thread_is_runnable(thread) && !uk_thread_is_stopped(thread)) {
 		uk_thread_set_runnable(thread);

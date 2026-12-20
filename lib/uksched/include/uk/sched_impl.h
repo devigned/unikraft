@@ -64,7 +64,11 @@ int uk_sched_register(struct uk_sched *s);
 #endif /* CONFIG_LIBUKSCHED_STATS */
 
 #if CONFIG_UKPLAT_SMP_SYNC
-#define _uk_sched_init_smp(s)	do { (s)->cpu_runnable = NULL; } while (0)
+#define _uk_sched_init_smp(s)	do { \
+		(s)->cpu_runnable = NULL; \
+		(s)->finish_migrate = NULL; \
+		(s)->wake_place = NULL; \
+	} while (0)
 #else
 #define _uk_sched_init_smp(s)	do {} while (0)
 #endif
