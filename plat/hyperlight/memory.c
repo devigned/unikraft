@@ -46,7 +46,8 @@
  * into the scratch alias (upper canonical half on x86-64; top of TTBR0 on
  * arm64).
  */
-#if CONFIG_ARCH_ARM_64 && CONFIG_HYPERLIGHT_SMP && CONFIG_LIBUKVMEM
+#if (CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL || \
+     (CONFIG_ARCH_ARM_64 && CONFIG_HYPERLIGHT_SMP)) && CONFIG_LIBUKVMEM
 #if defined(__x86_64__)
 #define HL_VMEM_WINDOW_TOP	0x0000800000000000ULL
 #elif defined(__aarch64__)

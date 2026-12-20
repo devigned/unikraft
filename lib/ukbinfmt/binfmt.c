@@ -47,6 +47,8 @@ int uk_binfmt_load(struct uk_binfmt_loader_args *args)
 	 * fall back to EXEC types.
 	 */
 	uk_binfmt_loader_foreach(ldr, UK_BINFMT_LOADER_TYPE_SCRIPT) {
+		if (args->native_only && !ldr->native)
+			continue;
 		UK_ASSERT(ldr->ops.load);
 		rc = ldr->ops.load(args);
 		if (unlikely(rc < 0)) {
@@ -65,6 +67,8 @@ int uk_binfmt_load(struct uk_binfmt_loader_args *args)
 	}
 
 	uk_binfmt_loader_foreach(ldr, UK_BINFMT_LOADER_TYPE_EXEC) {
+		if (args->native_only && !ldr->native)
+			continue;
 		rc = ldr->ops.load(args);
 		if (unlikely(rc < 0)) {
 			uk_pr_err("binfmt loader error (%d)\n", rc);

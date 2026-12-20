@@ -104,6 +104,14 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 */
 	UK_ASSERT(pathname);
 
+#if CONFIG_HYPERLIGHT_SMP && !CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL && \
+	!CONFIG_ARCH_ARM_64
+	/* On x86-64, multi-vCPU partitions have no Linux syscall entry
+	 * unless the image exports the host's CPL0 one; arm64 traps
+	 * svc #0 through VBAR_EL1 natively.
+	 */
+	loader_args.native_only = ukplat_smp_count() > 1;
+#endif
 	this_thread = uk_thread_current();
 	UK_ASSERT(this_thread);
 

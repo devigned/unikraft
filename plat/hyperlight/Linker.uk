@@ -24,6 +24,9 @@ HYPERLIGHT_DEBUG_IMAGE := $(HYPERLIGHT_IMAGE).dbg
 HYPERLIGHT_LD_SCRIPT_FLAGS := $(addprefix -Wl$(comma)-dT$(comma), $(UK_PLAT_HYPERLIGHT_DEF_LDS))
 HYPERLIGHT_LD_SCRIPT_FLAGS += $(addprefix -Wl$(comma)-T$(comma), $(HYPERLIGHT_LD_SCRIPT-y) $(EXTRA_LD_SCRIPT-y))
 
+## The host finds the SYSCALL entry of a CPL0 SMP partition by name
+HYPERLIGHT_STRIPFLAGS-$(CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL) += \
+	-K _hyperlight_cpl0_syscall_v1
 ifeq ($(CONFIG_HYPERLIGHT_SMP)$(CONFIG_ARCH_ARM_64),yy)
 HYPERLIGHT_STRIP_MODE := --strip-debug
 else

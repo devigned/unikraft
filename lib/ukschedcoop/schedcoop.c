@@ -37,6 +37,9 @@
 #include <uk/sched_impl.h>
 #include <uk/schedcoop.h>
 #include <uk/essentials.h>
+#if CONFIG_PLAT_HYPERLIGHT
+#include <hyperlight/time.h>
+#endif
 #include "schedcoop.h"
 
 static inline struct schedcoop_cpu *schedcoop_cpu(struct schedcoop *c,
@@ -80,6 +83,10 @@ extern unsigned long sched_have_pending_events;
 
 static inline int schedcoop_bsp_ext_pending(void)
 {
+#if CONFIG_PLAT_HYPERLIGHT
+	if (__atomic_load_n(&hl_async_poll_pending, __ATOMIC_ACQUIRE))
+		return 1;
+#endif
 	return 0;
 }
 

@@ -20,8 +20,12 @@
 #include <uk/lcpu.h>
 #include <uk/print.h>
 #include <uk/sched.h>
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+#include <uk/schedcoop.h>
+#endif
 #include <uk/sched_impl.h>
 #include <uk/thread.h>
+#include <uk/plat/smp.h>
 #if CONFIG_LIBDEVFS && CONFIG_LIBPOSIX_PROCESS_MULTITHREADING && \
 	CONFIG_LIBSYSCALL_SHIM_HANDLER
 #include <uk/prio.h>
@@ -61,12 +65,7 @@ extern void hostfs_resume_list(const char *mounts, __sz mounts_len);
 #endif /* CONFIG_LIBHOSTFS */
 
 #ifdef CONFIG_LIBHOSTSOCK
-/* Re-poll every host-proxied socket and post readiness events, waking any
- * thread parked on one (a blocking recv/accept that returned EAGAIN and
- * yielded via uk_file_poll).  Defined in lib/hostsock.
- */
 extern int hostsock_rescan_events(void);
-/* Re-create the guest's host sockets after a snapshot restore. */
 extern void hostsock_resume(void);
 #endif /* CONFIG_LIBHOSTSOCK */
 
@@ -152,6 +151,7 @@ static void hl_step_forget_pending(void)
  */
 #if CONFIG_LIBDEVFS
 static int hl_async_flush(void);
+static int hl_async_poll_completions(int can_sleep);
 static int hl_async_can_yield(void);
 static void hl_async_return_yield(__u64 ns);
 static void hl_async_batch_init(void);
@@ -373,8 +373,19 @@ static __u64 hl_reply_cap;
 /* A HostCall's name and args, hl_hcall_max_payload() bytes. */
 static __u8 *hl_args_buf;
 
+static inline void hl_pin_current(void)
+{
+	struct uk_thread *cur = uk_thread_current();
+
+	if (cur)
+		uk_thread_pin(cur);
+}
+
 static int hlcall_open(struct device *dev __unused, int mode __unused)
 {
+	if (hl_transport_barred())
+		return ENODEV;
+	hl_pin_current();
 	/* The buffers for results and host call replies are allocated when
 	 * a driver first opens the device, once host calls are up and their
 	 * payload size known.  Without them a result is refused (EMSGSIZE)
@@ -419,6 +430,10 @@ static int hlcall_read(struct device *dev __unused, struct uio *uio,
 	__u8 *buf;
 	__u64 cap, n;
 
+	if (hl_transport_barred())
+		return ENODEV;
+	hl_pin_current();
+
 	if (unlikely(!uio->uio_iov || uio->uio_iovcnt < 1))
 		return EINVAL;
 	buf = uio->uio_iov->iov_base;
@@ -462,6 +477,10 @@ static int hlcall_write(struct device *dev __unused, struct uio *uio,
 	__u64 total = 0, pos = 0;
 	__s32 status;
 	int i;
+
+	if (hl_transport_barred())
+		return ENODEV;
+	hl_pin_current();
 
 	if (unlikely(!uio->uio_iov || uio->uio_iovcnt < 1))
 		return EINVAL;
@@ -523,10 +542,13 @@ struct hl_async_wait {
 
 static struct hl_async_wait *hl_async_waiters;
 static unsigned int hl_async_waiter_count;
+static uk_smp_lock_t hl_async_lock = UK_SMP_LOCK_INITIALIZER();
 #define HL_ASYNC_BATCH_COUNT 64
 static struct hl_async_wait *hl_batch_waiters[HL_ASYNC_BATCH_COUNT];
 static __u8 *hl_batch_buf;
 static __u8 *hl_halt_report;
+static __u8 *hl_poll_buf;
+static __sz hl_poll_cap;
 static __sz hl_halt_len;
 static __u64 hl_guest_request_id = 1ULL << 63;
 static __u64 hl_batch_cap, hl_batch_len = 12;
@@ -586,6 +608,8 @@ struct hl_ending {
 };
 
 static struct hl_ending *hl_endings;
+static unsigned int hl_ending_count;
+static uk_smp_lock_t hl_ending_lock = UK_SMP_LOCK_INITIALIZER();
 /* Woken when a wait is gone, and when an ending is. */
 static DEFINE_WAIT_QUEUE(hl_ending_wq);
 /* This thread was caught by an ending: it stops at its syscall exit. */
@@ -600,36 +624,45 @@ static __thread int hl_ending_call;
  */
 static int hl_ending_pid(void)
 {
-	if (!(uk_thread_current()->flags & UK_THREADF_UKTLS))
+	if (!(uk_thread_flags(uk_thread_current()) & UK_THREADF_UKTLS))
 		return -1;
 	return uk_sys_getpid();
 }
 
-/* The ending of @pid that @self is on the wrong side of. */
-static struct hl_ending *hl_ending_find(int pid, struct uk_thread *self)
+/* Whether an ending of @pid that @self is on the wrong side of is active. */
+static int hl_ending_find(int pid, struct uk_thread *self, int *exits)
 {
+	unsigned long flags;
 	struct hl_ending *e;
+	int found = 0;
 
-	if (pid < 0)
-		return NULL;
-	for (e = hl_endings; e; e = e->next)
-		if (e->pid == pid && e->owner != self)
-			return e;
-	return NULL;
+	if (pid < 0 || !__atomic_load_n(&hl_ending_count, __ATOMIC_ACQUIRE))
+		return 0;
+	flags = uk_smp_lock(&hl_ending_lock);
+	for (e = hl_endings; e; e = e->next) {
+		if (e->pid == pid && e->owner != self) {
+			if (exits)
+				*exits = e->exits;
+			found = 1;
+			break;
+		}
+	}
+	uk_smp_unlock(&hl_ending_lock, flags);
+	return found;
 }
 
 /* Whether the calling thread must not park: its process is ending it. */
 static int hl_ending_refuse(void)
 {
-	return unlikely(hl_endings) &&
-	       hl_ending_find(hl_ending_pid(), uk_thread_current());
+	return unlikely(__atomic_load_n(&hl_ending_count, __ATOMIC_ACQUIRE)) &&
+	       hl_ending_find(hl_ending_pid(), uk_thread_current(), NULL);
 }
 
 /* @owner is done ending its process, one way or the other. */
 static void hl_ending_drop(struct uk_thread *owner)
 {
-	struct hl_ending **link = &hl_endings, *e;
-	int dropped = 0;
+	struct hl_ending **link = &hl_endings, *e, *dead = NULL, *next;
+	unsigned long flags = uk_smp_lock(&hl_ending_lock);
 
 	while ((e = *link)) {
 		if (e->owner != owner) {
@@ -637,28 +670,44 @@ static void hl_ending_drop(struct uk_thread *owner)
 			continue;
 		}
 		*link = e->next;
-		uk_free(uk_alloc_get_default(), e);
-		dropped = 1;
+		__atomic_store_n(&hl_ending_count, hl_ending_count - 1,
+				 __ATOMIC_RELEASE);
+#if CONFIG_UKPLAT_SMP_SYNC
+		uk_sched_quiesce_leave();
+#endif
+		e->next = dead;
+		dead = e;
 	}
-	if (dropped)
+	uk_smp_unlock(&hl_ending_lock, flags);
+	if (dead) {
+		for (e = dead; e; e = next) {
+			next = e->next;
+			uk_free(uk_alloc_get_default(), e);
+		}
 		uk_waitq_wake_up(&hl_ending_wq);
+	}
 }
 #endif /* HL_ENDING */
 
 static void hl_async_remove(struct hl_async_wait *wait)
 {
 	struct hl_async_wait **link = &hl_async_waiters;
+	unsigned long flags;
 
 	if (wait->queued_len)
 		hl_async_unqueue(wait);
+	flags = uk_smp_lock(&hl_async_lock);
 	while (*link && *link != wait)
 		link = &(*link)->next;
-	if (*link)
+	if (*link) {
 		*link = wait->next;
-	hl_async_waiter_count--;
+		__atomic_store_n(&hl_async_waiter_count,
+				 hl_async_waiter_count - 1, __ATOMIC_RELAXED);
+	}
+	uk_smp_unlock(&hl_async_lock, flags);
 	uk_free(uk_alloc_get_default(), wait);
 #if HL_ENDING
-	if (unlikely(hl_endings))
+	if (unlikely(__atomic_load_n(&hl_ending_count, __ATOMIC_ACQUIRE)))
 		uk_waitq_wake_up(&hl_ending_wq);
 #endif /* HL_ENDING */
 }
@@ -681,8 +730,20 @@ static void hl_async_cancel(__u64 id)
 /* A killed thread must never receive a reply into its released stack. */
 static void hl_async_thread_term(struct uk_thread *thread)
 {
-	struct hl_async_wait *w = hl_async_waiters, *next;
+	struct hl_async_wait *w, *next;
 
+#if HL_ENDING
+	if (unlikely(__atomic_load_n(&hl_ending_count, __ATOMIC_ACQUIRE)))
+		hl_ending_drop(thread);
+#endif /* HL_ENDING */
+	if (__atomic_load_n(&thread->cpu, __ATOMIC_ACQUIRE))
+		return; /* AP threads never submit a BSP batch. */
+	if (hl_transport_barred()) {
+		/* An unrun thread can be released on its creator. */
+		UK_ASSERT(!thread->oncpu && !thread->sched);
+		return;
+	}
+	w = hl_async_waiters;
 	while (w) {
 		next = w->next;
 		if (w->thread == thread) {
@@ -694,10 +755,6 @@ static void hl_async_thread_term(struct uk_thread *thread)
 		}
 		w = next;
 	}
-#if HL_ENDING
-	if (unlikely(hl_endings))
-		hl_ending_drop(thread);
-#endif /* HL_ENDING */
 }
 
 UK_THREAD_INIT_PRIO_FLAGS(0, hl_async_thread_term, 0, 0);
@@ -784,11 +841,18 @@ static int hl_async_flush(void)
 				if (hl_batch_waiters[j]->id == id)
 					UK_CRASH("duplicate async submission ID\n");
 		} else {
-			if (wait->cap < 5)
-				UK_CRASH("invalid immediate batch result\n");
-			wait->out[0] = 0;
-			memcpy(wait->out + 1, ids + i * 12 + 8, 4);
-			wait->len = 5;
+			if (wait->strip_tag) {
+				if (wait->cap < 4)
+					UK_CRASH("invalid immediate batch result\n");
+				memcpy(wait->out, ids + i * 12 + 8, 4);
+				wait->len = 4;
+			} else {
+				if (wait->cap < 5)
+					UK_CRASH("invalid immediate batch result\n");
+				wait->out[0] = 0;
+				memcpy(wait->out + 1, ids + i * 12 + 8, 4);
+				wait->len = 5;
+			}
 			wait->done = 1;
 			uk_thread_wake(wait->thread);
 			woke = 1;
@@ -860,6 +924,11 @@ static int hl_async_await(struct hl_async_wait *wait, __u64 *len)
 	int error;
 
 	while (!wait->done) {
+		uk_thread_block(wait->thread);
+		if (wait->done) {
+			uk_thread_wake(wait->thread);
+			break;
+		}
 		/* Only a thread that must leave: one asked out of its call
 		 * for a signal handler stays for the host's answer, as a
 		 * call on Linux that has begun its work is not interrupted.
@@ -868,14 +937,18 @@ static int hl_async_await(struct hl_async_wait *wait, __u64 *len)
 		 * with EINTR (getsockname()) come here too.
 		 */
 		if (!wait->uninterruptible &&
-		    uk_thread_is_interrupted_hard(wait->thread)) {
+		    (uk_thread_is_interrupted_hard(wait->thread) ||
+		     (__atomic_fetch_and(&wait->thread->flags,
+					 ~UK_THREADF_HCALL_INTERRUPT,
+					 __ATOMIC_ACQ_REL) &
+		      UK_THREADF_HCALL_INTERRUPT))) {
+			uk_thread_wake(wait->thread);
 			if (wait->must_submit && wait->queued_len)
 				hl_async_flush();
 			hl_async_cancel(wait->id);
 			hl_async_remove(wait);
 			return EINTR;
 		}
-		uk_thread_block(wait->thread);
 		uk_sched_yield();
 	}
 	*len = wait->len;
@@ -899,6 +972,9 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	__u64 bytes, control;
 	__u8 *record;
 
+	if (hl_transport_barred())
+		return ENODEV;
+	hl_pin_current();
 	hl_hcall_prepare(params, nparams, out, cap);
 #if HL_ENDING
 	/* Not parked, it is asked at once, as before there was parking; what
@@ -909,7 +985,7 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 		return EAGAIN;
 	}
 #endif /* HL_ENDING */
-	if (hl_async_waiter_count >= 1024)
+	if (__atomic_load_n(&hl_async_waiter_count, __ATOMIC_RELAXED) >= 1024)
 		return ENOBUFS;
 	if (hl_batch_count == HL_ASYNC_BATCH_COUNT ||
 	    hl_batch_cap - hl_batch_len - hl_cancel_count * 8 < 8)
@@ -936,7 +1012,7 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	if (!wait)
 		return ENOMEM;
 	*wait = (struct hl_async_wait) {
-		.next = hl_async_waiters, .thread = uk_thread_current(),
+		.thread = uk_thread_current(),
 		.out = strip_tag == 2 ? (__u8 *)(wait + 1) : out,
 		.destination = strip_tag == 2 ? out : NULL,
 		.cap = cap, .queued_len = bytes + 8,
@@ -950,10 +1026,19 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	};
 	hl_async_put_u32(record, bytes);
 	hl_async_put_u32(record + 4, control);
-	hl_async_waiters = wait;
-	hl_async_waiter_count++;
+	{
+		unsigned long flags = uk_smp_lock(&hl_async_lock);
+
+		wait->next = hl_async_waiters;
+		hl_async_waiters = wait;
+		__atomic_store_n(&hl_async_waiter_count,
+				 hl_async_waiter_count + 1, __ATOMIC_RELAXED);
+		uk_smp_unlock(&hl_async_lock, flags);
+	}
 	hl_batch_waiters[hl_batch_count++] = wait;
 	hl_batch_len += bytes + 8;
+	if (hl_smp_is_active())
+		(void)hl_async_flush();
 	return hl_async_await(wait, len);
 }
 
@@ -961,16 +1046,18 @@ static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len,
 			     int strip_tag)
 {
 	struct hl_async_wait *wait;
+	unsigned long flags;
 
 	if (!id)
 		return EPROTO;
+	hl_pin_current();
 #if HL_ENDING
 	/* The host has the call and its answer is not ready: this cannot
 	 * wait for it, and there is no asking at once.
 	 */
 	if (hl_ending_refuse()) {
 		hl_async_cancel(id);
-		hl_ending_stop = 1;
+		__atomic_store_n(&hl_ending_stop, 1, __ATOMIC_RELEASE);
 		return EINTR;
 	}
 #endif /* HL_ENDING */
@@ -980,7 +1067,6 @@ static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len,
 		return ENOMEM;
 	}
 	*wait = (struct hl_async_wait) {
-		.next = hl_async_waiters,
 		.thread = uk_thread_current(),
 		.id = id,
 		.out = out,
@@ -990,8 +1076,12 @@ static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len,
 		.pid = hl_ending_pid(),
 #endif /* HL_ENDING */
 	};
+	flags = uk_smp_lock(&hl_async_lock);
+	wait->next = hl_async_waiters;
 	hl_async_waiters = wait;
-	hl_async_waiter_count++;
+	__atomic_store_n(&hl_async_waiter_count,
+			 hl_async_waiter_count + 1, __ATOMIC_RELAXED);
+	uk_smp_unlock(&hl_async_lock, flags);
 	return hl_async_await(wait, len);
 }
 
@@ -1048,6 +1138,7 @@ static void hl_async_finish(struct hl_async_wait *wait, const __u8 *reply,
 	uk_thread_wake(wait->thread);
 }
 
+#if HL_ENDING
 /* Complete @wait, which is not done, with EINTR: its thread leaves the call. */
 static void hl_async_interrupt(struct hl_async_wait *wait)
 {
@@ -1060,8 +1151,6 @@ static void hl_async_interrupt(struct hl_async_wait *wait)
 	wait->done = 1;
 	uk_thread_wake(wait->thread);
 }
-
-#if HL_ENDING
 /* Get the owner's siblings out of the host. Returns whether one is still
  * in a wait: interrupted, it has yet to run and drop it; or its wait is
  * one that cannot be interrupted, and completes on its own.
@@ -1071,13 +1160,35 @@ static int hl_ending_quiesce(struct hl_ending *e)
 	struct hl_async_wait *w;
 	int parked = 0, queued = 0;
 
+	if (hl_transport_barred()) {
+		unsigned long flags = uk_smp_lock(&hl_async_lock);
+
+		for (w = hl_async_waiters; w; w = w->next) {
+			if (w->pid != e->pid || w->thread == e->owner ||
+			    !w->thread->sched ||
+			    (uk_thread_flags(w->thread) & UK_THREADF_DYING))
+				continue;
+			parked = 1;
+			__atomic_store_n(&uk_thread_uktls_var(w->thread,
+							      hl_ending_stop),
+					 1, __ATOMIC_RELEASE);
+			if (!w->done && !w->uninterruptible) {
+				uk_thread_flags_set(w->thread,
+						    UK_THREADF_HCALL_INTERRUPT);
+				uk_thread_wake(w->thread);
+			}
+		}
+		uk_smp_unlock(&hl_async_lock, flags);
+		return parked;
+	}
+
 	for (w = hl_async_waiters; w; w = w->next) {
-		/* A wait of a thread that is exiting (it left its scheduler
-		 * and cannot be woken) is not one to wait for: its thread
-		 * ends by itself, where it stands or not.
+		/* A wait of a thread that is exiting is not one to wait for:
+		 * its thread ends by itself, where it stands or not.
 		 */
 		if (w->pid != e->pid || w->thread == e->owner ||
-		    !w->thread->sched)
+		    !w->thread->sched ||
+		    (uk_thread_flags(w->thread) & UK_THREADF_DYING))
 			continue;
 		parked = 1;
 		if (w->queued_len && (w->must_submit || w->uninterruptible))
@@ -1094,13 +1205,16 @@ static int hl_ending_quiesce(struct hl_ending *e)
 		hl_async_flush();
 	for (w = hl_async_waiters; w; w = w->next) {
 		if (w->pid != e->pid || w->thread == e->owner ||
-		    !w->thread->sched)
+		    !w->thread->sched ||
+		    (uk_thread_flags(w->thread) & UK_THREADF_DYING))
 			continue;
 		/* Also one whose call completes on its own: back in the
 		 * program it could call again and again, each call now
 		 * answered at once, and never let the owner run.
 		 */
-		uk_thread_uktls_var(w->thread, hl_ending_stop) = 1;
+		__atomic_store_n(&uk_thread_uktls_var(w->thread,
+						      hl_ending_stop),
+				 1, __ATOMIC_RELEASE);
 		if (!w->done && !w->uninterruptible)
 			hl_async_interrupt(w);
 	}
@@ -1149,22 +1263,30 @@ static int hl_ending_unwind(struct hl_ending *e)
 {
 	struct uk_thread *t;
 	int unwinding = 0;
+#if CONFIG_UKPLAT_SMP_SYNC
+	unsigned long flags = uk_smp_lock(&uk_sched_list_lock);
+#endif
 
 	uk_sched_foreach_thread(e->owner->sched, t) {
 		if (t == e->owner || uk_thread_is_exited(t) ||
-		    !(t->flags & UK_THREADF_UKTLS) ||
-		    uk_thread_uktls_var(t, hl_ending_call) != e->pid + 1)
+		    !(uk_thread_flags(t) & UK_THREADF_UKTLS) ||
+		    __atomic_load_n(&uk_thread_uktls_var(t, hl_ending_call),
+				    __ATOMIC_ACQUIRE) != e->pid + 1)
 			continue;
 		/* A request made for a signal handler becomes one to leave */
 		if (!uk_thread_is_interrupted_hard(t)) {
-			uk_thread_uktls_var(t, hl_ending_stop) = 1;
+			__atomic_store_n(&uk_thread_uktls_var(t,
+							      hl_ending_stop),
+					 1, __ATOMIC_RELEASE);
 			uk_thread_set_interrupted(t);
-			if (!uk_thread_is_runnable(t))
-				uk_thread_wake(t);
+			uk_thread_wake(t);
 		}
 		if (uk_thread_is_runnable(t))
 			unwinding = 1;
 	}
+#if CONFIG_UKPLAT_SMP_SYNC
+	uk_smp_unlock(&uk_sched_list_lock, flags);
+#endif
 	return unwinding;
 }
 
@@ -1175,6 +1297,7 @@ static int hl_ending_unwind(struct hl_ending *e)
 static void hl_ending_begin(int exits)
 {
 	struct hl_ending *e;
+	unsigned long flags;
 	int pid = hl_ending_pid();
 
 	if (pid < 0)
@@ -1184,12 +1307,19 @@ static void hl_ending_begin(int exits)
 	if (unlikely(!e))
 		return;
 	*e = (struct hl_ending) {
-		.next = hl_endings,
 		.owner = uk_thread_current(),
 		.pid = pid,
 		.exits = exits,
 	};
+	flags = uk_smp_lock(&hl_ending_lock);
+	e->next = hl_endings;
 	hl_endings = e;
+	__atomic_store_n(&hl_ending_count, hl_ending_count + 1,
+			 __ATOMIC_RELEASE);
+#if CONFIG_UKPLAT_SMP_SYNC
+	uk_sched_quiesce_enter();
+#endif
+	uk_smp_unlock(&hl_ending_lock, flags);
 	/* Blocked, not yielding: a wait that cannot be interrupted needs
 	 * the guest to go idle for the host to complete it.
 	 */
@@ -1215,10 +1345,9 @@ static void hl_ending_enter(struct uk_syscall_enter_ctx *ctx)
 	/* An execve() that succeeds does not return: the next call the
 	 * thread makes is the new program's.
 	 */
-	if (unlikely(hl_endings)) {
+	if (unlikely(__atomic_load_n(&hl_ending_count, __ATOMIC_ACQUIRE))) {
 		struct uk_thread *self = uk_thread_current();
-		int pid = hl_ending_pid();
-		struct hl_ending *e;
+		int pid = hl_ending_pid(), exits = 0;
 
 		hl_ending_drop(self);
 		/* A sibling of an ending process starts no new system call
@@ -1227,36 +1356,44 @@ static void hl_ending_enter(struct uk_syscall_enter_ctx *ctx)
 		 * begun now would have the lender ended under its child.
 		 * Nothing is held here, so this is a safe place to stop.
 		 */
-		while ((e = hl_ending_find(pid, self))) {
-			if (e->exits)
+		while (hl_ending_find(pid, self, &exits)) {
+			if (exits)
 				uk_sched_thread_exit();
 			uk_waitq_wait_event(&hl_ending_wq,
-					    !hl_ending_find(pid, self));
+					    !hl_ending_find(pid, self, NULL));
 		}
 	}
 	nr = _UK_EXECENV_REGS_GET(ctx->execenv, __syscall_rsyscall);
-	hl_ending_call = hl_ending_waits(nr) ? hl_ending_pid() + 1 : 0;
+	__atomic_store_n(&hl_ending_call,
+			 hl_ending_waits(nr) ? hl_ending_pid() + 1 : 0,
+			 __ATOMIC_RELEASE);
 	if (nr == SYS_exit_group)
 		hl_ending_begin(1);
 }
 
 uk_syscall_entertab_prio(hl_ending_enter, UK_PRIO_LATEST);
 
-/* The thread that owes the others a turn: see hl_hcall_yield_at_exit(). */
-static struct uk_thread *hl_yield_due;
+/* Whether this thread owes the others a turn: see hl_hcall_yield_at_exit(). */
+static __thread int hl_yield_due;
 
 void hl_hcall_yield_at_exit(void)
 {
-	hl_yield_due = uk_thread_current();
+	struct uk_thread *self = uk_thread_current();
+
+	if (self && (uk_thread_flags(self) & UK_THREADF_UKTLS))
+		hl_yield_due = 1;
 }
 
-/* The thread that owes the host one: see hl_hcall_host_turn_at_exit(). */
-static struct uk_thread *hl_host_turn_due;
+/* Whether this thread owes the host one: see hl_hcall_host_turn_at_exit(). */
+static __thread int hl_host_turn_due;
 #define HL_HOST_TURN_NS 50000
 
 void hl_hcall_host_turn_at_exit(void)
 {
-	hl_host_turn_due = uk_thread_current();
+	struct uk_thread *self = uk_thread_current();
+
+	if (self && (uk_thread_flags(self) & UK_THREADF_UKTLS))
+		hl_host_turn_due = 1;
 }
 
 /* On the way out of a system call a thread holds nothing: where one that
@@ -1266,50 +1403,65 @@ void hl_hcall_host_turn_at_exit(void)
 static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
 {
 	struct uk_thread *self = uk_thread_current();
-	struct hl_ending *e;
-	int pid;
+	int pid, exits = 0;
 
 	/* First: a thread of the kernel's may have no TLS to look in. */
 	if (!(ctx->flags & UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL))
 		return;
-	hl_ending_call = 0;
-	if (unlikely(hl_yield_due)) {
-		struct uk_thread *due = hl_yield_due;
-
-		hl_yield_due = NULL;
-		if (due == self && self->sched && !uk_lcpu_irqs_disabled())
+	__atomic_store_n(&hl_ending_call, 0, __ATOMIC_RELEASE);
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (unlikely(__atomic_load_n(&hl_async_poll_pending,
+				     __ATOMIC_ACQUIRE)) &&
+	    !hl_transport_barred() && !uk_lcpu_irqs_disabled()) {
+		if (hl_async_poll_completions(1) && self->sched &&
+		    uk_sched_cpu_has_runnable(self->sched, 0)) {
+			hl_yield_due = 0;
 			uk_sched_yield();
+		}
+	}
+#endif /* CONFIG_UKPLAT_SMP_SYNC */
+	if (unlikely(hl_yield_due)) {
+		hl_yield_due = 0;
+#if CONFIG_UKPLAT_SMP_SYNC
+		if (self->sched && !uk_lcpu_irqs_disabled() &&
+		    (ukplat_smp_count() <= 1 ||
+		     uk_sched_cpu_has_runnable(self->sched,
+					       uk_sched_cpu_idx())))
+			uk_sched_yield();
+#else
+		if (self->sched && !uk_lcpu_irqs_disabled())
+			uk_sched_yield();
+#endif
 	}
 	if (unlikely(hl_host_turn_due)) {
-		struct uk_thread *due = hl_host_turn_due;
-
-		hl_host_turn_due = NULL;
+		hl_host_turn_due = 0;
 		/* Asleep, this thread leaves the guest with nothing to run
 		 * (or the others soon do): it halts, and the entry ends.
 		 * For long enough that the idle loop finds it still asleep,
 		 * and no longer: the host comes back when the time is up.
 		 */
-		if (due == self && self->sched && !uk_lcpu_irqs_disabled())
+		if (self->sched && !uk_lcpu_irqs_disabled())
 			uk_sched_thread_sleep(HL_HOST_TURN_NS);
 	}
-	if (likely(!hl_endings && !hl_ending_stop))
+	if (likely(!__atomic_load_n(&hl_ending_count, __ATOMIC_ACQUIRE) &&
+		   !__atomic_load_n(&hl_ending_stop, __ATOMIC_ACQUIRE)))
 		return;
 	/* Its execve() failed after all: the others go on. */
 	hl_ending_drop(self);
-	if (!hl_ending_stop)
+	if (!__atomic_load_n(&hl_ending_stop, __ATOMIC_ACQUIRE))
 		return;
 	pid = hl_ending_pid();
-	while ((e = hl_ending_find(pid, self))) {
+	while (hl_ending_find(pid, self, &exits)) {
 		/* As if it had called exit(): that also gives back a stack
 		 * it runs on as a vfork child, which the owner waits for
 		 * (pprocess_wait_vfork()).
 		 */
-		if (e->exits)
+		if (exits)
 			uk_sched_thread_exit();
 		uk_waitq_wait_event(&hl_ending_wq,
-				    !hl_ending_find(pid, self));
+				    !hl_ending_find(pid, self, NULL));
 	}
-	hl_ending_stop = 0;
+	__atomic_store_n(&hl_ending_stop, 0, __ATOMIC_RELAXED);
 }
 
 uk_syscall_exittab_prio(hl_ending_leave, UK_PRIO_EARLIEST);
@@ -1388,8 +1540,16 @@ static int hl_async_deliver(const __u8 *buf, __u64 len)
 			return -1;
 		for (w = hl_async_waiters; w && w->id != id; w = w->next)
 			;
-		if (!w || w->done)
-			return -1;
+		if (!w || w->done) {
+			/* Concurrent waiter cancellation/teardown on an AP:
+			 * skip this entry without dropping sibling completions.
+			 */
+			waiters[i] = NULL;
+			replies[i] = NULL;
+			lengths[i] = 0;
+			pos += n;
+			continue;
+		}
 		for (j = 0; j < i; j++)
 			if (waiters[j] == w)
 				return -1;
@@ -1402,9 +1562,54 @@ static int hl_async_deliver(const __u8 *buf, __u64 len)
 		return -1;
 	for (i = 0; i < count; i++) {
 		w = waiters[i];
-		hl_async_finish(w, replies[i], lengths[i]);
+		if (w)
+			hl_async_finish(w, replies[i], lengths[i]);
 	}
 	return 0;
+}
+
+static int hl_async_poll_completions(int can_sleep)
+{
+	int delivered = 0;
+
+	if (hl_transport_barred())
+		return 0;
+	(void)can_sleep;
+	if (!__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST))
+		return 0;
+	for (;;) {
+		__sz len = 0;
+		__u32 batch_cnt;
+
+		(void)__atomic_exchange_n(&hl_async_poll_pending, 0,
+					  __ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&hl_async_waiter_count, __ATOMIC_ACQUIRE)) {
+			if (!__atomic_load_n(&hl_async_poll_pending,
+					     __ATOMIC_SEQ_CST))
+				break;
+			continue;
+		}
+		if (unlikely(!hl_poll_buf)) {
+			__sz cap = hyperlight_dispatch_max_call();
+
+			hl_poll_buf = cap ?
+				uk_malloc(uk_alloc_get_default(), cap) : NULL;
+			if (unlikely(!hl_poll_buf))
+				break;
+			hl_poll_cap = cap;
+		}
+		if (hl_hcall_vecbytes("AsyncHostCallPoll", NULL, 0,
+				      hl_poll_buf, hl_poll_cap, &len) < 0 ||
+		    len == 0)
+			break;
+		batch_cnt = (len >= 8) ? hl_async_u32(hl_poll_buf + 4) : 0;
+		if (hl_async_deliver(hl_poll_buf, len) == 0)
+			delivered = 1;
+		if (batch_cnt < HL_ASYNC_BATCH_COUNT &&
+		    !__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST))
+			break;
+	}
+	return delivered;
 }
 
 /* The decoded Postcard call carries one contiguous completion batch. */
@@ -1499,6 +1704,9 @@ static int hl_host_call(struct hlcall_hostcall *arg)
 static int hlcall_ioctl(struct device *dev __unused, unsigned long cmd,
 			void *arg)
 {
+	if (hl_transport_barred())
+		return ENODEV;
+	hl_pin_current();
 	if (unlikely(!arg))
 		return EINVAL;
 
@@ -1573,13 +1781,9 @@ void hl_hcall_host_turn_at_exit(void)
 void hl_hcall_interrupt_thread(struct uk_thread *thread)
 {
 #if CONFIG_LIBDEVFS
-	struct hl_async_wait *wait;
-
-	for (wait = hl_async_waiters; wait; wait = wait->next) {
-		if (wait->thread != thread || wait->done)
-			continue;
-		hl_async_interrupt(wait);
-	}
+	/* Cancellation runs on the waiter, never on a remote AP. */
+	uk_thread_flags_set(thread, UK_THREADF_HCALL_INTERRUPT);
+	uk_thread_wake(thread);
 #else
 	(void)thread;
 #endif
@@ -1593,20 +1797,20 @@ void hl_hcall_interrupt_thread(struct uk_thread *thread)
  */
 static int hl_io_can_wait(void)
 {
+	if (hl_transport_barred())
+		return 0;
 	if (hl_pump_active &&
 	    uk_thread_current() != hl_yield_thread &&
 	    uk_thread_current() != hl_pump_idle &&
 	    !uk_lcpu_irqs_disabled()) {
-		if (uk_thread_current()->sched)
+		if (uk_thread_current()->sched &&
+		    !(uk_thread_flags(uk_thread_current()) & UK_THREADF_DYING))
 			return 1;
-		/* An exiting thread runs its termination hooks after it has
-		 * left the scheduler (uk_sched_thread_terminate()), and the
-		 * last thread of a process closes its files there: a socket
-		 * still open sends net_close. Such a thread can never be
-		 * woken, so it cannot wait for a future. What is queued goes
-		 * first: closing a socket has just queued the cancellation
-		 * of the readiness wait that names it, and on the batched
-		 * path the host sees that before the close.
+		/* An exiting thread runs its termination hooks inside
+		 * uk_sched_thread_terminate(), and the last thread of a
+		 * process closes its files there: a socket still open sends
+		 * net_close.  Flush any queued batch first so socket
+		 * cancellations precede the synchronous close.
 		 */
 		hl_async_flush();
 	}
@@ -1654,10 +1858,11 @@ static int hl_io_try_host(const char *name, const struct hl_param *params,
 
 	if (!hl_io_can_wait())
 		return EAGAIN;
+	hl_pin_current();
 	/* As a wait would end before anything was sent */
 	if (uk_thread_is_interrupted_hard(uk_thread_current()))
 		return EINTR;
-	if (hl_async_waiter_count >= 1024)
+	if (__atomic_load_n(&hl_async_waiter_count, __ATOMIC_RELAXED) >= 1024)
 		return ENOBUFS;
 	n = strlen(name);
 	if (n + sizeof("_try") > sizeof(try_name))
@@ -1690,10 +1895,29 @@ static int hl_io_int(const char *name, const struct hl_param *params,
 {
 	__u8 bytes[4];
 	__u64 len;
-	int error = socket ?
-		hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes), &len, socket) :
-		hl_io_try_host(name, params, nparams, bytes, sizeof(bytes), &len);
+	int error;
 
+	/* An AP never batches: the batch and its completions are the BSP's.
+	 * Once SMP is active, socket calls on every vCPU (including vCPU 0)
+	 * use that vCPU's synchronous lane so worker threads stay unpinned.
+	 */
+	if (hl_transport_barred() || (socket == 1 && hl_smp_is_active())) {
+		int rc;
+#if CONFIG_LIBDEVFS
+		if (!hl_transport_barred() && hl_cancel_count &&
+		    !strcmp(name, "net_close"))
+			hl_async_flush();
+#endif
+		rc = hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
+		if (!rc && !hl_transport_barred())
+			hl_hcall_yield_at_exit();
+		return rc;
+	}
+	error = socket ?
+		hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes),
+				&len, socket) :
+		hl_io_try_host(name, params, nparams, bytes, sizeof(bytes),
+			       &len);
 	if (error == EAGAIN)
 		return hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
 	if (error)
@@ -1709,10 +1933,21 @@ static int hl_io_vecbytes(const char *name, const struct hl_param *params,
 			 int nparams, void *out, __sz cap, __sz *len, int socket)
 {
 	__u64 completed;
-	int error = socket ?
-		hl_io_try_batch(name, params, nparams, out, cap, &completed, socket) :
-		hl_io_try_host(name, params, nparams, out, cap, &completed);
+	int error;
 
+	/* As hl_io_int() */
+	if (hl_transport_barred() || (socket == 1 && hl_smp_is_active())) {
+		int rc = hl_hcall_vecbytes(name, params, nparams, out, cap,
+					   len) < 0 ? -EIO : 0;
+
+		if (!rc && !hl_transport_barred())
+			hl_hcall_yield_at_exit();
+		return rc;
+	}
+	error = socket ?
+		hl_io_try_batch(name, params, nparams, out, cap, &completed,
+				socket) :
+		hl_io_try_host(name, params, nparams, out, cap, &completed);
 	if (error == EAGAIN)
 		return hl_hcall_vecbytes(name, params, nparams, out, cap, len) < 0 ? -EIO : 0;
 	if (error)
@@ -1756,7 +1991,7 @@ int hl_hcall_console_try(const char *name, const struct hl_param *params,
 	 * until there is input.
 	 */
 	if (hl_ending_refuse()) {
-		hl_ending_stop = 1;
+		__atomic_store_n(&hl_ending_stop, 1, __ATOMIC_RELEASE);
 		return EINTR;
 	}
 #endif /* HL_ENDING */
@@ -1841,6 +2076,7 @@ static int hl_yield_thread_create(struct uk_init_ctx *ictx __unused)
 			  "the step model is unavailable\n");
 		return 0;
 	}
+	uk_thread_pin(hl_yield_thread);
 	/* A driverless entry can wait on networking before the first idle. */
 	hl_async_init();
 	return 0;
@@ -1987,13 +2223,62 @@ int hyperlight_step_halt(__nsec wakeup_time)
 {
 	struct uk_thread *cur = uk_thread_current();
 
+	/* The pump and its batch are the BSP's: an AP's halt returns at
+	 * once, as an early wakeup may.
+	 */
+	if (hl_transport_barred())
+		return 1;
 #if CONFIG_LIBDEVFS
+	if (hl_async_poll_completions(0))
+		return 1;
 	/* Immediate network replies make threads runnable again. Let the
 	 * existing idle loop schedule them before declaring the VM blocked.
 	 */
 	if (!hl_async_can_yield() && hl_async_flush())
 		return 1;
 #endif
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+#if CONFIG_LIBHOSTSOCK && !CONFIG_LIBDEVFS
+	if (ukplat_smp_count() > 1 && (hl_pump_active || !hyperlight_booted())) {
+		int rc = hostsock_rescan_events();
+
+		if (rc < 0)
+			UK_CRASH("hostsock: readiness scan failed (%d)\n", rc);
+		if (rc)
+			return 1;
+	}
+#endif
+	if (ukplat_smp_count() > 1 &&
+	    ((hl_pump_active && cur == hl_pump_idle) ||
+	     (!hyperlight_booted() && hl_yield_thread &&
+	      !uk_thread_is_runnable(hl_yield_thread)))) {
+		if (!uk_schedcoop_hold_idle(uk_sched_current(), &wakeup_time)) {
+#if CONFIG_LIBDEVFS
+			if (hl_async_flush())
+				return 1;
+			if (hl_async_poll_completions(0))
+				return 1;
+#endif
+			if (hl_pump_active && cur == hl_pump_idle) {
+				uk_schedcoop_park_bsp(uk_sched_current(),
+						      wakeup_time);
+#if CONFIG_LIBDEVFS
+				(void)hl_async_poll_completions(0);
+#endif
+			}
+			ukplat_smp_poll();
+			return 1;
+		}
+#if CONFIG_LIBDEVFS
+		if (__atomic_load_n(&hl_async_poll_pending, __ATOMIC_SEQ_CST)) {
+			uk_schedcoop_release_idle();
+			(void)hl_async_poll_completions(0);
+			return 1;
+		}
+#endif
+	}
+#endif
+	hyperlight_time_fold_cpus();
 	/* A pump is driving the scheduler and its idle thread reached a
 	 * halt: the run queue has drained.  Record the deadline and hand
 	 * the vCPU back; the next pump switches into us again right here.
@@ -2049,6 +2334,9 @@ void hyperlight_step_pump(const __u8 *fc, __u64 fc_len,
 		return;
 	}
 
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	uk_schedcoop_release_idle();
+#endif
 	if (hl_pc_name_is(call, hl_async_step_fn_name)) {
 #if CONFIG_LIBDEVFS
 		if (hl_async_step(call) < 0) {

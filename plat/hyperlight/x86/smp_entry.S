@@ -70,6 +70,12 @@ ENTRY(\name)
 	addq	$8, %rsp
 	uk_pcpuvar_x86_64_gsval	%rax, %rdi
 	wrgsbase %rax
+#if CONFIG_HYPERLIGHT_SMP_CPL0_SYSCALL
+	/* The base the syscall entry swaps in: this CPU's too */
+	swapgs
+	wrgsbase %rax
+	swapgs
+#endif
 	andq	$~0xf, %rsp
 	xorl	%ebp, %ebp
 	movq	$\resumed, %rdx
