@@ -48,6 +48,15 @@ struct ramfs_node {
 	 * else NULL
 	 */
 	struct ramfs_node *rn_child;
+	/* Tail of rn_child list for O(1) directory append */
+	struct ramfs_node *rn_child_tail;
+	/* Next node in parent directory's name hash bucket */
+	struct ramfs_node *rn_hnext;
+	/* Open-chained child name hash table (when rn_type == VDIR) */
+	struct ramfs_node **rn_htab;
+	uint32_t rn_namehash;
+	uint32_t rn_hmask;
+	uint32_t rn_child_count;
 	/* Inode number of this node, should be unique and stable */
 	uint64_t rn_ino;
 	/*

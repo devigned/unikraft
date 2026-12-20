@@ -53,6 +53,8 @@
 #include <utime.h>
 #if CONFIG_LIBVFSCORE
 #include <vfscore/borrow.h>
+#include <vfscore/file.h>
+#include <vfscore/syscalls.h>
 #endif /* CONFIG_LIBVFSCORE */
 
 /* Raw filesystem syscalls; not provided by headers */
@@ -61,6 +63,7 @@ int uk_syscall_do_close(int);
 ssize_t uk_syscall_do_write(int, const void *, size_t);
 int uk_syscall_do_chmod(const char *, mode_t);
 int uk_syscall_do_utime(const char *, const struct utimbuf *);
+int uk_syscall_do_utimensat(int, const char *, const struct timespec *, int);
 int uk_syscall_do_mkdir(const char *, mode_t);
 int uk_syscall_do_symlink(const char *, const char *);
 int uk_syscall_do_link(const char *, const char *);
@@ -75,14 +78,360 @@ struct cpio_ilist_elm {
 	char path[];
 };
 
+struct cpio_dir_elm {
+	size_t pathlen;
+	dev_t dev;
+	ino_t ino;
+	int has_id;
+	mode_t mode;
+	UK_SLIST_ENTRY(struct cpio_dir_elm) next;
+	char path[];
+};
+
 struct cpio_ilist {
 	/* Files reference the archive instead of copying it (see
 	 * ukcpio_extract_borrowed()).
 	 */
 	int borrow;
+	struct uk_alloc *a;
 	struct uk_allocregion *ar;
 	UK_SLIST_HEAD(ilist_head, struct cpio_ilist_elm) elms;
+	UK_SLIST_HEAD(dir_head, struct cpio_dir_elm) dirs;
 };
+
+static int cpio_canon_path(const char *path, char out[PATH_MAX],
+			   size_t *len_out)
+{
+	const char *p = path;
+	int abs_path;
+	size_t len = 0;
+
+	if (unlikely(!path || !path[0]))
+		return -EINVAL;
+
+	abs_path = (path[0] == '/');
+	if (abs_path)
+		out[len++] = '/';
+
+	while (*p) {
+		const char *seg;
+		size_t slen;
+
+		while (*p == '/')
+			p++;
+		if (!*p)
+			break;
+		seg = p;
+		while (*p && *p != '/')
+			p++;
+		slen = (size_t)(p - seg);
+
+		if (slen == 1 && seg[0] == '.')
+			continue;
+
+		if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+			if (abs_path) {
+				if (len > 1) {
+					while (len > 1 && out[len - 1] != '/')
+						len--;
+					if (len > 1)
+						len--;
+				}
+				continue;
+			}
+			if (len > 0) {
+				size_t prev = len;
+
+				while (prev > 0 && out[prev - 1] != '/')
+					prev--;
+				if (!(len - prev == 2 &&
+				      out[prev] == '.' &&
+				      out[prev + 1] == '.')) {
+					len = (prev > 0) ? prev - 1 : 0;
+					continue;
+				}
+			}
+		}
+
+		if (len > (abs_path ? 1U : 0U)) {
+			if (unlikely(len + 1 >= PATH_MAX))
+				return -ENAMETOOLONG;
+			out[len++] = '/';
+		}
+		if (unlikely(len + slen >= PATH_MAX))
+			return -ENAMETOOLONG;
+		memcpy(out + len, seg, slen);
+		len += slen;
+	}
+
+	if (len == 0)
+		out[len++] = '.';
+	out[len] = '\0';
+	*len_out = len;
+	return 0;
+}
+
+static void cpio_unlink_dir_elm(struct cpio_ilist *ilist,
+				struct cpio_dir_elm *target)
+{
+	struct cpio_dir_elm *cur, *prev = NULL;
+
+	UK_SLIST_FOREACH(cur, &ilist->dirs, next) {
+		if (cur == target) {
+			if (!prev)
+				UK_SLIST_REMOVE_HEAD(&ilist->dirs, next);
+			else
+				prev->next.sle_next = cur->next.sle_next;
+			uk_free(ilist->a, cur);
+			return;
+		}
+		prev = cur;
+	}
+}
+
+static int cpio_prep_dir_mode(struct cpio_ilist *ilist, const char *cpath,
+			      size_t pathlen, mode_t mode,
+			      struct cpio_dir_elm **elm_out, int *is_new_out,
+			      mode_t *prev_mode_out)
+{
+	struct cpio_dir_elm *cur, *prev = NULL, *delm;
+
+	UK_SLIST_FOREACH(cur, &ilist->dirs, next) {
+		if (cur->pathlen == pathlen &&
+		    memcmp(cur->path, cpath, pathlen) == 0) {
+			*prev_mode_out = cur->mode;
+			cur->mode = mode;
+			*elm_out = cur;
+			*is_new_out = 0;
+			return 0;
+		}
+		if (cur->pathlen < pathlen)
+			break;
+		prev = cur;
+	}
+
+	delm = uk_malloc(ilist->a, sizeof(*delm) + pathlen + 1);
+	if (unlikely(!delm))
+		return -ENOMEM;
+
+	delm->pathlen = pathlen;
+	delm->dev = 0;
+	delm->ino = 0;
+	delm->has_id = 0;
+	delm->mode = mode;
+	memcpy(delm->path, cpath, pathlen);
+	delm->path[pathlen] = '\0';
+
+	if (!prev)
+		UK_SLIST_INSERT_HEAD(&ilist->dirs, delm, next);
+	else
+		UK_SLIST_INSERT_AFTER(prev, delm, next);
+
+	*prev_mode_out = mode;
+	*elm_out = delm;
+	*is_new_out = 1;
+	return 0;
+}
+
+static void cpio_bind_dir_inode(struct cpio_ilist *ilist,
+				struct cpio_dir_elm *delm,
+				dev_t dev, ino_t ino)
+{
+	struct cpio_dir_elm *cur;
+
+	UK_SLIST_FOREACH(cur, &ilist->dirs, next) {
+		if (cur != delm && cur->has_id &&
+		    cur->dev == dev && cur->ino == ino) {
+			if (cur->pathlen <= delm->pathlen) {
+				cur->mode = delm->mode;
+				cpio_unlink_dir_elm(ilist, delm);
+				return;
+			}
+			cpio_unlink_dir_elm(ilist, cur);
+			break;
+		}
+	}
+	delm->dev = dev;
+	delm->ino = ino;
+	delm->has_id = 1;
+}
+
+static void cpio_insert_dir_sorted(struct cpio_ilist *ilist,
+				   struct cpio_dir_elm *delm)
+{
+	struct cpio_dir_elm *cur, *prev = NULL;
+
+	UK_SLIST_FOREACH(cur, &ilist->dirs, next) {
+		if (cur->pathlen < delm->pathlen)
+			break;
+		prev = cur;
+	}
+	if (!prev)
+		UK_SLIST_INSERT_HEAD(&ilist->dirs, delm, next);
+	else
+		UK_SLIST_INSERT_AFTER(prev, delm, next);
+}
+
+static void cpio_retire_dir_record(struct cpio_ilist *ilist,
+				   const char *cpath, size_t clen,
+				   int have_id, dev_t dev, ino_t ino)
+{
+	struct cpio_dir_elm *cur, *next_cur, *prev = NULL;
+
+	UK_SLIST_FOREACH_SAFE(cur, &ilist->dirs, next, next_cur) {
+		int match = 0;
+
+		if (have_id && cur->has_id &&
+		    cur->dev == dev && cur->ino == ino)
+			match = 1;
+		else if (clen > 0 && cur->pathlen == clen &&
+			 memcmp(cur->path, cpath, clen) == 0)
+			match = 1;
+
+		if (match) {
+			if (!prev)
+				UK_SLIST_REMOVE_HEAD(&ilist->dirs, next);
+			else
+				prev->next.sle_next = next_cur;
+			uk_free(ilist->a, cur);
+			continue;
+		}
+		prev = cur;
+	}
+}
+
+static int cpio_rename_and_update_records(struct cpio_ilist *ilist,
+					  const char *oldpath,
+					  const char *newpath)
+{
+	char old_c[PATH_MAX], new_c[PATH_MAX];
+	size_t old_len = 0, new_len = 0;
+	struct cpio_dir_elm *cur, *next_cur, *prev = NULL;
+	int r;
+	UK_SLIST_HEAD(, struct cpio_dir_elm) staged =
+		UK_SLIST_HEAD_INITIALIZER(&staged);
+
+	if (cpio_canon_path(oldpath, old_c, &old_len) < 0 ||
+	    cpio_canon_path(newpath, new_c, &new_len) < 0)
+		return uk_syscall_do_rename(oldpath, newpath);
+
+	UK_SLIST_FOREACH(cur, &ilist->dirs, next) {
+		int is_self = (cur->pathlen == old_len &&
+			       memcmp(cur->path, old_c, old_len) == 0);
+		int is_desc = (!is_self && cur->pathlen > old_len &&
+			       memcmp(cur->path, old_c, old_len) == 0 &&
+			       (old_c[old_len - 1] == '/' ||
+				cur->path[old_len] == '/'));
+
+		if (is_self || is_desc) {
+			const char *tail = cur->path + old_len;
+			size_t tail_len = cur->pathlen - old_len;
+			size_t nlen = new_len + tail_len;
+			struct cpio_dir_elm *repl;
+
+			if (unlikely(nlen >= PATH_MAX)) {
+				r = -ENAMETOOLONG;
+				goto fail;
+			}
+			repl = uk_malloc(ilist->a, sizeof(*repl) + nlen + 1);
+			if (unlikely(!repl)) {
+				r = -ENOMEM;
+				goto fail;
+			}
+			repl->pathlen = nlen;
+			repl->dev = cur->dev;
+			repl->ino = cur->ino;
+			repl->has_id = cur->has_id;
+			repl->mode = cur->mode;
+			memcpy(repl->path, new_c, new_len);
+			memcpy(repl->path + new_len, tail, tail_len);
+			repl->path[nlen] = '\0';
+			UK_SLIST_INSERT_HEAD(&staged, repl, next);
+		}
+	}
+
+	r = uk_syscall_do_rename(oldpath, newpath);
+	uk_pr_info("Rename '%s' to '%s': %d\n", oldpath, newpath, r);
+	if (r != 0 || UK_SLIST_EMPTY(&staged))
+		goto fail;
+
+	UK_SLIST_FOREACH_SAFE(cur, &ilist->dirs, next, next_cur) {
+		int is_self = (cur->pathlen == old_len &&
+			       memcmp(cur->path, old_c, old_len) == 0);
+		int is_desc = (!is_self && cur->pathlen > old_len &&
+			       memcmp(cur->path, old_c, old_len) == 0 &&
+			       (old_c[old_len - 1] == '/' ||
+				cur->path[old_len] == '/'));
+
+		if (is_self || is_desc) {
+			if (!prev)
+				UK_SLIST_REMOVE_HEAD(&ilist->dirs, next);
+			else
+				prev->next.sle_next = next_cur;
+			uk_free(ilist->a, cur);
+			continue;
+		}
+		prev = cur;
+	}
+
+	UK_SLIST_FOREACH_SAFE(cur, &staged, next, next_cur) {
+		UK_SLIST_REMOVE_HEAD(&staged, next);
+		cpio_insert_dir_sorted(ilist, cur);
+	}
+	return 0;
+
+fail:
+	UK_SLIST_FOREACH_SAFE(cur, &staged, next, next_cur) {
+		UK_SLIST_REMOVE_HEAD(&staged, next);
+		uk_free(ilist->a, cur);
+	}
+	return r;
+}
+
+static void cpio_restore_dir_mode(struct cpio_dir_elm *delm)
+{
+	struct stat dstat;
+	int derr = 0;
+
+	if (unlikely(!delm->has_id))
+		return;
+
+#if CONFIG_LIBVFSCORE
+	int fd = uk_syscall_do_open(delm->path, O_RDONLY | O_DIRECTORY, 0);
+
+	if (fd < 0) {
+		if (fd != -ENOENT && fd != -ENOTDIR)
+			uk_pr_warn("%s: Failed to open dir for chmod: %s (%d)\n",
+				   delm->path, strerror(-fd), -fd);
+		return;
+	}
+	{
+		struct vfscore_file *fp = vfscore_get_file(fd);
+
+		if (fp) {
+			derr = -vfscore_fstat(fp, &dstat);
+			if (!derr && S_ISDIR(dstat.st_mode) &&
+			    dstat.st_dev == delm->dev &&
+			    dstat.st_ino == delm->ino)
+				derr = -vfscore_fchmod(fp, delm->mode);
+			fdrop(fp);
+		} else {
+			derr = -EBADF;
+		}
+	}
+	(void)uk_syscall_do_close(fd);
+#else
+	derr = uk_syscall_do_stat(delm->path, &dstat);
+	if (!derr && S_ISDIR(dstat.st_mode) &&
+	    dstat.st_dev == delm->dev && dstat.st_ino == delm->ino)
+		derr = uk_syscall_do_chmod(delm->path, delm->mode);
+	else if (derr == -ENOENT || derr == -ENOTDIR)
+		derr = 0;
+#endif
+	if (unlikely(derr < 0))
+		uk_pr_warn("%s: Failed to chmod: %s (%d)\n",
+			   delm->path, strerror(-derr), -derr);
+}
 
 static inline
 struct cpio_ilist_elm *cpio_ilist_elm_create(struct cpio_ilist *ilist,
@@ -140,11 +489,10 @@ struct cpio_ilist_elm *cpio_ilist_elm_upto(struct cpio_ilist *ilist,
 }
 
 static int
-try_rm_nonempty_dir(const char *path)
+try_rm_nonempty_dir(struct cpio_ilist *ilist, const char *path)
 {
 	/* rm -rf is nontrivial and costly, so we rename for speed */
 	/* TODO: revisit if efficient recursive dir removal is available */
-	int r;
 	char newpath[PATH_MAX];
 	char *newend = newpath + strlcpy(newpath, path, PATH_MAX);
 
@@ -153,14 +501,16 @@ try_rm_nonempty_dir(const char *path)
 		return -ENAMETOOLONG;
 	}
 	strcpy(newend, ".0");
-	r = uk_syscall_do_rename(path, newpath);
-	uk_pr_info("Rename '%s' to '%s': %d\n", path, newpath, r);
-	return r;
+	return cpio_rename_and_update_records(ilist, path, newpath);
 }
 
 static int
-try_remove(const char *path)
+try_remove(struct cpio_ilist *ilist, const char *path)
 {
+	struct stat st;
+	char cpath[PATH_MAX];
+	size_t clen = 0;
+	int have_st;
 	int r;
 
 	r = uk_syscall_do_unlinkat(AT_FDCWD, path, 0);
@@ -168,11 +518,20 @@ try_remove(const char *path)
 	if (!r || r == -ENOENT)
 		return 0;
 
+	have_st = (uk_syscall_do_stat(path, &st) == 0);
+	(void)cpio_canon_path(path, cpath, &clen);
+
 	r = uk_syscall_do_unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
 	uk_pr_info("Rmdir %s: %d\n", path, r);
-	if (!r || r == -ENOENT)
+	if (!r) {
+		cpio_retire_dir_record(ilist, cpath, clen, have_st,
+				       have_st ? st.st_dev : 0,
+				       have_st ? st.st_ino : 0);
 		return 0;
-	return try_rm_nonempty_dir(path);
+	}
+	if (r == -ENOENT)
+		return 0;
+	return try_rm_nonempty_dir(ilist, path);
 }
 
 static int
@@ -191,25 +550,33 @@ write_file(int fd, const char *contents, size_t len)
 }
 
 static enum ukcpio_error
-extract_file(const char *path, const char *contents, size_t len,
-	     mode_t mode, uint32_t mtime, int borrow)
+extract_file(struct cpio_ilist *ilist, const char *path, const char *contents,
+	     size_t len, mode_t mode, uint32_t mtime, int borrow)
 {
 	int ret = UKCPIO_SUCCESS;
 	int fd;
 	int err;
-	struct utimbuf times = {mtime, mtime};
+	mode_t fmode = mode & 07777;
+	mode_t tmp_mode = fmode | S_IWUSR;
+	struct timespec ts[2] = {
+		{ .tv_sec = mtime, .tv_nsec = 0 },
+		{ .tv_sec = mtime, .tv_nsec = 0 },
+	};
 
 	uk_pr_info("Extracting %s (%zu bytes)\n", path, len);
 
-	fd = uk_syscall_do_open(path, O_CREAT | O_WRONLY | O_EXCL, 0);
+	fd = uk_syscall_do_open(path, O_CREAT | O_WRONLY | O_EXCL, tmp_mode);
 	if (unlikely(fd == -EEXIST)) {
 		uk_pr_info("Path exists, trying removal\n");
-		err = try_remove(path);
-		if (unlikely(err))
+		err = try_remove(ilist, path);
+		if (unlikely(err)) {
 			/* Not fatal, following open may still succeed */
 			uk_pr_warn("%s: Path cleanup failed: %s (%d)\n",
 				   path, strerror(-err), -err);
-		fd = uk_syscall_do_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0);
+			(void)uk_syscall_do_chmod(path, tmp_mode);
+		}
+		fd = uk_syscall_do_open(path, O_CREAT | O_WRONLY | O_TRUNC,
+					tmp_mode);
 	}
 	if (unlikely(fd < 0)) {
 		uk_pr_err("%s: Failed to create file: %s (%d)\n",
@@ -239,14 +606,43 @@ extract_file(const char *path, const char *contents, size_t len,
 		goto close_out;
 	}
 
-	err = uk_syscall_do_chmod(path, mode);
-	if (unlikely(err))
-		uk_pr_warn("%s: Failed to chmod: %s (%d)\n",
-			   path, strerror(-err), -err);
+	err = uk_syscall_do_utimensat(fd, NULL, ts, 0);
+	if (unlikely(err == -EACCES)) {
+#if CONFIG_LIBVFSCORE
+		struct vfscore_file *fp = vfscore_get_file(fd);
 
-	err = uk_syscall_do_utime(path, &times);
+		if (fp) {
+			(void)vfscore_fchmod(fp, tmp_mode);
+			fdrop(fp);
+		}
+#endif
+		err = uk_syscall_do_utimensat(fd, NULL, ts, 0);
+	}
+	if (unlikely(err == -ENOSYS)) {
+		struct utimbuf times = { mtime, mtime };
+
+		err = uk_syscall_do_utime(path, &times);
+	}
 	if (unlikely(err))
 		uk_pr_warn("%s: Failed to set modification time: %s (%d)",
+			   path, strerror(-err), -err);
+
+#if CONFIG_LIBVFSCORE
+	{
+		struct vfscore_file *fp = vfscore_get_file(fd);
+
+		if (fp) {
+			err = -vfscore_fchmod(fp, fmode);
+			fdrop(fp);
+		} else {
+			err = uk_syscall_do_chmod(path, fmode);
+		}
+	}
+#else
+	err = uk_syscall_do_chmod(path, fmode);
+#endif
+	if (unlikely(err))
+		uk_pr_warn("%s: Failed to chmod: %s (%d)\n",
 			   path, strerror(-err), -err);
 
 close_out:
@@ -262,17 +658,36 @@ out:
 }
 
 static enum ukcpio_error
-extract_dir(const char *path, mode_t mode)
+extract_dir(struct cpio_ilist *ilist, const char *path, mode_t mode)
 {
+	struct cpio_dir_elm *delm = NULL;
+	mode_t dmode = mode & 07777;
+	mode_t tmp_mode = dmode | S_IRWXU;
+	mode_t prev_mode = dmode;
+	char cpath[PATH_MAX];
+	struct stat dstat;
+	size_t clen = 0;
+	int is_new = 0;
+	int created_dir = 0;
 	int r;
 
 	uk_pr_info("Creating directory %s\n", path);
-	r = uk_syscall_do_mkdir(path, mode);
-	if (unlikely(r == -EEXIST)) {
+	r = cpio_canon_path(path, cpath, &clen);
+	if (unlikely(r < 0))
+		goto err_out_no_record;
+
+	if (unlikely(cpio_prep_dir_mode(ilist, cpath, clen, dmode,
+					&delm, &is_new, &prev_mode) < 0))
+		return -UKCPIO_NOMEM;
+
+	r = uk_syscall_do_mkdir(cpath, tmp_mode);
+	if (r == 0) {
+		created_dir = 1;
+	} else if (unlikely(r == -EEXIST)) {
 		struct stat pstat;
 
 		uk_pr_info("Path exists, checking type\n");
-		r = uk_syscall_do_stat(path, &pstat);
+		r = uk_syscall_do_stat(cpath, &pstat);
 		if (unlikely(r < 0)) {
 			uk_pr_warn("%s: Cannot stat path: %s (%d)\n",
 				   path, strerror(-r), -r);
@@ -282,38 +697,50 @@ extract_dir(const char *path, mode_t mode)
 		if (!S_ISDIR(pstat.st_mode)) {
 			/* Path exists but is not dir; remove & try again */
 			uk_pr_info("Path exists and not dir, trying removal\n");
-			r = try_remove(path);
+			r = try_remove(ilist, cpath);
 			if (unlikely(r)) {
 				uk_pr_warn("%s: Path cleanup failed: %s (%d)\n",
 					   path, strerror(-r), -r);
 				goto err_out;
 			}
-			r = uk_syscall_do_mkdir(path, mode);
+			r = uk_syscall_do_mkdir(cpath, tmp_mode);
 			if (unlikely(r))
 				goto err_out;
-			else
-				return UKCPIO_SUCCESS;
+			created_dir = 1;
 		}
-
-		/* Directory already exists, set mode only */
-		uk_pr_info("Path exists and is dir, doing chmod\n");
-		r = uk_syscall_do_chmod(path, mode);
-		if (unlikely(r < 0))
-			uk_pr_warn("%s: Failed to chmod: %s (%d)\n",
-				   path, strerror(-r), -r);
-	} else if (unlikely(r < 0)) {
+	} else {
 		goto err_out;
 	}
+
+	r = uk_syscall_do_stat(cpath, &dstat);
+	if (unlikely(r < 0))
+		goto err_out;
+	cpio_bind_dir_inode(ilist, delm, dstat.st_dev, dstat.st_ino);
+
+	r = uk_syscall_do_chmod(cpath, tmp_mode);
+	if (unlikely(r < 0))
+		uk_pr_warn("%s: Failed to chmod: %s (%d)\n",
+			   path, strerror(-r), -r);
 	return UKCPIO_SUCCESS;
 
 err_out:
+	if (created_dir)
+		(void)uk_syscall_do_chmod(cpath, dmode);
+	if (delm) {
+		if (is_new)
+			cpio_unlink_dir_elm(ilist, delm);
+		else
+			delm->mode = prev_mode;
+	}
+err_out_no_record:
 	uk_pr_err("%s: Failed to create directory: %s (%d)\n",
 		  path, strerror(-r), -r);
 	return -UKCPIO_MKDIR_FAILED;
 }
 
 static enum ukcpio_error
-extract_symlink(const char *path, const char *contents, size_t len)
+extract_symlink(struct cpio_ilist *ilist, const char *path,
+		const char *contents, size_t len)
 {
 	int r;
 	char target[len + 1];
@@ -327,7 +754,7 @@ extract_symlink(const char *path, const char *contents, size_t len)
 	r = uk_syscall_do_symlink(target, path);
 	if (r == -EEXIST) {
 		uk_pr_info("Path exists, trying removal\n");
-		r = try_remove(path);
+		r = try_remove(ilist, path);
 		if (!r)
 			r = uk_syscall_do_symlink(target, path);
 	}
@@ -424,12 +851,12 @@ extract_section(struct cpio_ilist *ilist,
 	err = UKCPIO_SUCCESS;
 
 	if (UKCPIO_IS_DIR(mode))
-		err = extract_dir(fullpath, mode & 0777);
+		err = extract_dir(ilist, fullpath, mode & 07777);
 	else if (UKCPIO_IS_FILE(mode))
-		err = extract_file(fullpath, data, filesize,
-				   mode & 0777, mtime, ilist->borrow);
+		err = extract_file(ilist, fullpath, data, filesize,
+				   mode & 07777, mtime, ilist->borrow);
 	else if (UKCPIO_IS_SYMLINK(mode))
-		err = extract_symlink(fullpath, data, filesize);
+		err = extract_symlink(ilist, fullpath, data, filesize);
 	else
 		uk_pr_warn("File %s unknown mode %o\n", fullpath, mode);
 
@@ -480,7 +907,9 @@ extract(const char *dest, const void *buf, size_t buflen, int borrow)
 	struct cpio_ilist ilist = {
 		.borrow = borrow,
 		.elms = UK_SLIST_HEAD_INITIALIZER(&ilist.elms),
+		.dirs = UK_SLIST_HEAD_INITIALIZER(&ilist.dirs),
 	};
+	struct cpio_dir_elm *delm, *next_delm;
 	enum ukcpio_error error = UKCPIO_SUCCESS;
 	const struct uk_cpio_header *header = buf;
 	size_t max_alloc, destlen;
@@ -500,6 +929,7 @@ extract(const char *dest, const void *buf, size_t buflen, int borrow)
 	}
 
 	a = uk_alloc_get_default();
+	ilist.a = a;
 
 	/*
 	 * Since we cannot know how many CPIO entries with nlink > 1 are in
@@ -537,6 +967,11 @@ extract(const char *dest, const void *buf, size_t buflen, int borrow)
 		error = process_section(&ilist,
 					&header, pathbuf,
 					(char *)header + buflen, destlen);
+	}
+
+	UK_SLIST_FOREACH_SAFE(delm, &ilist.dirs, next, next_delm) {
+		cpio_restore_dir_mode(delm);
+		uk_free(a, delm);
 	}
 
 	uk_free(a, region_base);

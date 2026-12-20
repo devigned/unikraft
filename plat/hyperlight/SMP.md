@@ -61,23 +61,34 @@ and active VAS / page-table pointers are per CPU.  `vmem_pagefault()`
 re-walks the leaf PTE under the VAS lock and returns at once if another
 CPU already populated the page.
 
-Any operation that removes or narrows a present PTE marks the page table
-stale and queues freed frames in `pt->sync.defer[]` (`512` runs,
-coalescing forward- and backward-adjacent physical ranges); unmaps of
-unpopulated ranges and unchanged attribute updates leave `stale` clear.
-Multi-VMA unmaps (`uk_vma_unmap()`, `uk_vma_unmap_owner()`,
+Any operation that removes or narrows a present PTE either enters the
+x86-64 shared-PT TLB quarantine or marks the page table stale and queues
+freed frames in `pt->sync.defer[]` (`512` runs, coalescing forward- and
+backward-adjacent physical ranges); unmaps of unpopulated ranges and
+unchanged attribute updates leave `stale` clear.  Multi-VMA unmaps
+(`uk_vma_unmap()`, `uk_vma_unmap_owner_locked_unlock()`,
 `uk_vas_destroy()`) hold the page-table lock across consecutive
 batchable VMA `unmap` entries (`uk_vma_op_unmap`, `mmap_roshare_ops`)
-and destroy detached VMA structures after unlocking.  Each
-`process_mmap_owner` tracks a monotonic CPU residency bitmask across
-creation, `clone()`, placement, migration, context switches, and remote
-thread exit/reaping; when every stale leaf PTE in a batch belonged to a
-single non-shared (`!UK_VMA_FLAG_SHARED`), non-NULL owner whose
-sequentially consistent `cpumask` contains only the calling CPU (and no
-non-leaf page-table frame was freed), local TLB invalidation suffices
-and cross-CPU `ukplat_smp_sync()` is elided.
-Otherwise, at the outermost `uk_paging_pt_unlock()` (or when the batch
-fills):
+and destroy detached VMA structures outside the lock (`zombie_reap`).
+Because all processes share `pg_active_pt` (`CR3` / `TTBR0_EL1`), any
+online CPU's hardware prefetcher or speculative page-table walker can
+cache valid PTEs regardless of `owner->cpumask`, so synchronous
+`pg_sync_tlb()` shootdowns always broadcast to `~0ULL`.  On x86-64 SMP,
+emptied user L0, L1, and L2 page tables are retained on `pg_active_pt`
+(reclaimed with `pg_mark_stale_global()` under memory pressure), and
+private sole-owner or exiting-owner unmaps (`<= 64` VMAs / `32 MiB` in
+`uk_vma_anon_ops`, `uk_vma_stack_ops`, or `mmap_roshare_ops`) clear leaf
+PTEs, flush the local CPU (`invlpg` up to 64 leaves, else local
+`CR4.PGE` / `CR3` flush), keep the VMA range reserved in `vma_tree_root`
+under `UK_VMA_FLAG_QUARANTINE` via `owner_list`, and hold physical
+frames in `pt->sync.qdefer[]` until a `~0ULL` full broadcast advances
+`pt->sync.full_flush_seq` (by piggyback, watermark, fixed-address
+overlap, `-ENOMEM` reclaim, or VAS teardown).  Sole-owner private
+`mprotect()` updates likewise flush locally and record remote CPUs in
+`owner->zombie_stale_cpus` for switch-in convergence (converged globally
+on `clone(CLONE_THREAD)` or `vfork()`).
+At the outermost `uk_paging_pt_unlock()` when `stale` is set (or when
+`defer[]` / `qdefer[]` drains):
 
 - On x86-64, `ukplat_smp_sync()` increments `smp_gen`, flushes the
   caller's TLB, sends `SYNC_VECTOR` to unacknowledged online peers
@@ -125,16 +136,19 @@ scans peers locklessly and, if an overloaded peer (`active_nonidle +
 rq_len > 1`) has an unpinned runnable thread, acquires both run-queue
 locks in ascending CPU order to steal the first runnable, off-stack
 (`!oncpu`), unpinned thread, migrating per-CPU thread counts (`add`
-before `sub`) so `sched_ap_nthr` never dips transiently to zero.  Adding
-or waking an unpinned runnable thread onto a busy CPU kicks at most one
-parked AP outside the lock.  Before marking itself parked and leaving
-the guest (`ParkVcpu`), an idle AP checks `schedcoop_busy_cpus`: while
-any peer CPU runs a non-idle thread and neither `ap_hold` nor a
-process-ending quiescence barrier is active, it spins with interrupts
-enabled (`pause` / `yield`, servicing `ukplat_smp_poll()`) for up to
-`4 us` polling its run queue, timer expiry, and (once CPU 0 is busy)
-stealable peers, while an idle CPU 0 likewise spin-polls its run queue
-and stealable peers before attempting `uk_schedcoop_hold_idle()`; when
+before `sub`) so `sched_ap_nthr` never dips transiently to zero.  Waking an unpinned off-stack thread
+whose home CPU is busy (`schedcoop_wake_place()`) acquires ascending
+dual run-queue locks, unlinks from the home `sleep_queue` first, and
+migrates directly onto a ready idle CPU (preferring unparked spinning
+APs so wakeups complete without an IPI, and gating kicks on
+`uk_sched_cpu_needs_kick()` under the target lock).  Before marking
+itself parked and leaving the guest (`ParkVcpu`), an idle AP checks
+`schedcoop_busy_cpus`: while any peer CPU runs a non-idle thread and
+neither `ap_hold` nor a process-ending quiescence barrier is active, it
+spins with interrupts enabled (`pause` / `yield`, servicing
+`ukplat_smp_poll()`) for up to `8 us` polling its run queue, timer
+expiry, and stealable peers, while an idle CPU 0 likewise spin-polls up
+to `8 us` once per dispatch cycle (`last_spin_seq`) before parking; when
 `schedcoop_busy_cpus == 0`, APs park with zero spin.  External callers
 locking a thread's queue use `uk_sched_thread_lock()` to re-verify
 `t->cpu` after acquiring the lock.

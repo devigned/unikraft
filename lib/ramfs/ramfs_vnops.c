@@ -162,6 +162,93 @@ set_times_to_now(struct timespec *time1, struct timespec *time2,
 		memcpy(time3, &now, sizeof(struct timespec));
 }
 
+#define RAMFS_HTAB_MIN_BUCKETS	64U
+#define RAMFS_HTAB_MAX_BUCKETS	(1U << 20)
+#define RAMFS_HTAB_THRESHOLD	8U
+
+static inline uint32_t
+ramfs_hash_name(const char *name, size_t len)
+{
+	uint32_t h = 2166136261U;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		h ^= (unsigned char)name[i];
+		h *= 16777619U;
+	}
+	return h;
+}
+
+static void
+ramfs_htab_rehash(struct ramfs_node *dnp, uint32_t new_cap)
+{
+	struct ramfs_node **htab;
+	struct ramfs_node *c;
+	uint32_t mask;
+
+	htab = calloc(new_cap, sizeof(*htab));
+	if (htab == NULL)
+		return;
+	mask = new_cap - 1;
+	for (c = dnp->rn_child; c != NULL; c = c->rn_next) {
+		uint32_t idx = c->rn_namehash & mask;
+
+		c->rn_hnext = htab[idx];
+		htab[idx] = c;
+	}
+	free(dnp->rn_htab);
+	dnp->rn_htab = htab;
+	dnp->rn_hmask = mask;
+}
+
+static void
+ramfs_htab_insert_locked(struct ramfs_node *dnp, struct ramfs_node *np)
+{
+	if (dnp->rn_htab == NULL) {
+		if (dnp->rn_child_count + 1 >= RAMFS_HTAB_THRESHOLD) {
+			ramfs_htab_rehash(dnp, RAMFS_HTAB_MIN_BUCKETS);
+			dnp->rn_child_count++;
+			return;
+		}
+	} else {
+		if (dnp->rn_child_count + 1 > dnp->rn_hmask + 1 &&
+		    dnp->rn_hmask + 1 < RAMFS_HTAB_MAX_BUCKETS) {
+			uint32_t old_mask = dnp->rn_hmask;
+
+			ramfs_htab_rehash(dnp, (dnp->rn_hmask + 1) * 4U);
+			if (dnp->rn_hmask != old_mask) {
+				dnp->rn_child_count++;
+				return;
+			}
+		}
+		{
+			uint32_t idx = np->rn_namehash & dnp->rn_hmask;
+
+			np->rn_hnext = dnp->rn_htab[idx];
+			dnp->rn_htab[idx] = np;
+		}
+	}
+	dnp->rn_child_count++;
+}
+
+static void
+ramfs_htab_unlink_bucket(struct ramfs_node *dnp, struct ramfs_node *np)
+{
+	struct ramfs_node **pp;
+
+	if (dnp->rn_htab == NULL)
+		return;
+	pp = &dnp->rn_htab[np->rn_namehash & dnp->rn_hmask];
+	while (*pp != NULL) {
+		if (*pp == np) {
+			*pp = np->rn_hnext;
+			np->rn_hnext = NULL;
+			return;
+		}
+		pp = &(*pp)->rn_hnext;
+	}
+}
+
 struct ramfs_node *
 ramfs_allocate_node(const char *name, int type, mode_t mode)
 {
@@ -179,10 +266,11 @@ ramfs_allocate_node(const char *name, int type, mode_t mode)
 		return NULL;
 	}
 	strlcpy(np->rn_name, name, np->rn_namelen + 1);
+	np->rn_namehash = ramfs_hash_name(np->rn_name, np->rn_namelen);
 	np->rn_type = type;
 	np->rn_ino = __atomic_fetch_add(&inode_count, 1, __ATOMIC_RELAXED);
 
-	mode &= 0777;
+	mode &= 07777;
 	if (type == VDIR)
 		np->rn_mode = S_IFDIR|mode;
 	else if (type == VLNK)
@@ -224,6 +312,7 @@ ramfs_free_node(struct ramfs_node *np)
 	ramfs_touch_ver(np);
 	ramfs_release_buf(np);
 	uk_rwlock_wunlock(&np->rn_iolock);
+	free(np->rn_htab);
 	free(np->rn_name);
 	free(np);
 }
@@ -231,7 +320,7 @@ ramfs_free_node(struct ramfs_node *np)
 static struct ramfs_node *
 ramfs_add_node(struct ramfs_node *dnp, const char *name, int type, mode_t mode)
 {
-	struct ramfs_node *np, *prev;
+	struct ramfs_node *np;
 
 	np = ramfs_allocate_node(name, type, mode);
 	if (np == NULL)
@@ -239,15 +328,16 @@ ramfs_add_node(struct ramfs_node *dnp, const char *name, int type, mode_t mode)
 
 	uk_rwlock_wlock(&ramfs_lock);
 
-	/* Link to the directory list */
+	/* Link to the directory list in O(1) and insert into hash table */
+	np->rn_next = NULL;
 	if (dnp->rn_child == NULL) {
 		dnp->rn_child = np;
+		dnp->rn_child_tail = np;
 	} else {
-		prev = dnp->rn_child;
-		while (prev->rn_next != NULL)
-			prev = prev->rn_next;
-		prev->rn_next = np;
+		dnp->rn_child_tail->rn_next = np;
+		dnp->rn_child_tail = np;
 	}
+	ramfs_htab_insert_locked(dnp, np);
 
 	set_times_to_now(&(dnp->rn_mtime), &(dnp->rn_ctime), NULL);
 
@@ -258,7 +348,7 @@ ramfs_add_node(struct ramfs_node *dnp, const char *name, int type, mode_t mode)
 static int
 ramfs_remove_node(struct ramfs_node *dnp, struct ramfs_node *np)
 {
-	struct ramfs_node *prev;
+	struct ramfs_node *prev = NULL;
 
 	uk_rwlock_wlock(&ramfs_lock);
 	if (dnp->rn_child == NULL) {
@@ -269,6 +359,8 @@ ramfs_remove_node(struct ramfs_node *dnp, struct ramfs_node *np)
 	/* Unlink from the directory list */
 	if (dnp->rn_child == np) {
 		dnp->rn_child = np->rn_next;
+		if (dnp->rn_child == NULL)
+			dnp->rn_child_tail = NULL;
 	} else {
 		for (prev = dnp->rn_child; prev->rn_next != np;
 			 prev = prev->rn_next) {
@@ -278,7 +370,13 @@ ramfs_remove_node(struct ramfs_node *dnp, struct ramfs_node *np)
 			}
 		}
 		prev->rn_next = np->rn_next;
+		if (dnp->rn_child_tail == np)
+			dnp->rn_child_tail = prev;
 	}
+	np->rn_next = NULL;
+	ramfs_htab_unlink_bucket(dnp, np);
+	if (dnp->rn_child_count > 0)
+		dnp->rn_child_count--;
 
 	set_times_to_now(&(dnp->rn_mtime), &(dnp->rn_ctime), NULL);
 
@@ -293,11 +391,13 @@ ramfs_remove_node(struct ramfs_node *dnp, struct ramfs_node *np)
 }
 
 static int
-ramfs_rename_node(struct ramfs_node *np, const char *name)
+ramfs_rename_node(struct ramfs_node *dnp, struct ramfs_node *np,
+		  const char *name)
 {
 	size_t len;
 	char *tmp = NULL;
 	char *old_name = NULL;
+	uint32_t new_hash;
 
 	len = strlen(name);
 	if (len > NAME_MAX)
@@ -307,8 +407,10 @@ ramfs_rename_node(struct ramfs_node *np, const char *name)
 	if (tmp == NULL)
 		return ENOSPC;
 	strlcpy(tmp, name, len + 1);
+	new_hash = ramfs_hash_name(tmp, len);
 
 	uk_rwlock_wlock(&ramfs_lock);
+	ramfs_htab_unlink_bucket(dnp, np);
 	if (len <= np->rn_namelen) {
 		strlcpy(np->rn_name, name, np->rn_namelen + 1);
 	} else {
@@ -317,6 +419,13 @@ ramfs_rename_node(struct ramfs_node *np, const char *name)
 		tmp = NULL;
 	}
 	np->rn_namelen = len;
+	np->rn_namehash = new_hash;
+	if (dnp->rn_htab != NULL) {
+		uint32_t idx = new_hash & dnp->rn_hmask;
+
+		np->rn_hnext = dnp->rn_htab[idx];
+		dnp->rn_htab[idx] = np;
+	}
 	uk_rwlock_wunlock(&ramfs_lock);
 
 	free(tmp);
@@ -345,11 +454,24 @@ ramfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 	len = strlen(name);
 	dnp = dvp->v_data;
 	found = 0;
-	for (np = dnp->rn_child; np != NULL; np = np->rn_next) {
-		if (np->rn_namelen == len &&
-			memcmp(name, np->rn_name, len) == 0) {
-			found = 1;
-			break;
+	if (dnp->rn_htab != NULL) {
+		uint32_t h = ramfs_hash_name(name, len);
+
+		for (np = dnp->rn_htab[h & dnp->rn_hmask]; np != NULL;
+		     np = np->rn_hnext) {
+			if (np->rn_namehash == h && np->rn_namelen == len &&
+			    memcmp(name, np->rn_name, len) == 0) {
+				found = 1;
+				break;
+			}
+		}
+	} else {
+		for (np = dnp->rn_child; np != NULL; np = np->rn_next) {
+			if (np->rn_namelen == len &&
+			    memcmp(name, np->rn_name, len) == 0) {
+				found = 1;
+				break;
+			}
 		}
 	}
 	if (found == 0) {
@@ -873,7 +995,7 @@ ramfs_rename(struct vnode *dvp1, struct vnode *vp1, const char *name1 __unused,
 	     struct vnode *dvp2, struct vnode *vp2,
 	     const char *name2)
 {
-	struct ramfs_node *np, *old_np, *dnp2, *prev;
+	struct ramfs_node *np, *old_np, *dnp2;
 	int error;
 
 	if (vp2) {
@@ -885,7 +1007,7 @@ ramfs_rename(struct vnode *dvp1, struct vnode *vp1, const char *name1 __unused,
 	/* Same directory ? */
 	if (dvp1 == dvp2) {
 		/* Change the name of existing file */
-		error = ramfs_rename_node(vp1->v_data, name2);
+		error = ramfs_rename_node(dvp1->v_data, vp1->v_data, name2);
 		if (error)
 			return error;
 	} else {
@@ -915,19 +1037,28 @@ ramfs_rename(struct vnode *dvp1, struct vnode *vp1, const char *name1 __unused,
 		uk_rwlock_wunlock(&old_np->rn_iolock);
 
 		uk_rwlock_wlock(&ramfs_lock);
-		/* Move children structure and link into destination directory */
+		/* Move children structure and hash table into new node */
 		np->rn_child = old_np->rn_child;
+		np->rn_child_tail = old_np->rn_child_tail;
+		np->rn_htab = old_np->rn_htab;
+		np->rn_hmask = old_np->rn_hmask;
+		np->rn_child_count = old_np->rn_child_count;
 		old_np->rn_child = NULL;
+		old_np->rn_child_tail = NULL;
+		old_np->rn_htab = NULL;
+		old_np->rn_hmask = 0;
+		old_np->rn_child_count = 0;
 
 		dnp2 = dvp2->v_data;
+		np->rn_next = NULL;
 		if (dnp2->rn_child == NULL) {
 			dnp2->rn_child = np;
+			dnp2->rn_child_tail = np;
 		} else {
-			prev = dnp2->rn_child;
-			while (prev->rn_next != NULL)
-				prev = prev->rn_next;
-			prev->rn_next = np;
+			dnp2->rn_child_tail->rn_next = np;
+			dnp2->rn_child_tail = np;
 		}
+		ramfs_htab_insert_locked(dnp2, np);
 		set_times_to_now(&(dnp2->rn_mtime), &(dnp2->rn_ctime), NULL);
 		uk_rwlock_wunlock(&ramfs_lock);
 
