@@ -13,8 +13,7 @@
  *
  *   G2H  guest -> host: host function calls (a readable request and a
  *        writable reply in one chain) and guest function results.
- *   H2G  host -> guest: guest function calls and snapshot checkpoints,
- *        written by the host into buffers the guest posted in advance.
+ *   H2G  host -> guest: guest function calls, written by the host into buffers the guest posted in advance.
  *
  * The host publishes the queue geometry at the top of scratch; the ring
  * and pool addresses follow from it (hyperlight-common layout.rs,
@@ -30,9 +29,9 @@
  * reconstructs private ownership when the snapshot generation changes.
  *
  * Not reentrant: callers serialise.  hcall.c holds its lock around
- * every host call and every result it queues; dispatch's receive and
- * checkpoint run with the guest otherwise stopped, and the boot
- * checkpoint with interrupts off (hyperlight_halt_boot_done()).
+ * every host call and every result it queues; dispatch's receive runs
+ * with the guest otherwise stopped, and the init-complete report with
+ * interrupts off (hyperlight_halt_boot_done()).
  */
 
 #ifndef __HYPERLIGHT_TRANSPORT_H__
@@ -44,7 +43,6 @@
 #define HL_MSG_REQUEST			0x01
 #define HL_MSG_RESPONSE			0x02
 #define HL_MSG_LOG			0x06
-#define HL_MSG_SNAPSHOT_CHECKPOINT	0x07
 
 #define HL_MSG_HEADER_SIZE		16
 
@@ -60,9 +58,8 @@ int hl_transport_init(void);
 /**
  * Whether host calls can be made: hl_transport_init() succeeded, and the
  * rings have not been marked lost, as they are when the guest finds ring
- * state it cannot account for, when a checkpoint fails, and before a
- * crash in an entry that may be a checkpoint (hl_transport_abandon(),
- * transport.c).
+ * state it cannot account for, or when initialisation cannot be reported
+ * (hl_transport_abandon(), transport.c).
  */
 int hl_transport_ready(void);
 
@@ -70,9 +67,8 @@ int hl_transport_ready(void);
  * Mark the rings lost, as ring state the guest cannot account for does:
  * hl_transport_ready() is 0 from here, so the console reports through
  * DebugPrint rather than HostWriteErr or HostWrite.  Used when the rings
- * are lost or a checkpoint fails, and before a crash in an entry that may
- * be a snapshot checkpoint, during which the host refuses a host call and
- * would end the run before the report reached it.
+ * are lost, and before a crash on an entry whose message could not be
+ * read, which may not allow a host call.
  */
 void hl_transport_abandon(void);
 
@@ -161,17 +157,18 @@ __s64 hl_transport_recv(__u8 *buf, __u64 cap, __u8 *kind, __u32 *cid,
 int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len, int bytes);
 
 /**
- * Retire completed G2H chains and report completion through the mailbox
- * without resetting live queues.
+ * Retire completed G2H chains and report initialisation complete through
+ * the mailbox without resetting live queues.
  *
- * Used at the halt that ends boot (hyperlight_halt_boot_done()). Current
- * hosts generate snapshot bootstrap images without entering the guest.
+ * Used only at the halt that ends boot (hyperlight_halt_boot_done()). The
+ * host generates snapshot bootstrap images without entering the guest;
+ * there is no checkpoint message.
  *
  * @return 0 on success; -1 before hl_transport_init(), or on a corrupt
  *         G2H completion, after which the mailbox still reads pending,
  *         the host refuses the snapshot, and the transport is out of
  *         use (hl_transport_ready() is 0).
  */
-int hl_transport_checkpoint(void);
+int hl_transport_init_complete(void);
 
 #endif /* __HYPERLIGHT_TRANSPORT_H__ */

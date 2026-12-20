@@ -85,8 +85,7 @@ static __u8 hyperlight_boot_stack[HYPERLIGHT_BOOT_STACK_SIZE]
  * Checked at four points.  The halt that ends boot
  * (hyperlight_halt_boot_done()) catches the boot: an overflow during it
  * fails the boot.  Each later entry from the host
- * (hyperlight_dispatch_inner()), every guest function call and the
- * checkpoint before a snapshot, catches later use of the stack, by the
+ * (hyperlight_dispatch_inner()), every guest function call, catches later use of the stack, by the
  * init thread (a native main() without LIBUKBOOT_MAINTHREAD that outlives
  * the boot halt) or by a stray write, so a guest whose canary is gone
  * fails the capture rather than being snapshotted.  The end of a call's
@@ -96,7 +95,7 @@ static __u8 hyperlight_boot_stack[HYPERLIGHT_BOOT_STACK_SIZE]
  * checked before it reports the exit, so a call in which the stack was run
  * down and the guest then shut down fails rather than ending cleanly.  A
  * snapshot of a guest with no call since its last snapshot or restore
- * enters no guest code: it captures memory the boot halt or a checkpoint
+ * enters no guest code: it captures memory the boot halt
  * has already checked.  A host entry runs on the scratch exception stack
  * while the init thread is parked on this one.  The callers crash through
  * hyperlight_boot_stack_crash() (shutdown.c), not UK_CRASH, so the crash
