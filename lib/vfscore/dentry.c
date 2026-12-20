@@ -39,13 +39,15 @@
 #include <vfscore/dentry.h>
 #include <vfscore/vnode.h>
 #include <uk/mutex.h>
+#include <uk/rwlock.h>
 #include "vfs.h"
 
 #define DENTRY_BUCKETS 32
 
 static struct uk_hlist_head dentry_hash_table[DENTRY_BUCKETS];
 static UK_HLIST_HEAD(fake);
-static struct uk_mutex dentry_hash_lock = UK_MUTEX_INITIALIZER(dentry_hash_lock);
+static struct uk_rwlock dentry_hash_lock =
+	UK_RWLOCK_INITIALIZER(dentry_hash_lock, 0);
 
 /*
  * Get the hash value from the mount point and path name.
@@ -83,7 +85,7 @@ dentry_alloc(struct dentry *parent_dp, struct vnode *vp, const char *path)
 
 	vref(vp);
 
-	dp->d_refcnt = 1;
+	uk_refcount_init(&dp->d_refcnt, 1);
 	dp->d_vnode = vp;
 	dp->d_mount = mp;
 	uk_mutex_init(&dp->d_lock);
@@ -99,12 +101,11 @@ dentry_alloc(struct dentry *parent_dp, struct vnode *vp, const char *path)
 	}
 	dp->d_parent = parent_dp;
 
+	uk_rwlock_wlock(&dentry_hash_lock);
 	vn_add_name(vp, dp);
-
-	uk_mutex_lock(&dentry_hash_lock);
 	uk_hlist_add_head(&dp->d_link,
 			  &dentry_hash_table[dentry_hash(mp, path)]);
-	uk_mutex_unlock(&dentry_hash_lock);
+	uk_rwlock_wunlock(&dentry_hash_lock);
 	return dp;
 };
 
@@ -113,15 +114,16 @@ dentry_lookup(struct mount *mp, char *path)
 {
 	struct dentry *dp;
 
-	uk_mutex_lock(&dentry_hash_lock);
+	uk_rwlock_rlock(&dentry_hash_lock);
 	uk_hlist_for_each_entry(dp, &dentry_hash_table[dentry_hash(mp, path)], d_link) {
 		if (dp->d_mount == mp && !strncmp(dp->d_path, path, PATH_MAX)) {
-			dp->d_refcnt++;
-			uk_mutex_unlock(&dentry_hash_lock);
-			return dp;
+			if (uk_refcount_acquire_if_not_zero(&dp->d_refcnt)) {
+				uk_rwlock_runlock(&dentry_hash_lock);
+				return dp;
+			}
 		}
 	}
-	uk_mutex_unlock(&dentry_hash_lock);
+	uk_rwlock_runlock(&dentry_hash_lock);
 	return NULL;                /* not found */
 }
 
@@ -132,8 +134,9 @@ static void dentry_children_remove(struct dentry *dp)
 	uk_mutex_lock(&dp->d_lock);
 	uk_list_for_each_entry(entry, &dp->d_child_list, d_child_link) {
 		UK_ASSERT(entry);
-		UK_ASSERT(entry->d_refcnt > 0);
+		UK_ASSERT(uk_refcount_read(&entry->d_refcnt) > 0);
 		uk_hlist_del(&entry->d_link);
+		uk_hlist_add_head(&entry->d_link, &fake);
 	}
 	uk_mutex_unlock(&dp->d_lock);
 
@@ -167,7 +170,7 @@ dentry_move(struct dentry *dp, struct dentry *parent_dp, char *path)
 		uk_mutex_unlock(&parent_dp->d_lock);
 	}
 
-	uk_mutex_lock(&dentry_hash_lock);
+	uk_rwlock_wlock(&dentry_hash_lock);
 	// Remove all dp's child dentries from the hashtable.
 	dentry_children_remove(dp);
 	// Remove dp with outdated hash info from the hashtable.
@@ -179,7 +182,7 @@ dentry_move(struct dentry *dp, struct dentry *parent_dp, char *path)
 	// Insert dp updated hash info into the hashtable.
 	uk_hlist_add_head(&dp->d_link,
 			  &dentry_hash_table[dentry_hash(dp->d_mount, path)]);
-	uk_mutex_unlock(&dentry_hash_lock);
+	uk_rwlock_wunlock(&dentry_hash_lock);
 
 	if (old_pdp) {
 		drele(old_pdp);
@@ -192,39 +195,40 @@ dentry_move(struct dentry *dp, struct dentry *parent_dp, char *path)
 void
 dentry_remove(struct dentry *dp)
 {
-	uk_mutex_lock(&dentry_hash_lock);
+	uk_rwlock_wlock(&dentry_hash_lock);
 	uk_hlist_del(&dp->d_link);
 	/* put it on a fake list for drele() to work*/
 	uk_hlist_add_head(&dp->d_link, &fake);
-	uk_mutex_unlock(&dentry_hash_lock);
+	uk_rwlock_wunlock(&dentry_hash_lock);
 }
 
 void
 dref(struct dentry *dp)
 {
 	UK_ASSERT(dp);
-	UK_ASSERT(dp->d_refcnt > 0);
+	UK_ASSERT(uk_refcount_read(&dp->d_refcnt) > 0);
 
-	uk_mutex_lock(&dentry_hash_lock);
-	dp->d_refcnt++;
-	uk_mutex_unlock(&dentry_hash_lock);
+	uk_refcount_acquire(&dp->d_refcnt);
 }
 
 void
 drele(struct dentry *dp)
 {
 	UK_ASSERT(dp);
-	UK_ASSERT(dp->d_refcnt > 0);
+	UK_ASSERT(uk_refcount_read(&dp->d_refcnt) > 0);
 
-	uk_mutex_lock(&dentry_hash_lock);
-	if (--dp->d_refcnt) {
-		uk_mutex_unlock(&dentry_hash_lock);
+	if (uk_refcount_release_if_not_last(&dp->d_refcnt))
+		return;
+
+	uk_rwlock_wlock(&dentry_hash_lock);
+	if (!uk_refcount_release(&dp->d_refcnt)) {
+		uk_rwlock_wunlock(&dentry_hash_lock);
 		return;
 	}
 	uk_hlist_del(&dp->d_link);
 	vn_del_name(dp->d_vnode, dp);
 
-	uk_mutex_unlock(&dentry_hash_lock);
+	uk_rwlock_wunlock(&dentry_hash_lock);
 
 	if (dp->d_parent) {
 		uk_mutex_lock(&dp->d_parent->d_lock);

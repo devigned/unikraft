@@ -36,12 +36,13 @@
 
 #include <uk/mutex.h>
 #include <uk/list.h>
+#include <uk/refcount.h>
 
 struct vnode;
 
 struct dentry {
 	struct uk_hlist_node d_link;	/* link for hash list */
-	int		d_refcnt;	/* reference count */
+	__atomic	d_refcnt;	/* reference count */
 	char		*d_path;	/* pointer to path in fs */
 	struct vnode	*d_vnode;
 	struct mount	*d_mount;

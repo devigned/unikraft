@@ -34,6 +34,7 @@
 #define _RAMFS_H
 
 #include <vfscore/prex.h>
+#include <uk/rwlock.h>
 #include <stdbool.h>
 
 /**
@@ -47,6 +48,15 @@ struct ramfs_node {
 	 * else NULL
 	 */
 	struct ramfs_node *rn_child;
+	/* Tail of rn_child list for O(1) directory append */
+	struct ramfs_node *rn_child_tail;
+	/* Next node in parent directory's name hash bucket */
+	struct ramfs_node *rn_hnext;
+	/* Open-chained child name hash table (when rn_type == VDIR) */
+	struct ramfs_node **rn_htab;
+	uint32_t rn_namehash;
+	uint32_t rn_hmask;
+	uint32_t rn_child_count;
 	/* Inode number of this node, should be unique and stable */
 	uint64_t rn_ino;
 	/*
@@ -79,6 +89,11 @@ struct ramfs_node {
 	int rn_mode;
 	/* Whether the rn_buf was allocated in this ramfs_node */
 	bool rn_owns_buf;
+	/* Monotonic content/lifecycle version and open-writer count */
+	uint64_t rn_ver;
+	unsigned int rn_writers;
+	/* Leaf I/O rwlock (vp->v_lock -> rn_iolock) guarding rn_buf/rn_size */
+	struct uk_rwlock rn_iolock;
 };
 
 /**

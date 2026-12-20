@@ -249,12 +249,15 @@ sys_close(struct vfscore_file *fp __unused)
 	return 0;
 }
 
+#define VFSCORE_INLINE_IOV 8
+
 int
 sys_read(struct vfscore_file *fp, const struct iovec *iov, size_t niov,
 		off_t offset, size_t *count)
 {
 	int error = 0;
-	struct iovec *copy_iov;
+	struct iovec inline_iov[VFSCORE_INLINE_IOV];
+	struct iovec *copy_iov = inline_iov;
 	if ((fp->f_flags & UK_FREAD) == 0)
 		return EBADF;
 
@@ -282,9 +285,11 @@ sys_read(struct vfscore_file *fp, const struct iovec *iov, size_t niov,
 	 *  zeros the iov_len fields when it reads from disk, so we
 	 *  have to copy iov. "
 	 */
-	copy_iov = calloc(sizeof(struct iovec), niov);
-	if (!copy_iov)
-		return ENOMEM;
+	if (unlikely(niov > VFSCORE_INLINE_IOV)) {
+		copy_iov = calloc(sizeof(struct iovec), niov);
+		if (!copy_iov)
+			return ENOMEM;
+	}
 	memcpy(copy_iov, iov, sizeof(struct iovec)*niov);
 
 	uio.uio_iov = copy_iov;
@@ -295,7 +300,8 @@ sys_read(struct vfscore_file *fp, const struct iovec *iov, size_t niov,
 	error = vfs_read(fp, &uio, (offset == -1) ? 0 : FOF_OFFSET);
 	*count = bytes - uio.uio_resid;
 
-	free(copy_iov);
+	if (unlikely(copy_iov != inline_iov))
+		free(copy_iov);
 	return error;
 }
 
@@ -303,7 +309,8 @@ int
 sys_write(struct vfscore_file *fp, const struct iovec *iov, size_t niov,
 		off_t offset, size_t *count)
 {
-	struct iovec *copy_iov;
+	struct iovec inline_iov[VFSCORE_INLINE_IOV];
+	struct iovec *copy_iov = inline_iov;
 	int error = 0;
 	if ((fp->f_flags & UK_FWRITE) == 0)
 		return EBADF;
@@ -331,9 +338,11 @@ sys_write(struct vfscore_file *fp, const struct iovec *iov, size_t niov,
 	 *  iov_len fields when it writes to disk, so we have to copy iov.
 	 */
 	/* std::vector<iovec> copy_iov(iov, iov + niov); */
-	copy_iov = calloc(sizeof(struct iovec), niov);
-	if (!copy_iov)
-		return ENOMEM;
+	if (unlikely(niov > VFSCORE_INLINE_IOV)) {
+		copy_iov = calloc(sizeof(struct iovec), niov);
+		if (!copy_iov)
+			return ENOMEM;
+	}
 	memcpy(copy_iov, iov, sizeof(struct iovec)*niov);
 
 	uio.uio_iov = copy_iov;
@@ -344,7 +353,8 @@ sys_write(struct vfscore_file *fp, const struct iovec *iov, size_t niov,
 	error = vfs_write(fp, &uio, (offset == -1) ? 0 : FOF_OFFSET);
 	*count = bytes - uio.uio_resid;
 
-	free(copy_iov);
+	if (unlikely(copy_iov != inline_iov))
+		free(copy_iov);
 	return error;
 }
 

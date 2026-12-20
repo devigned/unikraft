@@ -55,11 +55,14 @@
 #include <vfscore/file.h>
 
 #include "ramfs.h"
+#include <uk/ramfs.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <vfscore/fs.h>
 
 #include <uk/posix-time.h>
+
+extern struct vnops ramfs_vnops;
 
 /* 16 bits are enough for file mode as defined by POSIX, the rest we can use */
 #define RAMFS_MODEMASK 0xffff
@@ -67,8 +70,71 @@
 #define RAMFS_IS_DELETED(np) ((np)->rn_mode & RAMFS_DELMODE)
 #define RAMFS_MARK_DELETED(np) (np)->rn_mode |= RAMFS_DELMODE
 
-static struct uk_mutex ramfs_lock = UK_MUTEX_INITIALIZER(ramfs_lock);
+static struct uk_rwlock ramfs_lock = UK_RWLOCK_INITIALIZER(ramfs_lock, 0);
 static uint64_t inode_count = 1; /* inode 0 is reserved to root */
+static uint64_t ramfs_ver_seq;
+static uk_ramfs_invalidate_fn ramfs_invalidate_cb;
+
+void
+uk_ramfs_set_invalidate(uk_ramfs_invalidate_fn fn)
+{
+	__atomic_store_n(&ramfs_invalidate_cb, fn, __ATOMIC_RELEASE);
+}
+
+static void
+ramfs_touch_ver(struct ramfs_node *np)
+{
+	uk_ramfs_invalidate_fn fn;
+
+	np->rn_ver = __atomic_add_fetch(&ramfs_ver_seq, 1, __ATOMIC_RELAXED);
+	fn = __atomic_load_n(&ramfs_invalidate_cb, __ATOMIC_ACQUIRE);
+	if (fn)
+		fn(np);
+}
+
+int
+uk_ramfs_lock_ro_file(struct vfscore_file *fp,
+		      struct ramfs_node **npp, uint64_t *verp,
+		      const char **bufp, size_t *sizep)
+{
+	struct vnode *vp;
+	struct ramfs_node *np;
+	int flags;
+
+	if (!fp || !fp->f_dentry || !(vp = fp->f_dentry->d_vnode))
+		return -1;
+	if (vp->v_op != &ramfs_vnops || vp->v_type != VREG)
+		return -1;
+	flags = __atomic_load_n(&fp->f_flags, __ATOMIC_RELAXED);
+	if ((flags & (O_PATH | UK_FWRITE)) || !(flags & UK_FREAD))
+		return -1;
+
+	np = vp->v_data;
+	if (unlikely(!np))
+		return -1;
+
+	uk_rwlock_rlock(&np->rn_iolock);
+	flags = __atomic_load_n(&fp->f_flags, __ATOMIC_RELAXED);
+	if (vp->v_type != VREG || RAMFS_IS_DELETED(np) ||
+	    np->rn_writers != 0 || (flags & UK_FWRITE)) {
+		uk_rwlock_runlock(&np->rn_iolock);
+		return -1;
+	}
+
+	*npp = np;
+	*verp = np->rn_ver;
+	*bufp = np->rn_buf;
+	*sizep = np->rn_size;
+	return 0;
+}
+
+void
+uk_ramfs_unlock_file(struct vfscore_file *fp)
+{
+	struct ramfs_node *np = fp->f_dentry->d_vnode->v_data;
+
+	uk_rwlock_runlock(&np->rn_iolock);
+}
 
 static void
 set_times_to_now(struct timespec *time1, struct timespec *time2,
@@ -96,6 +162,93 @@ set_times_to_now(struct timespec *time1, struct timespec *time2,
 		memcpy(time3, &now, sizeof(struct timespec));
 }
 
+#define RAMFS_HTAB_MIN_BUCKETS	64U
+#define RAMFS_HTAB_MAX_BUCKETS	(1U << 20)
+#define RAMFS_HTAB_THRESHOLD	8U
+
+static inline uint32_t
+ramfs_hash_name(const char *name, size_t len)
+{
+	uint32_t h = 2166136261U;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		h ^= (unsigned char)name[i];
+		h *= 16777619U;
+	}
+	return h;
+}
+
+static void
+ramfs_htab_rehash(struct ramfs_node *dnp, uint32_t new_cap)
+{
+	struct ramfs_node **htab;
+	struct ramfs_node *c;
+	uint32_t mask;
+
+	htab = calloc(new_cap, sizeof(*htab));
+	if (htab == NULL)
+		return;
+	mask = new_cap - 1;
+	for (c = dnp->rn_child; c != NULL; c = c->rn_next) {
+		uint32_t idx = c->rn_namehash & mask;
+
+		c->rn_hnext = htab[idx];
+		htab[idx] = c;
+	}
+	free(dnp->rn_htab);
+	dnp->rn_htab = htab;
+	dnp->rn_hmask = mask;
+}
+
+static void
+ramfs_htab_insert_locked(struct ramfs_node *dnp, struct ramfs_node *np)
+{
+	if (dnp->rn_htab == NULL) {
+		if (dnp->rn_child_count + 1 >= RAMFS_HTAB_THRESHOLD) {
+			ramfs_htab_rehash(dnp, RAMFS_HTAB_MIN_BUCKETS);
+			dnp->rn_child_count++;
+			return;
+		}
+	} else {
+		if (dnp->rn_child_count + 1 > dnp->rn_hmask + 1 &&
+		    dnp->rn_hmask + 1 < RAMFS_HTAB_MAX_BUCKETS) {
+			uint32_t old_mask = dnp->rn_hmask;
+
+			ramfs_htab_rehash(dnp, (dnp->rn_hmask + 1) * 4U);
+			if (dnp->rn_hmask != old_mask) {
+				dnp->rn_child_count++;
+				return;
+			}
+		}
+		{
+			uint32_t idx = np->rn_namehash & dnp->rn_hmask;
+
+			np->rn_hnext = dnp->rn_htab[idx];
+			dnp->rn_htab[idx] = np;
+		}
+	}
+	dnp->rn_child_count++;
+}
+
+static void
+ramfs_htab_unlink_bucket(struct ramfs_node *dnp, struct ramfs_node *np)
+{
+	struct ramfs_node **pp;
+
+	if (dnp->rn_htab == NULL)
+		return;
+	pp = &dnp->rn_htab[np->rn_namehash & dnp->rn_hmask];
+	while (*pp != NULL) {
+		if (*pp == np) {
+			*pp = np->rn_hnext;
+			np->rn_hnext = NULL;
+			return;
+		}
+		pp = &(*pp)->rn_hnext;
+	}
+}
+
 struct ramfs_node *
 ramfs_allocate_node(const char *name, int type, mode_t mode)
 {
@@ -113,10 +266,11 @@ ramfs_allocate_node(const char *name, int type, mode_t mode)
 		return NULL;
 	}
 	strlcpy(np->rn_name, name, np->rn_namelen + 1);
+	np->rn_namehash = ramfs_hash_name(np->rn_name, np->rn_namelen);
 	np->rn_type = type;
-	np->rn_ino = inode_count++;
+	np->rn_ino = __atomic_fetch_add(&inode_count, 1, __ATOMIC_RELAXED);
 
-	mode &= 0777;
+	mode &= 07777;
 	if (type == VDIR)
 		np->rn_mode = S_IFDIR|mode;
 	else if (type == VLNK)
@@ -126,6 +280,8 @@ ramfs_allocate_node(const char *name, int type, mode_t mode)
 
 	set_times_to_now(&(np->rn_ctime), &(np->rn_atime), &(np->rn_mtime));
 	np->rn_owns_buf = true;
+	np->rn_ver = __atomic_add_fetch(&ramfs_ver_seq, 1, __ATOMIC_RELAXED);
+	uk_rwlock_init_config(&np->rn_iolock, 0);
 
 	return np;
 }
@@ -152,7 +308,11 @@ ramfs_release_buf(struct ramfs_node *np)
 void
 ramfs_free_node(struct ramfs_node *np)
 {
+	uk_rwlock_wlock(&np->rn_iolock);
+	ramfs_touch_ver(np);
 	ramfs_release_buf(np);
+	uk_rwlock_wunlock(&np->rn_iolock);
+	free(np->rn_htab);
 	free(np->rn_name);
 	free(np);
 }
@@ -160,85 +320,116 @@ ramfs_free_node(struct ramfs_node *np)
 static struct ramfs_node *
 ramfs_add_node(struct ramfs_node *dnp, const char *name, int type, mode_t mode)
 {
-	struct ramfs_node *np, *prev;
+	struct ramfs_node *np;
 
 	np = ramfs_allocate_node(name, type, mode);
 	if (np == NULL)
 		return NULL;
 
-	uk_mutex_lock(&ramfs_lock);
+	uk_rwlock_wlock(&ramfs_lock);
 
-	/* Link to the directory list */
+	/* Link to the directory list in O(1) and insert into hash table */
+	np->rn_next = NULL;
 	if (dnp->rn_child == NULL) {
 		dnp->rn_child = np;
+		dnp->rn_child_tail = np;
 	} else {
-		prev = dnp->rn_child;
-		while (prev->rn_next != NULL)
-			prev = prev->rn_next;
-		prev->rn_next = np;
+		dnp->rn_child_tail->rn_next = np;
+		dnp->rn_child_tail = np;
 	}
+	ramfs_htab_insert_locked(dnp, np);
 
 	set_times_to_now(&(dnp->rn_mtime), &(dnp->rn_ctime), NULL);
 
-	uk_mutex_unlock(&ramfs_lock);
+	uk_rwlock_wunlock(&ramfs_lock);
 	return np;
 }
 
 static int
 ramfs_remove_node(struct ramfs_node *dnp, struct ramfs_node *np)
 {
-	struct ramfs_node *prev;
+	struct ramfs_node *prev = NULL;
 
-	if (dnp->rn_child == NULL)
+	uk_rwlock_wlock(&ramfs_lock);
+	if (dnp->rn_child == NULL) {
+		uk_rwlock_wunlock(&ramfs_lock);
 		return EBUSY;
-
-	uk_mutex_lock(&ramfs_lock);
+	}
 
 	/* Unlink from the directory list */
 	if (dnp->rn_child == np) {
 		dnp->rn_child = np->rn_next;
+		if (dnp->rn_child == NULL)
+			dnp->rn_child_tail = NULL;
 	} else {
 		for (prev = dnp->rn_child; prev->rn_next != np;
 			 prev = prev->rn_next) {
 			if (prev->rn_next == NULL) {
-				uk_mutex_unlock(&ramfs_lock);
+				uk_rwlock_wunlock(&ramfs_lock);
 				return ENOENT;
 			}
 		}
 		prev->rn_next = np->rn_next;
+		if (dnp->rn_child_tail == np)
+			dnp->rn_child_tail = prev;
 	}
-	/* Mark node as deleted */
-	RAMFS_MARK_DELETED(np);
+	np->rn_next = NULL;
+	ramfs_htab_unlink_bucket(dnp, np);
+	if (dnp->rn_child_count > 0)
+		dnp->rn_child_count--;
 
 	set_times_to_now(&(dnp->rn_mtime), &(dnp->rn_ctime), NULL);
 
-	uk_mutex_unlock(&ramfs_lock);
+	uk_rwlock_wunlock(&ramfs_lock);
+
+	/* Mark node as deleted and invalidate cached read-only mappings */
+	uk_rwlock_wlock(&np->rn_iolock);
+	RAMFS_MARK_DELETED(np);
+	ramfs_touch_ver(np);
+	uk_rwlock_wunlock(&np->rn_iolock);
 	return 0;
 }
 
 static int
-ramfs_rename_node(struct ramfs_node *np, const char *name)
+ramfs_rename_node(struct ramfs_node *dnp, struct ramfs_node *np,
+		  const char *name)
 {
 	size_t len;
-	char *tmp;
+	char *tmp = NULL;
+	char *old_name = NULL;
+	uint32_t new_hash;
 
 	len = strlen(name);
 	if (len > NAME_MAX)
 		return ENAMETOOLONG;
 
+	tmp = (char *) malloc(len + 1);
+	if (tmp == NULL)
+		return ENOSPC;
+	strlcpy(tmp, name, len + 1);
+	new_hash = ramfs_hash_name(tmp, len);
+
+	uk_rwlock_wlock(&ramfs_lock);
+	ramfs_htab_unlink_bucket(dnp, np);
 	if (len <= np->rn_namelen) {
-		/* Reuse current name buffer */
 		strlcpy(np->rn_name, name, np->rn_namelen + 1);
 	} else {
-		/* Expand name buffer */
-		tmp = (char *) malloc(len + 1);
-		if (tmp == NULL)
-			return ENOSPC;
-		strlcpy(tmp, name, len + 1);
-		free(np->rn_name);
+		old_name = np->rn_name;
 		np->rn_name = tmp;
+		tmp = NULL;
 	}
 	np->rn_namelen = len;
+	np->rn_namehash = new_hash;
+	if (dnp->rn_htab != NULL) {
+		uint32_t idx = new_hash & dnp->rn_hmask;
+
+		np->rn_hnext = dnp->rn_htab[idx];
+		dnp->rn_htab[idx] = np;
+	}
+	uk_rwlock_wunlock(&ramfs_lock);
+
+	free(tmp);
+	free(old_name);
 	set_times_to_now(&(np->rn_ctime), NULL, NULL);
 	return 0;
 }
@@ -248,7 +439,9 @@ ramfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 {
 	struct ramfs_node *np, *dnp;
 	struct vnode *vp;
-	size_t len;
+	uint64_t ino;
+	int type;
+	size_t len, size;
 	int found;
 
 	*vpp = NULL;
@@ -256,38 +449,59 @@ ramfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 	if (*name == '\0')
 		return ENOENT;
 
-	uk_mutex_lock(&ramfs_lock);
+	uk_rwlock_rlock(&ramfs_lock);
 
 	len = strlen(name);
 	dnp = dvp->v_data;
 	found = 0;
-	for (np = dnp->rn_child; np != NULL; np = np->rn_next) {
-		if (np->rn_namelen == len &&
-			memcmp(name, np->rn_name, len) == 0) {
-			found = 1;
-			break;
+	if (dnp->rn_htab != NULL) {
+		uint32_t h = ramfs_hash_name(name, len);
+
+		for (np = dnp->rn_htab[h & dnp->rn_hmask]; np != NULL;
+		     np = np->rn_hnext) {
+			if (np->rn_namehash == h && np->rn_namelen == len &&
+			    memcmp(name, np->rn_name, len) == 0) {
+				found = 1;
+				break;
+			}
+		}
+	} else {
+		for (np = dnp->rn_child; np != NULL; np = np->rn_next) {
+			if (np->rn_namelen == len &&
+			    memcmp(name, np->rn_name, len) == 0) {
+				found = 1;
+				break;
+			}
 		}
 	}
 	if (found == 0) {
-		uk_mutex_unlock(&ramfs_lock);
+		uk_rwlock_runlock(&ramfs_lock);
 		return ENOENT;
 	}
-	if (vfscore_vget(dvp->v_mount, np->rn_ino, &vp)) {
+	ino = np->rn_ino;
+	type = np->rn_type;
+	uk_rwlock_runlock(&ramfs_lock);
+
+	if (vfscore_vget(dvp->v_mount, ino, &vp)) {
 		/* found in cache */
 		*vpp = vp;
-		uk_mutex_unlock(&ramfs_lock);
 		return 0;
 	}
-	if (!vp) {
-		uk_mutex_unlock(&ramfs_lock);
+	if (!vp)
 		return ENOMEM;
+
+	if (type == VREG) {
+		uk_rwlock_rlock(&np->rn_iolock);
+		size = np->rn_size;
+		uk_rwlock_runlock(&np->rn_iolock);
+	} else {
+		size = np->rn_size;
 	}
+
 	vp->v_data = np;
 	vp->v_mode = UK_ALLPERMS;
-	vp->v_type = np->rn_type;
-	vp->v_size = np->rn_size;
-
-	uk_mutex_unlock(&ramfs_lock);
+	vp->v_type = type;
+	vp->v_size = size;
 
 	*vpp = vp;
 
@@ -361,7 +575,6 @@ ramfs_readlink(struct vnode *vp, struct uio *uio)
 	else
 		len = uio->uio_resid;
 
-	set_times_to_now(&(np->rn_atime), NULL, NULL);
 	return vfscore_uiomove(np->rn_buf + uio->uio_offset, len, uio);
 }
 
@@ -563,12 +776,17 @@ ramfs_truncate(struct vnode *vp, off_t length)
 		return EINVAL;
 	np = vp->v_data;
 
+	uk_rwlock_wlock(&np->rn_iolock);
+	ramfs_touch_ver(np);
+
 	if (length == 0) {
 		ramfs_release_buf(np);
 	} else if ((size_t) length > np->rn_size) {
 		rc = ramfs_reserve(np, length);
-		if (rc)
+		if (rc) {
+			uk_rwlock_wunlock(&np->rn_iolock);
 			return rc;
+		}
 		/* Past its old end the file reads as zeros: not what the
 		 * buffer holds, nor what an earlier truncate cut off.
 		 */
@@ -579,6 +797,7 @@ ramfs_truncate(struct vnode *vp, off_t length)
 	vp->v_size = length;
 	if (cut)
 		ramfs_release_room(np);
+	uk_rwlock_wunlock(&np->rn_iolock);
 	set_times_to_now(&(np->rn_mtime), &(np->rn_ctime), NULL);
 	return 0;
 }
@@ -604,6 +823,48 @@ ramfs_create(struct vnode *dvp, const char *name, mode_t mode)
 	return 0;
 }
 
+int
+uk_ramfs_try_pread(struct vfscore_file *fp, struct uio *uio, int *errp)
+{
+	struct vnode *vp;
+	struct ramfs_node *np;
+	size_t len;
+	int rc;
+
+	if (!fp || !fp->f_dentry || !(vp = fp->f_dentry->d_vnode))
+		return 0;
+	if (vp->v_op != &ramfs_vnops || vp->v_type != VREG)
+		return 0;
+	np = vp->v_data;
+	if (unlikely(!np))
+		return 0;
+	if (uio->uio_offset < 0 || uio->uio_resid < 0) {
+		*errp = EINVAL;
+		return 1;
+	}
+	if (uio->uio_resid == 0) {
+		*errp = 0;
+		return 1;
+	}
+
+	uk_rwlock_rlock(&np->rn_iolock);
+	if ((size_t)uio->uio_offset >= np->rn_size) {
+		rc = 0;
+	} else {
+		if (np->rn_size - (size_t)uio->uio_offset <
+		    (size_t)uio->uio_resid)
+			len = np->rn_size - (size_t)uio->uio_offset;
+		else
+			len = (size_t)uio->uio_resid;
+		len = MIN(len, RAMFS_COPY_MAX);
+		rc = vfscore_uiomove(np->rn_buf + uio->uio_offset, len, uio);
+	}
+	uk_rwlock_runlock(&np->rn_iolock);
+
+	*errp = rc;
+	return 1;
+}
+
 static int
 ramfs_read(struct vnode *vp, struct vfscore_file *fp __unused,
 	   struct uio *uio, int ioflag __unused)
@@ -615,21 +876,19 @@ ramfs_read(struct vnode *vp, struct vfscore_file *fp __unused,
 		return EISDIR;
 	if (vp->v_type != VREG)
 		return EINVAL;
-	if (uio->uio_offset < 0)
+	if (uio->uio_offset < 0 || uio->uio_resid < 0)
 		return EINVAL;
 	if (uio->uio_resid == 0)
 		return 0;
 
-	if (uio->uio_offset >= (off_t) vp->v_size)
+	if ((size_t)uio->uio_offset >= np->rn_size)
 		return 0;
 
-	if (vp->v_size - uio->uio_offset < uio->uio_resid)
-		len = vp->v_size - uio->uio_offset;
+	if (np->rn_size - (size_t)uio->uio_offset < (size_t)uio->uio_resid)
+		len = np->rn_size - (size_t)uio->uio_offset;
 	else
-		len = uio->uio_resid;
+		len = (size_t)uio->uio_resid;
 	len = MIN(len, RAMFS_COPY_MAX);
-
-	set_times_to_now(&(np->rn_atime), NULL, NULL);
 
 	return vfscore_uiomove(np->rn_buf + uio->uio_offset, len, uio);
 }
@@ -643,8 +902,12 @@ ramfs_set_file_data(struct vnode *vp, const void *data, size_t size)
 		return EISDIR;
 	if (vp->v_type != VREG)
 		return EINVAL;
-	if (np->rn_buf)
+
+	uk_rwlock_wlock(&np->rn_iolock);
+	if (np->rn_buf) {
+		uk_rwlock_wunlock(&np->rn_iolock);
 		return EINVAL;
+	}
 
 	np->rn_buf = (char *) data;
 	np->rn_bufsize = size;
@@ -652,6 +915,8 @@ ramfs_set_file_data(struct vnode *vp, const void *data, size_t size)
 	np->rn_size = size;
 	vp->v_size = size;
 	np->rn_owns_buf = false;
+	ramfs_touch_ver(np);
+	uk_rwlock_wunlock(&np->rn_iolock);
 
 	return 0;
 }
@@ -667,14 +932,23 @@ ramfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 		return EISDIR;
 	if (vp->v_type != VREG)
 		return EINVAL;
+
+	uk_rwlock_wlock(&np->rn_iolock);
 	if (ioflag & IO_APPEND)
 		uio->uio_offset = np->rn_size;
-	if (uio->uio_offset < 0)
+	if (uio->uio_offset < 0) {
+		uk_rwlock_wunlock(&np->rn_iolock);
 		return EINVAL;
-	if (uio->uio_offset >= LONG_MAX)
+	}
+	if (uio->uio_offset >= LONG_MAX) {
+		uk_rwlock_wunlock(&np->rn_iolock);
 		return EFBIG;
-	if (uio->uio_resid == 0)
+	}
+	if (uio->uio_resid == 0) {
+		uk_rwlock_wunlock(&np->rn_iolock);
 		return 0;
+	}
+	ramfs_touch_ver(np);
 	/* As on Linux, a write is cut short where an offset ends, and to what
 	 * vfscore_uiomove() takes, which counts in int. The request is left
 	 * as it is: what vfscore reports written is what the copy took.
@@ -684,14 +958,16 @@ ramfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 
 	end_pos = uio->uio_offset + len;
 
-	if (end_pos > (size_t) vp->v_size ||
+	if (end_pos > np->rn_size ||
 	    (np->rn_buf && !np->rn_owns_buf)) {
 		/* Room for the write, and the file's end moved to it */
 		size_t old_size = np->rn_size;
 
 		rc = ramfs_reserve(np, end_pos);
-		if (rc)
+		if (rc) {
+			uk_rwlock_wunlock(&np->rn_iolock);
 			return rc;
+		}
 		/* The gap between the old end and the write reads as zeros,
 		 * not what the buffer holds or a truncate cut off.
 		 */
@@ -700,7 +976,6 @@ ramfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 			       uio->uio_offset - old_size);
 	}
 
-	set_times_to_now(&(np->rn_mtime), &(np->rn_ctime), NULL);
 	rc = vfscore_uiomove(np->rn_buf + uio->uio_offset, len, uio);
 	/* The file ends where the copy got to, not where it was to: what
 	 * the buffer holds past that is nobody's to read
@@ -710,6 +985,8 @@ ramfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 		np->rn_size = end_pos;
 		vp->v_size = end_pos;
 	}
+	uk_rwlock_wunlock(&np->rn_iolock);
+	set_times_to_now(&(np->rn_mtime), &(np->rn_ctime), NULL);
 	return rc;
 }
 
@@ -718,7 +995,7 @@ ramfs_rename(struct vnode *dvp1, struct vnode *vp1, const char *name1 __unused,
 	     struct vnode *dvp2, struct vnode *vp2,
 	     const char *name2)
 {
-	struct ramfs_node *np, *old_np;
+	struct ramfs_node *np, *old_np, *dnp2;
 	int error;
 
 	if (vp2) {
@@ -730,32 +1007,63 @@ ramfs_rename(struct vnode *dvp1, struct vnode *vp1, const char *name1 __unused,
 	/* Same directory ? */
 	if (dvp1 == dvp2) {
 		/* Change the name of existing file */
-		error = ramfs_rename_node(vp1->v_data, name2);
+		error = ramfs_rename_node(dvp1->v_data, vp1->v_data, name2);
 		if (error)
 			return error;
 	} else {
 		/* Create new file or directory */
 		old_np = vp1->v_data;
-		np = ramfs_add_node(dvp2->v_data, name2,
-				    old_np->rn_type, old_np->rn_mode);
+		np = ramfs_allocate_node(name2, old_np->rn_type,
+					 old_np->rn_mode & RAMFS_MODEMASK);
 		if (np == NULL)
 			return ENOSPC;
 
-		/* Copy children structure */
-		np->rn_child = old_np->rn_child;
-		old_np->rn_child = NULL;
-
+		uk_rwlock_wlock(&old_np->rn_iolock);
 		if (old_np->rn_buf) {
-			/* Copy file data */
+			/* Move file data */
 			np->rn_buf = old_np->rn_buf;
 			np->rn_size = old_np->rn_size;
 			np->rn_bufsize = old_np->rn_bufsize;
 			np->rn_backed = old_np->rn_backed;
 			np->rn_owns_buf = old_np->rn_owns_buf;
 			old_np->rn_buf = NULL;
+			old_np->rn_size = 0;
+			old_np->rn_bufsize = 0;
+			old_np->rn_backed = 0;
+			old_np->rn_owns_buf = true;
+			vp1->v_size = 0;
 		}
+		ramfs_touch_ver(old_np);
+		uk_rwlock_wunlock(&old_np->rn_iolock);
+
+		uk_rwlock_wlock(&ramfs_lock);
+		/* Move children structure and hash table into new node */
+		np->rn_child = old_np->rn_child;
+		np->rn_child_tail = old_np->rn_child_tail;
+		np->rn_htab = old_np->rn_htab;
+		np->rn_hmask = old_np->rn_hmask;
+		np->rn_child_count = old_np->rn_child_count;
+		old_np->rn_child = NULL;
+		old_np->rn_child_tail = NULL;
+		old_np->rn_htab = NULL;
+		old_np->rn_hmask = 0;
+		old_np->rn_child_count = 0;
+
+		dnp2 = dvp2->v_data;
+		np->rn_next = NULL;
+		if (dnp2->rn_child == NULL) {
+			dnp2->rn_child = np;
+			dnp2->rn_child_tail = np;
+		} else {
+			dnp2->rn_child_tail->rn_next = np;
+			dnp2->rn_child_tail = np;
+		}
+		ramfs_htab_insert_locked(dnp2, np);
+		set_times_to_now(&(dnp2->rn_mtime), &(dnp2->rn_ctime), NULL);
+		uk_rwlock_wunlock(&ramfs_lock);
+
 		/* Remove source file */
-		ramfs_remove_node(dvp1->v_data, vp1->v_data);
+		ramfs_remove_node(dvp1->v_data, old_np);
 	}
 	return 0;
 }
@@ -769,10 +1077,7 @@ ramfs_readdir(struct vnode *vp, struct vfscore_file *fp, struct dirent64 *dir)
 	struct ramfs_node *np, *dnp;
 	int i;
 
-	uk_mutex_lock(&ramfs_lock);
-
-	set_times_to_now(&(((struct ramfs_node *) vp->v_data)->rn_atime),
-			 NULL, NULL);
+	uk_rwlock_rlock(&ramfs_lock);
 
 	if (fp->f_offset == 0) {
 		dir->d_type = DT_DIR;
@@ -784,14 +1089,14 @@ ramfs_readdir(struct vnode *vp, struct vfscore_file *fp, struct dirent64 *dir)
 		dnp = vp->v_data;
 		np = dnp->rn_child;
 		if (np == NULL) {
-			uk_mutex_unlock(&ramfs_lock);
+			uk_rwlock_runlock(&ramfs_lock);
 			return ENOENT;
 		}
 
 		for (i = 0; i != (fp->f_offset - 2); i++) {
 			np = np->rn_next;
 			if (np == NULL) {
-				uk_mutex_unlock(&ramfs_lock);
+				uk_rwlock_runlock(&ramfs_lock);
 				return ENOENT;
 			}
 		}
@@ -809,7 +1114,7 @@ ramfs_readdir(struct vnode *vp, struct vfscore_file *fp, struct dirent64 *dir)
 
 	fp->f_offset++;
 
-	uk_mutex_unlock(&ramfs_lock);
+	uk_rwlock_runlock(&ramfs_lock);
 	return 0;
 }
 
@@ -858,8 +1163,12 @@ ramfs_setattr(struct vnode *vnode, struct vattr *attr)
 		       sizeof(struct timespec));
 	}
 
-	if (attr->va_mask & AT_MODE)
-		np->rn_mode = attr->va_mode & RAMFS_MODEMASK;
+	if (attr->va_mask & AT_MODE) {
+		uk_rwlock_wlock(&np->rn_iolock);
+		np->rn_mode = (np->rn_mode & RAMFS_DELMODE) |
+			      (attr->va_mode & RAMFS_MODEMASK);
+		uk_rwlock_wunlock(&np->rn_iolock);
+	}
 
 	return 0;
 }
@@ -907,8 +1216,35 @@ static int ramfs_ioctl(struct vnode *dvp,
 	return ENOTSUP;
 }
 
-#define ramfs_open      ((vnop_open_t)vfscore_vop_nullop)
-#define ramfs_close     ((vnop_close_t)vfscore_vop_nullop)
+static int
+ramfs_open(struct vfscore_file *fp)
+{
+	struct vnode *vp = fp->f_dentry->d_vnode;
+	struct ramfs_node *np = vp->v_data;
+
+	if (vp->v_type == VREG && (fp->f_flags & UK_FWRITE)) {
+		uk_rwlock_wlock(&np->rn_iolock);
+		np->rn_writers++;
+		ramfs_touch_ver(np);
+		uk_rwlock_wunlock(&np->rn_iolock);
+	}
+	return 0;
+}
+
+static int
+ramfs_close(struct vnode *vp, struct vfscore_file *fp)
+{
+	struct ramfs_node *np = vp->v_data;
+
+	if (vp->v_type == VREG && (fp->f_flags & UK_FWRITE)) {
+		uk_rwlock_wlock(&np->rn_iolock);
+		UK_ASSERT(np->rn_writers > 0);
+		np->rn_writers--;
+		uk_rwlock_wunlock(&np->rn_iolock);
+	}
+	return 0;
+}
+
 #define ramfs_seek      ((vnop_seek_t)vfscore_vop_nullop)
 #define ramfs_fsync     ((vnop_fsync_t)vfscore_vop_nullop)
 #define ramfs_link      ((vnop_link_t)vfscore_vop_eperm)
