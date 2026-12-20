@@ -115,6 +115,22 @@ static inline int uk_bmap_isfree(const struct uk_bmap *bm, int idx)
 }
 
 /**
+ * Finds the smallest used (non-free) index >= `min`.
+ *
+ * @param bm
+ *   Bitmap in which to search for the next used index
+ * @param min
+ *   Starting value from which to search
+ * @return
+ *   The used index, or `>= bm->size` if none remain.
+ */
+static inline size_t uk_bmap_find_next_set(const struct uk_bmap *bm, size_t min)
+{
+	return uk_find_next_zero_bit((const unsigned long *)bm->bitmap,
+				     bm->size, min);
+}
+
+/**
  * Allocates and returns the smallest free index larger than `min`.
  *
  * @param bm

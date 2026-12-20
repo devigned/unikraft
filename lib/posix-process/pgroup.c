@@ -21,18 +21,18 @@
 /* @p leaves its group: wake its parent's threads waiting for a child of
  * that group, which may have no child left in it (ECHILD).
  */
-static void pgroup_leave(struct posix_process *p)
+static struct posix_process *pgroup_parent_locked(struct posix_process *p)
 {
-	struct posix_thread *pt, *ptn;
+	if (p->parent)
+		pprocess_get(p->parent);
+	return p->parent;
+}
 
-	if (!p->parent)
-		return;
-	uk_pprocess_foreach_pthread(p->parent, pt, ptn) {
-		if (pt->state == POSIX_THREAD_BLOCKED_WAIT &&
-		    pt->wait_pid == -1 && pt->wait_pgid == p->pgid) {
-			pprocess_wake_waiters(p->parent);
-			return;
-		}
+static void pgroup_notify(struct posix_process *p)
+{
+	if (p) {
+		pprocess_wake_waiters(p);
+		pprocess_put(p);
 	}
 }
 
@@ -51,36 +51,45 @@ static bool pgroup_exists(pid_t pgid, pid_t sid)
 UK_SYSCALL_R_DEFINE(pid_t, setsid)
 {
 	struct posix_process *this = uk_pprocess_current();
-	struct posix_process *p;
+	struct posix_process *p, *parent;
+	unsigned long flags;
+	pid_t sid;
 
 	UK_ASSERT(this);
 
 	/* A group leader cannot leave: its group would span two sessions */
+	flags = uk_smp_lock(&tid_lock);
 	uk_pprocess_foreach(p) {
-		if (p->pgid == this->pid)
+		if (p->pgid == this->pid) {
+			uk_smp_unlock(&tid_lock, flags);
 			return -EPERM;
+		}
 	}
 
-	pgroup_leave(this);
-	this->sid = this->pid;
+	parent = pgroup_parent_locked(this);
+	sid = this->sid = this->pid;
 	this->pgid = this->pid;
-	return this->sid;
+	uk_smp_unlock(&tid_lock, flags);
+	pgroup_notify(parent);
+	return sid;
 }
 
 UK_SYSCALL_R_DEFINE(pid_t, getsid, pid_t, pid)
 {
-	struct posix_process *p;
+	unsigned long flags = uk_smp_lock(&tid_lock);
+	struct posix_process *p = pid ? pid2pprocess(pid) : uk_pprocess_current();
+	pid_t sid = p ? p->sid : -ESRCH;
 
-	p = pid ? pid2pprocess(pid) : uk_pprocess_current();
-	if (!p)
-		return -ESRCH;
-	return p->sid;
+	uk_smp_unlock(&tid_lock, flags);
+	return sid;
 }
 
 UK_SYSCALL_R_DEFINE(int, setpgid, pid_t, pid, pid_t, pgid)
 {
 	struct posix_process *this = uk_pprocess_current();
-	struct posix_process *p;
+	struct posix_process *p, *parent = NULL;
+	unsigned long flags;
+	int ret;
 
 	UK_ASSERT(this);
 
@@ -88,34 +97,41 @@ UK_SYSCALL_R_DEFINE(int, setpgid, pid_t, pid, pid_t, pgid)
 		return -EINVAL;
 
 	/* Only the caller or one of its children can be moved */
+	flags = uk_smp_lock(&tid_lock);
 	p = pid ? pid2pprocess(pid) : this;
+	ret = -ESRCH;
 	if (!p || (p != this && p->parent != this))
-		return -ESRCH;
+		goto out;
 
+	ret = -EPERM;
 	if (p->sid == p->pid || p->sid != this->sid)
-		return -EPERM;
+		goto out;
 
 	if (!pgid)
 		pgid = p->pid;
 
 	/* Join a group of this session, or start one named after p */
 	if (pgid != p->pid && !pgroup_exists(pgid, this->sid))
-		return -EPERM;
+		goto out;
 
 	if (p->pgid != pgid)
-		pgroup_leave(p);
+		parent = pgroup_parent_locked(p);
 	p->pgid = pgid;
-	return 0;
+	ret = 0;
+out:
+	uk_smp_unlock(&tid_lock, flags);
+	pgroup_notify(parent);
+	return ret;
 }
 
 UK_SYSCALL_R_DEFINE(pid_t, getpgid, pid_t, pid)
 {
-	struct posix_process *p;
+	unsigned long flags = uk_smp_lock(&tid_lock);
+	struct posix_process *p = pid ? pid2pprocess(pid) : uk_pprocess_current();
+	pid_t pgid = p ? p->pgid : -ESRCH;
 
-	p = pid ? pid2pprocess(pid) : uk_pprocess_current();
-	if (!p)
-		return -ESRCH;
-	return p->pgid;
+	uk_smp_unlock(&tid_lock, flags);
+	return pgid;
 }
 
 UK_SYSCALL_R_DEFINE(pid_t, getpgrp)

@@ -38,6 +38,7 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <errno.h>
 
 #include <uk/boot.h>
@@ -987,6 +988,10 @@ int do_main(int argc, char *argv[])
 
 	ret = main(argc, argv);
 	uk_pr_info("main returned %d\n", ret);
+#if CONFIG_LIBUKBOOT_MAINTHREAD && !CONFIG_LIBUKBOOT_MAINTHREAD_NOHALT && \
+	CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+	exit(ret);
+#endif
 	return ret;
 }
 
@@ -1007,6 +1012,10 @@ static __noreturn void main_thread(void *a0, void *a1)
 #else /* !CONFIG_LIBUKBOOT_INIT */
 	tctx->exit_code = do_main(ictx->cmdline.argc, ictx->cmdline.argv);
 #endif /* !CONFIG_LIBUKBOOT_INIT */
+#if !CONFIG_LIBUKBOOT_MAINTHREAD_NOHALT && \
+	CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+	exit(tctx->exit_code);
+#endif
 
 #if !CONFIG_LIBUKBOOT_MAINTHREAD_NOHALT
 	/* NOTE: The scheduler's garbage collector would also initiate a
@@ -1023,7 +1032,7 @@ static __noreturn void main_thread(void *a0, void *a1)
 
 static void main_thread_dtor(struct uk_thread *m __unused)
 {
-#if !CONFIG_LIBUKBOOT_MAINTHREAD_NOHALT
+#if !CONFIG_LIBUKBOOT_MAINTHREAD_NOHALT && !CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
 	/* NOTE: Here, we request a shutdown as soon as "main" exits.
 	 *       It covers also the cases where the "main" thread just exits
 	 *       without returning to the caller of `main()` (for example

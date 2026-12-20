@@ -13,6 +13,15 @@
 #include <uk/syscall.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
+#if CONFIG_UKPLAT_SMP_SYNC
+#include <uk/lcpu.h>
+#include <uk/plat/smp.h>
+#endif
+#if CONFIG_LIBUKVMEM && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
+#include <uk/paging.h>
+#include <uk/vmem.h>
+#include <uk/vmem/vma_types.h>
+#endif
 
 #include "process.h"
 
@@ -24,10 +33,12 @@ void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
 static void __noreturn execve_ctx_switch(long arg0, long arg1)
 {
 	struct ukarch_execenv *execenv_new;
-	struct posix_thread *pthread_parent;
 	struct posix_thread *pthread;
 	struct uk_thread *this_thread;
 	void *stack_old;
+#if CONFIG_UKPLAT_SMP_SYNC
+	int from_vfork;
+#endif
 
 	execenv_new = (struct ukarch_execenv *)arg0;
 	stack_old = (void *)arg1;
@@ -38,60 +49,46 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 	pthread = uk_pthread_current();
 	UK_ASSERT(pthread);
 
-	pthread_parent = pthread->parent;
-
-	/* No parent: init's first execve() (whose stack is the boot's, not
-	 * to free), or a thread whose creator is gone and so lends it none
-	 */
-	if (!pthread_parent) {
-		UK_ASSERT(pthread->process);
-		if (pthread->process->pid != UK_PID_INIT && stack_old)
-			uk_free(this_thread->_mem.stack_a, stack_old);
-		goto switch_ctx;
-	}
-
-	/* If we're coming from VFORK it's time to wake up the parent.
-	 * Otherwise, free the old stack.
-	 */
-	if (pthread_parent->state == POSIX_THREAD_BLOCKED_VFORK &&
-	    pthread_parent->vfork_child == pthread) {
-		pthread_parent->vfork_child = NULL;
-		uk_pr_debug("Waking up parent (tid %d)\n", pthread_parent->tid);
-		uk_thread_wake(tid2ukthread(pthread_parent->tid));
-		pthread_parent->state = POSIX_THREAD_RUNNING;
-		uk_waitq_wake_up(&pthread_parent->process->vfork_waitq);
-	} else if (stack_old) {
+#if CONFIG_UKPLAT_SMP_SYNC
+	from_vfork = uk_thread_is_pinned(this_thread) && !stack_old;
+	/* Switched onto stack_new: release any vfork pin and borrowed stack. */
+	if (from_vfork)
+		uk_thread_unpin(this_thread);
+#else
+	/* Switched onto stack_new: release any vfork pin and borrowed stack. */
+	uk_thread_unpin(this_thread);
+#endif
+	pthread_return_vfork_stack(pthread);
+	if (stack_old)
 		uk_free(this_thread->_mem.stack_a, stack_old);
+	pprocess_end_exec(pthread->process);
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (from_vfork && ukplat_smp_count() > 1 && !uk_lcpu_irqs_disabled()) {
+		unsigned int me = uk_sched_cpu_idx();
+		unsigned int target = uk_sched_cpu_next();
+
+		if (target == me)
+			target = (me + 1) % ukplat_smp_count();
+		if (target != me && uk_sched_cpu_is_ready(target))
+			uk_sched_migrate_self_exec(target);
+		else
+			uk_sched_yield();
 	}
+#endif
 
 	uk_pr_debug("Switching context\n");
-switch_ctx:
 	ukarch_execenv_load((long)execenv_new);
 }
 
 /* Prepare process for executing new context. For a complete list see
  * "Effect on process attributes" in execve(2).
  */
-static int pprocess_cleanup(struct posix_process *pprocess)
-{
-	struct posix_thread *pt, *ptn;
-
-	/* Kill all threads of this process except current */
-	uk_pprocess_foreach_pthread(pprocess, pt, ptn) {
-		if (pt->thread == uk_thread_current())
-			continue;
-		pprocess_exit_pthread(pt, POSIX_THREAD_EXITED, 0);
-	}
-
-	return 0;
-}
-
 UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		      char *const *, argv,
 		      char *const *, envp)
 {
 	struct posix_process_execve_event_data event_data;
-	struct uk_binfmt_loader_args loader_args;
+	struct uk_binfmt_loader_args loader_args = { 0 };
 	struct ukarch_execenv *execenv_new;
 	struct uk_alloc *stack_a;
 	struct uk_thread *this_thread;
@@ -115,7 +112,9 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 * for that here, before anything of the image is replaced: the wait
 	 * lets them run.
 	 */
-	pprocess_wait_vfork(uk_pprocess_current());
+	rc = pprocess_begin_exec(uk_pprocess_current());
+	if (rc)
+		return rc;
 
 	loader_args.argv = (const char **)argv;
 	loader_args.envp = (const char **)envp;
@@ -136,10 +135,20 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 * corrupting it or wasting space.
 	 */
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE_STACK_SIZE_PAGES
-	const __sz exec_stack_size =
-		(__sz)CONFIG_LIBPOSIX_PROCESS_EXECVE_STACK_SIZE_PAGES * __PAGE_SIZE;
+#define EXECVE_RAW_STACK_SIZE \
+	((__sz)CONFIG_LIBPOSIX_PROCESS_EXECVE_STACK_SIZE_PAGES * __PAGE_SIZE)
 #else
-	const __sz exec_stack_size = STACK_SIZE;
+#define EXECVE_RAW_STACK_SIZE ((__sz)STACK_SIZE)
+#endif
+#if CONFIG_LIBUKVMEM && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS && \
+	defined(UK_PAGING_PAGE_LARGE_SHIFT)
+	const __sz exec_stack_size =
+		(EXECVE_RAW_STACK_SIZE >=
+		 ((__sz)1UL << UK_PAGING_PAGE_LARGE_SHIFT)) ?
+		(EXECVE_RAW_STACK_SIZE - UK_VMA_STACK_GUARDS_SIZE) :
+		EXECVE_RAW_STACK_SIZE;
+#else
+	const __sz exec_stack_size = EXECVE_RAW_STACK_SIZE;
 #endif
 	/* A thread made by clone() got its stack from its caller and has
 	 * no stack allocator: the new stack comes from the scheduler's.
@@ -150,6 +159,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	stack_new = uk_malloc(stack_a, exec_stack_size);
 	if (unlikely(!stack_new)) {
 		uk_pr_err("Could not allocate stack\n");
+		pprocess_end_exec(uk_pprocess_current());
 		return -ENOMEM;
 	}
 
@@ -206,7 +216,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		uk_pr_err("execve event error (%d)\n", rc);
 		goto err_abort_image;
 	}
-	pprocess_cleanup(uk_pprocess_current());
+	pprocess_stop_peers(uk_pprocess_current());
 
 	/* Prepare switch to the new context.
 	 *
@@ -251,6 +261,7 @@ err_abort_image:
 #endif
 err_free_stack_new:
 	uk_free(stack_a, stack_new);
+	pprocess_end_exec(uk_pprocess_current());
 
 	return rc;
 }

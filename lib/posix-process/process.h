@@ -12,6 +12,8 @@
 #include <uk/config.h>
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+#include <uk/plat/smp.h>
+extern uk_smp_lock_t tid_lock;
 #include <linux/sched.h>
 #include <uk/arch/ctx.h>
 #include <uk/process.h>
@@ -58,13 +60,23 @@ enum posix_process_state {
 };
 
 struct posix_process {
+	unsigned int refs;
 	pid_t pid;
 	pid_t pgid; /* process group */
 	pid_t sid;  /* session */
+	__u64 seq;  /* monotonic registration sequence under tid_lock */
 	struct posix_process *parent;
 	struct uk_list_head children; /* child processes */
 	struct uk_list_head child_list_entry;
+	struct uk_list_head all_list_entry;
 	struct uk_list_head threads;
+	struct uk_thread *native_root;
+	bool exiting;
+	struct uk_thread *exec_owner;
+	unsigned int creators;
+	bool exit_pending;
+	enum posix_process_state pending_state;
+	int pending_status;
 	struct uk_alloc *_a;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
@@ -72,6 +84,8 @@ struct posix_process {
 	struct uk_semaphore exit_semaphore;
 	/* Woken when a vfork child gives a thread its stack back */
 	struct uk_waitq vfork_waitq;
+	/* Woken when a peer thread leaves threads list */
+	struct uk_waitq peer_waitq;
 	enum posix_process_state state;
 	__u64 exit_signal;
 	int exit_status;
@@ -91,14 +105,17 @@ struct posix_process {
 };
 
 struct posix_thread {
+	unsigned int refs;
 	struct uk_semaphore wait_semaphore;
 	pid_t tid;
+	__u64 seq; /* monotonic membership sequence under tid_lock */
 	struct posix_process *process;
 	struct posix_thread *parent;
 	/* The child this thread lends its stack to while BLOCKED_VFORK */
 	struct posix_thread *vfork_child;
 	struct uk_list_head thread_list_entry;
 	struct uk_thread *thread;
+	int exit_status;
 	struct uk_alloc *_a;
 	enum posix_thread_state state;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
@@ -131,14 +148,12 @@ struct posix_thread {
 };
 
 extern struct posix_process *pid_process[TIDMAP_SIZE];
+extern struct uk_list_head pprocess_all_list;
 
 extern __uk_tls struct posix_thread *pthread_self;
 
 #define uk_pprocess_foreach(_p)						\
-	for (int _j = 1, _i = 0; _i != ARRAY_SIZE(pid_process);		\
-		_j = !_j, _i++)						\
-			for ((_p) = pid_process[_i]; _j; _j = !_j)	\
-				if ((_p))
+	uk_list_for_each_entry((_p), &pprocess_all_list, all_list_entry)
 
 #define uk_pprocess_foreach_pthread(_proc, _pthread, _pthreadn)		\
 	uk_list_for_each_entry_safe((_pthread), (_pthreadn),		\
@@ -148,8 +163,11 @@ extern __uk_tls struct posix_thread *pthread_self;
 	uk_list_for_each_entry_safe((_pchild), (_pchildn),		\
 				    &(_proc)->children, child_list_entry)
 
+struct posix_thread **uk_pthread_slot(struct uk_thread *t);
+struct posix_thread *uk_pthread_of(const struct uk_thread *t);
+
 #define uk_pthread_current()						\
-	uk_thread_uktls_var(uk_thread_current(), pthread_self)
+	uk_pthread_of(uk_thread_current())
 
 #define uk_pprocess_current()						\
 	uk_pthread_current()->process
@@ -201,6 +219,13 @@ void pprocess_exit_pthread(struct posix_thread *pthread,
  * vfork child
  */
 void pprocess_wait_vfork(struct posix_process *pprocess);
+void pthread_return_vfork_stack(struct posix_thread *child);
+void pprocess_stop_peers(struct posix_process *pprocess);
+int pprocess_begin_create(struct posix_process *p);
+void pprocess_close_admission(void);
+void pprocess_end_create(struct posix_process *p);
+int pprocess_begin_exec(struct posix_process *p);
+void pprocess_end_exec(struct posix_process *p);
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
 /* execve() loads the new image under an owner of the calling thread's
@@ -210,6 +235,24 @@ void pprocess_wait_vfork(struct posix_process *pprocess);
 int uk_process_mmap_exec_begin(void);
 void uk_process_mmap_exec_commit(void);
 void uk_process_mmap_exec_abort(void);
+#endif
+
+#if CONFIG_UKPLAT_SMP_SYNC
+/* Clone-private state that outlives PTEXIT, including caller-owned TLS.
+ * The collector can itself be a kernel worker without TLS.
+ */
+struct clone_release {
+	pid_t *clear_tid;
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+	struct process_mmap_owner *owner;
+#endif
+};
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && CONFIG_LIBPOSIX_MMAP
+struct clone_release *pprocess_clone_release(const struct uk_thread *t);
+void pprocess_mmap_touch_begin(struct process_mmap_owner *owner);
+void pprocess_mmap_touch_end(struct process_mmap_owner *owner);
+void pprocess_mmap_drop(struct process_mmap_owner *owner);
+#endif
 #endif
 
 /* Wake every thread of @pprocess waiting in wait(), to look again */
@@ -226,7 +269,7 @@ void pprocess_exit(struct posix_process *process,
  *
  * @param pthread The thread to release.
  */
-void pprocess_release_pthread(struct posix_thread *pthread);
+bool pprocess_release_pthread(struct posix_thread *pthread);
 
 /**
  * INTERNAL. Release process
@@ -237,6 +280,11 @@ void pprocess_release_pthread(struct posix_thread *pthread);
  * @param pprocess  The process to release.
  */
 void pprocess_release(struct posix_process *pprocess);
+void pprocess_unlink_locked(struct posix_process *pprocess);
+void pprocess_get(struct posix_process *pprocess);
+void pprocess_put(struct posix_process *pprocess);
+void pthread_get(struct posix_thread *pthread);
+void pthread_put(struct posix_thread *pthread);
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS
 /* Release @pprocess, just made with its only thread @thread, which never

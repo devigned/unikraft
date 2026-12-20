@@ -13,13 +13,6 @@
 #include <uk/vmem.h>
 #include "process.h"
 
-static inline struct posix_thread *mmap_pthread_of(const struct uk_thread *t)
-{
-	if (!t || !(t->flags & UK_THREADF_UKTLS))
-		return __NULL;
-	return uk_thread_uktls_var(DECONST(struct uk_thread *, t), pthread_self);
-}
-
 #ifndef MAP_UNINITIALIZED
 #define MAP_UNINITIALIZED 0x4000000
 #endif
@@ -780,7 +773,7 @@ int uk_process_switch_prep_cpu(struct uk_thread *next, unsigned int cpu)
 	if (unlikely(cpu >= CONFIG_UKPLAT_CPU_MAXCOUNT))
 		return 0;
 	if (next) {
-		struct posix_thread *npt = mmap_pthread_of(next);
+		struct posix_thread *npt = uk_pthread_of(next);
 
 		if (npt) {
 			next_eo = __atomic_load_n(&npt->mmap_exec_owner,
@@ -910,7 +903,7 @@ __u64 uk_process_mmap_owner_cpumask(const void *owner)
 
 void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu)
 {
-	struct posix_thread *pt = mmap_pthread_of(t);
+	struct posix_thread *pt = uk_pthread_of(t);
 
 	if (!pt)
 		return;
@@ -923,7 +916,7 @@ void uk_process_note_thread_cpu(struct uk_thread *t, unsigned int cpu)
 
 void uk_process_reset_thread_cpumask(struct uk_thread *t, unsigned int cpu)
 {
-	struct posix_thread *pt = mmap_pthread_of(t);
+	struct posix_thread *pt = uk_pthread_of(t);
 	struct process_mmap_owner *owner;
 	unsigned long flags;
 
@@ -961,7 +954,7 @@ static struct process_mmap_owner *owner_new(void)
 		uk_refcount_init(&owner->references, 1);
 #if CONFIG_UKPLAT_SMP_SYNC
 		{
-			unsigned int me = ukplat_smp_idx();
+			unsigned int me = uk_sched_cpu_idx();
 
 			owner->lock = (uk_smp_lock_t)UK_SMP_LOCK_INITIALIZER();
 			owner->cpumask = (me < 64) ? (1ULL << me) : ~0ULL;
@@ -1015,7 +1008,7 @@ static int memory_clone(void *arg)
 
 	if (event->cl_args->flags & CLONE_THREAD) {
 		if (event->parent) {
-			parent = mmap_pthread_of(event->parent);
+			parent = uk_pthread_of(event->parent);
 			if (parent && parent->process &&
 			    parent->process->mmap_owner) {
 				__atomic_store_n(
@@ -1032,7 +1025,7 @@ static int memory_clone(void *arg)
 	 * owns its mappings alone
 	 */
 	if (event->parent)
-		parent = mmap_pthread_of(event->parent);
+		parent = uk_pthread_of(event->parent);
 	if (parent) {
 		process->mmap_owner = parent->process->mmap_owner;
 		UK_ASSERT(process->mmap_owner);
@@ -1040,7 +1033,7 @@ static int memory_clone(void *arg)
 		owner_purge_and_converge(uk_vas_get_active(),
 					 process->mmap_owner);
 #if CONFIG_UKPLAT_SMP_SYNC
-		owner_touch_cpu(process->mmap_owner, ukplat_smp_idx());
+		owner_touch_cpu(process->mmap_owner, uk_sched_cpu_idx());
 #endif
 	} else {
 		process->mmap_owner = owner_new();
@@ -1085,18 +1078,86 @@ static void exec_owner_drop(struct posix_thread *thread)
 	owner_put(owner);
 }
 
+#if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
+    CONFIG_LIBPOSIX_MMAP
+static void mmap_hold(struct uk_thread *t, struct posix_thread *thread)
+{
+	struct process_mmap_owner *owner = thread->process->mmap_owner;
+	struct clone_release *release = pprocess_clone_release(t);
+
+	if (!owner || !release || release->owner)
+		return;
+	uk_refcount_acquire(&owner->references);
+	release->owner = owner;
+}
+
+void pprocess_mmap_touch_begin(struct process_mmap_owner *owner)
+{
+	unsigned long irqf;
+	unsigned int me;
+
+	if (!owner)
+		return;
+	irqf = uk_pal_save_irqf();
+	me = ukplat_smp_idx();
+	if (likely(me < CONFIG_UKPLAT_CPU_MAXCOUNT)) {
+		unsigned long cflags = uk_smp_lock(&cpu_mmap[me].lock);
+
+		__atomic_store_n(&cpu_mmap[me].touch, owner, __ATOMIC_SEQ_CST);
+		uk_smp_unlock(&cpu_mmap[me].lock, cflags);
+		owner_set_cpumask_bit(owner, me);
+	}
+	uk_pal_restore_irqf(irqf);
+}
+
+void pprocess_mmap_touch_end(struct process_mmap_owner *owner)
+{
+	unsigned long irqf;
+	unsigned int me;
+
+	if (!owner)
+		return;
+	irqf = uk_pal_save_irqf();
+	me = ukplat_smp_idx();
+	if (likely(me < CONFIG_UKPLAT_CPU_MAXCOUNT)) {
+		struct cpu_mmap_slot *s = &cpu_mmap[me];
+		unsigned long cflags = uk_smp_lock(&s->lock);
+
+		if (s->touch == owner) {
+			__atomic_store_n(&s->touch, __NULL, __ATOMIC_SEQ_CST);
+			if (!cpu_slot_has_owner_locked(s, owner))
+				owner->leave_flush_seq[me] =
+					ukplat_smp_full_flush_leave_seq(me);
+		}
+		uk_smp_unlock(&s->lock, cflags);
+	}
+	uk_pal_restore_irqf(irqf);
+}
+
+void pprocess_mmap_drop(struct process_mmap_owner *owner)
+{
+	owner_put(owner);
+}
+#endif
+
 static int memory_thread_exit(void *arg)
 {
 	struct posix_process_ptexit_event_data *event = arg;
 	struct posix_thread *thread;
 
-	thread = mmap_pthread_of(event->thread);
+	thread = uk_pthread_of(event->thread);
 	UK_ASSERT(thread);
 #if CONFIG_UKPLAT_SMP_SYNC && CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && \
     CONFIG_LIBPOSIX_MMAP
-	if (thread->process && thread->process->mmap_owner)
+	if (thread->process && thread->process->mmap_owner) {
 		owner_touch_cpu(thread->process->mmap_owner,
-				ukplat_smp_idx());
+				uk_sched_cpu_idx());
+		__atomic_fetch_or(&event->thread->cpu_seen,
+				  uk_process_mmap_owner_cpumask(
+					  thread->process->mmap_owner),
+				  __ATOMIC_SEQ_CST);
+	}
+	mmap_hold(event->thread, thread);
 #endif
 	exec_owner_drop(thread);
 	return UK_EVENT_HANDLED_CONT;

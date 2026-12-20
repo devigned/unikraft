@@ -23,6 +23,8 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 		      size_t, sigsetsize)
 {
 	struct posix_process *proc;
+	struct kern_sigaction newact, previous;
+	unsigned long flags;
 
 	if (unlikely(!IS_VALID(signum)))
 		return -EINVAL;
@@ -36,26 +38,34 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 	proc = uk_pprocess_current();
 	UK_ASSERT(proc);
 
-	if (oldact)
-		memcpy(oldact, KERN_SIGACTION(proc, signum),
-		       sizeof(struct kern_sigaction));
-
-	if (!act)
-		return 0;
-
-	if (act->ks_flags & SA_NOCLDSTOP)
+	if (act && (act->ks_flags & SA_NOCLDSTOP))
 		uk_pr_warn("ks_flags: SA_NOCLDSTOP not supported, ignoring\n");
 
-	if (act->ks_flags & SA_RESTART)
+	if (act && (act->ks_flags & SA_RESTART))
 		uk_pr_warn("ks_flags: SA_RESTART not supported, ignoring\n");
 
-	/* TODO Don't update sigaction while executing a signal handler */
+	if (act)
+		newact = *act;
+	{
+		struct uk_sigaction *sa;
+		unsigned long tflags;
 
-	memcpy(KERN_SIGACTION(proc, signum), act,
-	       sizeof(struct kern_sigaction));
+		flags = uk_smp_lock(&proc->signal->sa_lock);
+		sa = __atomic_load_n(&proc->signal->sigaction,
+				     __ATOMIC_ACQUIRE);
+		UK_ASSERT(sa);
+		tflags = uk_smp_lock(&sa->lock);
+		previous = sa->ks[signum];
+		if (act)
+			sa->ks[signum] = newact;
+		uk_smp_unlock(&sa->lock, tflags);
+		uk_smp_unlock(&proc->signal->sa_lock, flags);
+	}
+	if (oldact)
+		*oldact = previous;
 
 	/* Clear pending signals if the action has been changed to SIG_IGN */
-	if (IS_IGNORED(proc, signum))
+	if (act && IS_IGNORED(proc, signum))
 		pprocess_signal_clear_pending(proc, signum);
 
 	return 0;

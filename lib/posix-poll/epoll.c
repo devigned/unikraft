@@ -18,6 +18,7 @@
 #include <uk/posix-fd.h>
 #include <uk/posix-fdtab.h>
 #include <uk/posix-poll.h>
+#include <uk/refcount.h>
 #include <uk/timeutil.h>
 #include <uk/syscall.h>
 
@@ -39,6 +40,13 @@ static const char EPOLL_VOLID[] = "epoll_vol";
 #define events2mask(ev) (((ev) & EPOLL_EVENTS) | UKFD_POLL_ALWAYS)
 
 #if CONFIG_LIBVFSCORE
+/* Serializes vfscore_file::f_ep membership and eventpoll_cb registration
+ * across epoll instances and fdrop(). A static lock avoids touching a closing
+ * vfscore_file inside _uk_mutex_unlock_wait() after its f_ep list empties.
+ */
+static struct uk_mutex epoll_legacy_lock =
+	UK_MUTEX_INITIALIZER(epoll_legacy_lock);
+
 struct epoll_legacy {
 	struct eventpoll_cb ecb;
 	unsigned int mask;
@@ -50,6 +58,7 @@ struct epoll_legacy {
 struct epoll_entry {
 	struct epoll_entry *next;
 	const struct uk_file *epf;
+	__atomic refs;
 #if CONFIG_LIBVFSCORE
 	int legacy;
 #endif /* CONFIG_LIBVFSCORE */
@@ -88,19 +97,49 @@ union epoll_shim_file {
 	struct vfscore_file *vfile;
 };
 
+static void epoll_entry_put(struct epoll_entry *ent)
+{
+	if (uk_refcount_release(&ent->refs)) {
+		const struct uk_file *epf = ent->epf;
+		struct epoll_alloc *al = __containerof(epf,
+						       struct epoll_alloc, f);
+
+		uk_free(al->alloc, ent);
+		uk_file_release_weak(epf);
+	}
+}
+
 static void epoll_unregister_entry(struct epoll_entry *ent)
 {
 #if CONFIG_LIBVFSCORE
 	if (ent->legacy) {
-		if (ent->legacy_cb.ecb.unregister)
-			ent->legacy_cb.ecb.unregister(&ent->legacy_cb.ecb);
-		uk_list_del(&ent->legacy_cb.f_link);
+		int unreg = 0;
+
+		uk_mutex_lock(&epoll_legacy_lock);
+		if (!uk_list_empty(&ent->legacy_cb.f_link)) {
+			if (ent->legacy_cb.ecb.unregister) {
+				ent->legacy_cb.ecb.unregister(
+					&ent->legacy_cb.ecb);
+				ent->legacy_cb.ecb.unregister = NULL;
+				ent->legacy_cb.ecb.data = NULL;
+			}
+			uk_list_del_init(&ent->legacy_cb.f_link);
+			unreg = 1;
+		}
+		uk_mutex_unlock(&epoll_legacy_lock);
+		if (unreg)
+			epoll_entry_put(ent);
 	} else
 #endif /* CONFIG_LIBVFSCORE */
 	{
-		uk_file_finalizer_unregister(ent->f, &ent->fin);
-		uk_pollq_unregister(&ent->f->state->pollq, &ent->tick);
-		uk_file_release_weak(ent->f);
+		const struct uk_file *f = ent->f;
+		int unreg;
+
+		unreg = uk_file_finalizer_unregister(f, &ent->fin);
+		uk_pollq_unregister(&f->state->pollq, &ent->tick);
+		uk_file_release_weak(f);
+		if (unreg)
+			epoll_entry_put(ent);
 	}
 }
 
@@ -138,14 +177,23 @@ static int vfs_poll_register(struct vfscore_file *vfd, struct epoll_legacy *leg)
 {
 	struct epoll_entry *ent = __containerof(leg,
 						struct epoll_entry, legacy_cb);
-	int ret = vfs_poll(vfd, &leg->revents, &leg->ecb);
+	unsigned int revents = 0;
+	int ret;
 
-	if (unlikely(ret))
+	uk_mutex_lock(&epoll_legacy_lock);
+	ret = vfs_poll(vfd, &revents, &leg->ecb);
+	if (unlikely(ret)) {
+		uk_mutex_unlock(&epoll_legacy_lock);
 		return -ret; /* vfscore uses positive errnos */
+	}
 
 	uk_list_add_tail(&leg->f_link, &vfd->f_ep);
-	(void)uk_and(&leg->revents, leg->mask);
-	if (leg->revents)
+	revents &= uk_load_n(&leg->mask);
+	if (revents)
+		(void)uk_or(&leg->revents, revents);
+	uk_mutex_unlock(&epoll_legacy_lock);
+
+	if (revents)
 		uk_file_event_set(ent->epf, UKFD_POLLIN);
 	return 0;
 }
@@ -159,16 +207,19 @@ static void epoll_release(const struct uk_file *epf, int what)
 
 	if (what & UK_FILE_RELEASE_RES) {
 		struct epoll_entry **list = (struct epoll_entry **)epf->node;
-		struct epoll_entry *p = *list;
+		struct epoll_entry *p;
 
-		/* Free entries */
+		uk_file_wlock(epf);
+		p = *list;
+		*list = NULL;
 		while (p) {
 			struct epoll_entry *ent = p;
 
 			p = p->next;
 			epoll_unregister_entry(ent);
-			uk_free(al->alloc, ent);
+			epoll_entry_put(ent);
 		}
+		uk_file_wunlock(epf);
 	}
 	if (what & UK_FILE_RELEASE_OBJ) {
 		/* Free alloc */
@@ -176,14 +227,14 @@ static void epoll_release(const struct uk_file *epf, int what)
 	}
 }
 
-static void epoll_entry_del(const struct uk_file *epf, struct epoll_entry **p)
+static void epoll_entry_del(const struct uk_file *epf __unused,
+			    struct epoll_entry **p)
 {
-	struct epoll_alloc *al = __containerof(epf, struct epoll_alloc, f);
 	struct epoll_entry *ent = *p;
 
 	*p = ent->next;
 	epoll_unregister_entry(ent);
-	uk_free(al->alloc, ent);
+	epoll_entry_put(ent);
 }
 
 /* CTL ops */
@@ -219,28 +270,23 @@ static void epoll_autodel(void *arg)
 {
 	struct epoll_entry *ent = arg;
 	const struct uk_file *epf = ent->epf;
-	union epoll_shim_file sf;
 	struct epoll_entry **entp;
 
 #if CONFIG_LIBVFSCORE
 	UK_ASSERT(!ent->legacy);
 #endif /* CONFIG_LIBVFSCORE */
 
-	sf.file = ent->f;
 	uk_file_wlock(epf);
-
-#if CONFIG_LIBVFSCORE
-	entp = epoll_find(epf, ent->fd, 0, sf);
-#else /* !CONFIG_LIBVFSCORE */
-	entp = epoll_find(epf, ent->fd, sf);
-#endif /* !CONFIG_LIBVFSCORE */
-
-	/* Frees @ent: not to be read past here */
+	for (entp = (struct epoll_entry **)epf->node;
+	     *entp && *entp != ent;
+	     entp = &(*entp)->next)
+		;
 	if (*entp) {
 		uk_pr_info("Removing closed file fd:%d (@%p)\n", ent->fd, ent);
 		epoll_entry_del(epf, entp);
 	}
 	uk_file_wunlock(epf);
+	epoll_entry_put(ent);
 }
 
 static void epoll_register(const struct uk_file *epf, struct epoll_entry *ent,
@@ -276,10 +322,12 @@ static int epoll_add(const struct uk_file *epf, struct epoll_entry **tail,
 	if (unlikely(!ent))
 		return -ENOMEM;
 
+	uk_file_acquire_weak(epf);
 	uk_file_acquire_weak(f);
 	*ent = (struct epoll_entry){
 		.next = NULL,
 		.epf = epf,
+		.refs = UK_REFCOUNT_INIT_VALUE(2),
 #if CONFIG_LIBVFSCORE
 		.legacy = 0,
 #endif /* CONFIG_LIBVFSCORE */
@@ -318,8 +366,11 @@ static int epoll_add_legacy(const struct uk_file *epf,
 	if (unlikely(!ent))
 		return -ENOMEM;
 
+	uk_file_acquire_weak(epf);
 	*ent = (struct epoll_entry){
 		.next = NULL,
+		.epf = epf,
+		.refs = UK_REFCOUNT_INIT_VALUE(2),
 		.legacy = 1,
 		.fd = fd,
 		.vf = vf,
@@ -336,6 +387,7 @@ static int epoll_add_legacy(const struct uk_file *epf,
 	r = vfs_poll_register(vf, &ent->legacy_cb);
 	if (unlikely(r)) {
 		uk_free(al->alloc, ent);
+		uk_file_release_weak(epf);
 		if (r == -EINVAL)
 			return -EPERM;
 		else
@@ -366,11 +418,36 @@ static void epoll_entry_mod(const struct uk_file *epf, struct epoll_entry *ent,
 static void epoll_entry_mod_legacy(struct epoll_entry *ent,
 				   const struct epoll_event *event)
 {
+	struct epoll_legacy *leg = &ent->legacy_cb;
+	unsigned int mask = events2mask(event->events);
+	unsigned int revents = 0;
+
 	UK_ASSERT(ent->legacy);
-	ent->legacy_cb.revents = 0;
-	ent->legacy_cb.mask = events2mask(event->events);
 	ent->event = *event;
-	vfs_poll_register(ent->vf, &ent->legacy_cb);
+	uk_mutex_lock(&epoll_legacy_lock);
+	if (!uk_list_empty(&leg->f_link)) {
+		if (leg->ecb.unregister) {
+			leg->ecb.unregister(&leg->ecb);
+			leg->ecb.unregister = NULL;
+			leg->ecb.data = NULL;
+		}
+		uk_store_n(&leg->mask, mask);
+		uk_store_n(&leg->revents, 0);
+		if (!vfs_poll(ent->vf, &revents, &leg->ecb)) {
+			revents &= mask;
+			if (revents)
+				(void)uk_or(&leg->revents, revents);
+		} else {
+			revents = 0;
+		}
+	} else {
+		uk_store_n(&leg->mask, mask);
+		uk_store_n(&leg->revents, 0);
+	}
+	uk_mutex_unlock(&epoll_legacy_lock);
+
+	if (revents)
+		uk_file_event_set(ent->epf, UKFD_POLLIN);
 }
 
 /* vfscore shim callbacks */
@@ -382,7 +459,7 @@ void eventpoll_signal(struct eventpoll_cb *ecb, unsigned int revents)
 	struct epoll_entry *ent = __containerof(leg,
 						struct epoll_entry, legacy_cb);
 
-	revents &= leg->mask;
+	revents &= uk_load_n(&leg->mask);
 	if (revents) {
 		(void)uk_or(&leg->revents, revents);
 		uk_file_event_set(ent->epf, UKFD_POLLIN);
@@ -392,24 +469,41 @@ void eventpoll_signal(struct eventpoll_cb *ecb, unsigned int revents)
 /* Called by vfscore on monitored file close */
 void eventpoll_notify_close(struct vfscore_file *fp)
 {
-	struct uk_list_head *itr;
-	struct uk_list_head *tmp;
-
-	uk_list_for_each_safe(itr, tmp, &fp->f_ep) {
-		struct epoll_legacy *leg = uk_list_entry(
-			itr, struct epoll_legacy, f_link);
-		struct epoll_entry *ent = __containerof(
-			leg, struct epoll_entry, legacy_cb);
-		union epoll_shim_file sf;
+	for (;;) {
+		struct epoll_legacy *leg;
+		struct epoll_entry *ent;
+		const struct uk_file *epf;
 		struct epoll_entry **entp;
 
+		uk_mutex_lock(&epoll_legacy_lock);
+		leg = uk_list_first_entry_or_null(&fp->f_ep,
+						  struct epoll_legacy,
+						  f_link);
+		if (leg) {
+			if (leg->ecb.unregister) {
+				leg->ecb.unregister(&leg->ecb);
+				leg->ecb.unregister = NULL;
+				leg->ecb.data = NULL;
+			}
+			uk_list_del_init(&leg->f_link);
+		}
+		uk_mutex_unlock(&epoll_legacy_lock);
+		if (!leg)
+			break;
+
+		ent = __containerof(leg, struct epoll_entry, legacy_cb);
 		UK_ASSERT(ent->legacy);
-		sf.vfile = ent->vf;
-		uk_file_wlock(ent->epf);
-		entp = epoll_find(ent->epf, ent->fd, 1, sf);
-		UK_ASSERT(*entp == ent);
-		epoll_entry_del(ent->epf, entp);
-		uk_file_wunlock(ent->epf);
+		epf = ent->epf;
+
+		uk_file_wlock(epf);
+		for (entp = (struct epoll_entry **)epf->node;
+		     *entp && *entp != ent;
+		     entp = &(*entp)->next)
+			;
+		if (*entp)
+			epoll_entry_del(epf, entp);
+		uk_file_wunlock(epf);
+		epoll_entry_put(ent);
 	}
 }
 #endif /* CONFIG_LIBVFSCORE */
@@ -570,6 +664,7 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 			const sigset_t *sigmask, size_t sigsetsize __unused)
 {
 	struct epoll_entry **list;
+	__snsec tout = 0;
 	__nsec deadline;
 
 	if (unlikely(epf->vol != EPOLL_VOLID))
@@ -586,11 +681,11 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 	list = (struct epoll_entry **)epf->node;
 
 	if (timeout) {
-		__snsec tout = uk_time_spec_to_nsec(timeout);
+		tout = uk_time_spec_to_nsec(timeout);
 
 		if (tout < 0)
 			return -EINVAL;
-		deadline = ukplat_monotonic_clock() + tout;
+		deadline = ukplat_monotonic_clock() + (__nsec)tout;
 	} else {
 		deadline = 0;
 	}
@@ -628,9 +723,19 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 					mask = events2mask(p->event.events);
 #if CONFIG_LIBVFSCORE
 					if (p->legacy) {
-						vfs_poll(p->vf, &revents,
-							 &p->legacy_cb.ecb);
-						revents &= mask;
+						uk_mutex_lock(
+							&epoll_legacy_lock);
+						if (!uk_list_empty(
+							&p->legacy_cb.f_link)) {
+							vfs_poll(
+								p->vf, &revents,
+								&p->legacy_cb.ecb);
+							revents &= mask;
+						} else {
+							revents = 0;
+						}
+						uk_mutex_unlock(
+							&epoll_legacy_lock);
 					} else
 #endif /* CONFIG_LIBVFSCORE */
 					{

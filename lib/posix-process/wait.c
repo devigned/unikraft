@@ -59,22 +59,6 @@ static bool pprocess_has_child_in(struct posix_process *pproc, pid_t pgid)
 	return false;
 }
 
-static int pprocess_reap(struct posix_process *pprocess, siginfo_t *si)
-{
-	pid_t pid;
-
-	UK_ASSERT(pprocess);
-	UK_ASSERT(uk_list_empty(&pprocess->threads));
-
-	if (si)
-		set_siginfo_wait(pprocess, si);
-
-	pid = pprocess->pid;
-	pprocess_release(pprocess);
-
-	return pid;
-}
-
 /* Wait helper
  *
  * @param pid: child pid to wait for or -1 for any
@@ -90,10 +74,11 @@ static int pprocess_wait(pid_t pid, pid_t pgid, siginfo_t *si, int opt)
 	struct posix_thread *this_thread;
 	struct posix_process *waitable = NULL;
 	struct posix_process *child = NULL;
+	struct posix_process *reaped = NULL;
+	unsigned long flags;
 	int ret;
 
 	UK_ASSERT(pid > 0 || pid == -1);
-	UK_ASSERT(si);
 
 	this_thread = uk_pthread_current();
 	UK_ASSERT(this_thread);
@@ -101,38 +86,10 @@ static int pprocess_wait(pid_t pid, pid_t pgid, siginfo_t *si, int opt)
 	this_process = this_thread->process;
 	UK_ASSERT(this_process);
 
-	if (uk_list_empty(&this_process->children))
-		return -ECHILD;
-
-	if (pid == -1 && pgid && !pprocess_has_child_in(this_process, pgid))
-		return -ECHILD;
-
+	flags = uk_smp_lock(&tid_lock);
 	this_thread->state = POSIX_THREAD_BLOCKED_WAIT;
-
-	if (pid > 0) {
-		child = pid2pprocess(pid);
-		/* Child does not exist or not our child. This also
-		 * covers the case where the process chose to ignore
-		 * SIGCHLD or set SA_NOCLDWAIT and therefore _exit()
-		 * terminated it without further ado.
-		 */
-		if (unlikely(!child || child->parent != this_process)) {
-			ret = -ECHILD;
-			goto out;
-		}
-
-		/* If the process exited already, reap and return the pid */
-		if (child->state != POSIX_PROCESS_RUNNING) {
-			ret = pprocess_reap(child, si);
-			goto out;
-		}
-
-		this_thread->wait_pid = pid;
-		this_thread->wait_pgid = 0;
-	} else { /* any, of pgid if set */
-		this_thread->wait_pid = -1;
-		this_thread->wait_pgid = pgid;
-	}
+	this_thread->wait_pid = pid;
+	this_thread->wait_pgid = pgid;
 
 	for (;;) {
 		/* Find process with changed state. No change means that
@@ -149,14 +106,22 @@ static int pprocess_wait(pid_t pid, pid_t pgid, siginfo_t *si, int opt)
 				break;
 			}
 			waitable = pprocess_state_changed(child, opt);
-		}
-		else /* any */
+		} else if (uk_list_empty(&this_process->children) ||
+			   (pgid && !pprocess_has_child_in(this_process, pgid))) {
+			ret = -ECHILD;
+			break;
+		} else {
 			waitable = pprocess_child_state_changed(pgid, opt);
+		}
 
 		if (waitable) {
 			ret = waitable->pid;
-			if (!(opt & WNOWAIT))
-				pprocess_reap(waitable, si);
+			if (si)
+				set_siginfo_wait(waitable, si);
+			if (!(opt & WNOWAIT)) {
+				pprocess_unlink_locked(waitable);
+				reaped = waitable;
+			}
 			break;
 		}
 
@@ -176,7 +141,9 @@ static int pprocess_wait(pid_t pid, pid_t pgid, siginfo_t *si, int opt)
 		}
 
 		/* Wait for a state change on one of our children */
+		uk_smp_unlock(&tid_lock, flags);
 		uk_semaphore_down(&this_thread->wait_semaphore);
+		flags = uk_smp_lock(&tid_lock);
 
 		/* Leaving: the children are not looked at again */
 		if (uk_thread_is_interrupted_hard(uk_thread_current())) {
@@ -184,19 +151,12 @@ static int pprocess_wait(pid_t pid, pid_t pgid, siginfo_t *si, int opt)
 			break;
 		}
 
-		/* The last child may be gone (reaped by another thread), or
-		 * the group's last child may have left it (setpgid(2))
-		 */
-		if (pid == -1 &&
-		    (uk_list_empty(&this_process->children) ||
-		     (pgid && !pprocess_has_child_in(this_process, pgid)))) {
-			ret = -ECHILD;
-			break;
-		}
 	}
 
-out:
 	this_thread->state = POSIX_THREAD_RUNNING;
+	uk_smp_unlock(&tid_lock, flags);
+	if (reaped)
+		pprocess_put(reaped);
 	return ret;
 }
 
@@ -220,10 +180,10 @@ UK_SYSCALL_R_DEFINE(pid_t, wait4, pid_t, pid,
 		ret = pprocess_wait(pid, 0, &si, options | WEXITED);
 
 	if (ret > 0 && wstatus) {
-		if (si.si_status == CLD_KILLED)
-			*wstatus = si.si_code;
+		if (si.si_code == CLD_KILLED)
+			*wstatus = si.si_status;
 		else /* CLD_EXITED */
-			*wstatus = si.si_code << 8;
+			*wstatus = si.si_status << 8;
 	}
 
 	return ret;

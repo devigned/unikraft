@@ -79,7 +79,9 @@ int uk_sys_nanosleep(const struct timespec *req, struct timespec *rem)
 	before = ukplat_monotonic_clock();
 
 #if CONFIG_HAVE_SCHED
-	uk_sched_thread_sleep(nsec);
+	if (uk_thread_block_interruptible_until(
+		    uk_thread_current(), (__snsec)(before + nsec)) == 0)
+		uk_sched_yield();
 #else
 	__spin_wait(nsec);
 #endif
