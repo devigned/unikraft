@@ -599,6 +599,42 @@ unsigned long uk_vmem_drain_quarantine_locked(struct uk_vas *vas)
 	return vmem_quarantine_drain_all_locked(vas);
 }
 
+#ifdef CONFIG_LIBUKPAGING
+static unsigned long vmem_reclaim_all_locked(struct uk_vas *vas)
+{
+	unsigned long (*reclaim)(struct uk_vas *) =
+		__atomic_load_n(&vmem_reclaim_locked, __ATOMIC_ACQUIRE);
+	__sz before;
+	unsigned long freed;
+
+	if (!vas || !vas->pt)
+		return 0;
+	before = vas->pt->fa ?
+		__atomic_load_n(&vas->pt->fa->free_memory, __ATOMIC_RELAXED) :
+		0;
+	freed = vmem_quarantine_drain_all_locked(vas);
+	if (reclaim)
+		freed += reclaim(vas);
+	freed += uk_paging_pt_reclaim_empty(vas->pt, 64);
+	uk_paging_pt_flush(vas->pt);
+	if (freed == 0 && vas->pt->fa) {
+		__sz after = __atomic_load_n(&vas->pt->fa->free_memory,
+					     __ATOMIC_RELAXED);
+
+		if (after > before)
+			freed = (unsigned long)((after - before) >>
+						UK_PAGING_PAGE_SHIFT);
+	}
+	return freed;
+}
+#else
+static inline unsigned long
+vmem_reclaim_all_locked(struct uk_vas *vas __unused)
+{
+	return 0;
+}
+#endif /* CONFIG_LIBUKPAGING */
+
 void uk_vma_reap_zombies(struct uk_vas *vas)
 {
 	UK_LIST_HEAD(reap);
@@ -1225,8 +1261,15 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 
 	vmem_lock(vas);
 	vmem_evict_zombies_locked(vas, vaddr, len);
+	if (vas->pt && vas->pt->fa &&
+	    __atomic_load_n(&vas->pt->fa->free_memory, __ATOMIC_RELAXED) <
+		    (8UL << UK_PAGING_PAGE_SHIFT))
+		(void)vmem_reclaim_all_locked(vas);
 	rc = vmem_vma_split_vmas(vas, vaddr, len, __NULL,
 				 &vma_start, &vma_end, strict);
+	if (unlikely(rc == -ENOMEM) && vmem_reclaim_all_locked(vas) > 0)
+		rc = vmem_vma_split_vmas(vas, vaddr, len, __NULL,
+					 &vma_start, &vma_end, strict);
 	if (unlikely(rc)) {
 		vmem_unlock(vas);
 		uk_vma_reap_zombies(vas);
@@ -1596,9 +1639,21 @@ found_va:
 			if (unlikely(rc))
 				return rc;
 
+#ifdef CONFIG_LIBUKPAGING
+			if (vas->pt && vas->pt->fa &&
+			    __atomic_load_n(&vas->pt->fa->free_memory,
+					    __ATOMIC_RELAXED) <
+				    (8UL << UK_PAGING_PAGE_SHIFT))
+				(void)vmem_reclaim_all_locked(vas);
+#endif
 			strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
 			rc = vmem_vma_split_vmas(vas, va, len, __NULL,
 						 &vma_start, &vma_end, strict);
+			if (unlikely(rc == -ENOMEM) &&
+			    vmem_reclaim_all_locked(vas) > 0)
+				rc = vmem_vma_split_vmas(vas, va, len, __NULL,
+							 &vma_start, &vma_end,
+							 strict);
 			if (unlikely(rc))
 				return rc;
 
@@ -1712,11 +1767,7 @@ found_va:
 		if (rc == VMEM_POPULATE_STOP)
 			rc = 0;
 		if (unlikely(rc == -ENOMEM)) {
-			unsigned long (*reclaim)(struct uk_vas *) =
-				__atomic_load_n(&vmem_reclaim_locked,
-						__ATOMIC_ACQUIRE);
-
-			if (reclaim && reclaim(vas) > 0) {
+			if (vmem_reclaim_all_locked(vas) > 0) {
 				VMA_UNMAP(vma, vma->start, uk_vma_len(vma));
 				uk_paging_pt_flush(vas->pt);
 				rc = uk_paging_page_mapx(
@@ -1960,6 +2011,8 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	vmem_lock(vas);
 	vmem_evict_zombies_locked(vas, vaddr, len);
 	rc = vmem_do_set_attr(vas, vaddr, len, attr, flags);
+	if (unlikely(rc == -ENOMEM) && vmem_reclaim_all_locked(vas) > 0)
+		rc = vmem_do_set_attr(vas, vaddr, len, attr, flags);
 	vmem_unlock(vas);
 	uk_vma_reap_zombies(vas);
 	return rc;

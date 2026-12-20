@@ -1028,12 +1028,34 @@ static inline int pg_pt_alloc(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
 	__pte_t invalid;
 	__paddr_t new_pt_paddr = UK_PAL_PADDR_INV;
 	__vaddr_t new_pt_vaddr;
-	unsigned int i, rc;
+	unsigned int i;
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+	int retried = 0;
+#endif
+	int rc;
 
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
 	invalid = UK_PAL_PT_Lx_PTE_INVALID(level);
 
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+retry:
+	__asm__ __volatile__("" : "+r"(retried));
+#endif
 	rc = pg_falloc(pt, &new_pt_paddr, UK_PAL_PAGE_LEVEL);
+#ifdef CONFIG_UKPLAT_SMP_SYNC
+	if (unlikely(rc) && !retried && pg_locked(pt) &&
+	    (pt->sync.nr_defer > 0
+#if defined(__x86_64__)
+	     || pt->sync.nr_qdefer > 0
+#endif
+	    )) {
+		retried = 1;
+		uk_paging_pt_mark_stale_global(pt);
+		pg_sync_drain(pt);
+		new_pt_paddr = UK_PAL_PADDR_INV;
+		goto retry;
+	}
+#endif
 	if (unlikely(rc))
 		return rc;
 
@@ -1762,7 +1784,7 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	do {
 		rc = uk_pal_pte_read(pt_vaddr, lvl, pte_idx, &pte);
 		if (unlikely(rc))
-			return rc;
+			goto out;
 
 		if (UK_PAL_PT_Lx_PTE_PRESENT(pte, lvl)) {
 
@@ -1771,8 +1793,10 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			 */
 			if (!UK_PAL_PAGE_Lx_IS(pte, lvl)) {
 				if ((flags & UK_PAGING_PAGE_FLAG_FORCE_SIZE) &&
-				    lvl == to_lvl)
-					return -EFAULT;
+				    lvl == to_lvl) {
+					rc = -EFAULT;
+					goto out;
+				}
 
 				pt_vaddr = pgarch_pt_pte_to_vaddr(pt, pte, lvl);
 
@@ -1806,8 +1830,10 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			 * aligned to the current vaddr).
 			 */
 			if ((flags & UK_PAGING_PAGE_FLAG_FORCE_SIZE) &&
-			    lvl != to_lvl)
-				return -EFAULT;
+			    lvl != to_lvl) {
+				rc = -EFAULT;
+				goto out;
+			}
 
 			if ((page_size > len) ||
 			    (!UK_PAL_PAGE_Lx_ALIGNED(vaddr, lvl))) {
@@ -1817,7 +1843,7 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 					UK_PAL_PAGE_Lx_ALIGN_DOWN(vaddr, lvl),
 					lvl);
 				if (unlikely(rc))
-					return rc;
+					goto out;
 
 				continue;
 			}
@@ -1836,7 +1862,7 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 			rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx, new_pte);
 			if (unlikely(rc))
-				return rc;
+				goto out;
 
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
 			if (q_unmap) {
@@ -1957,7 +1983,7 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			while (i++ < UK_PAL_PT_Lx_PTES(plvl) - 1) {
 				rc = uk_pal_pte_read(pt_vaddr, plvl, i, &pte);
 				if (unlikely(rc))
-					return rc;
+					goto out;
 
 				if (pte != UK_PAL_PT_Lx_PTE_INVALID(plvl)) {
 					skip_pt_free = 1;
@@ -1972,7 +1998,7 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			do {
 				rc = uk_pal_pte_read(pt_vaddr, plvl, i, &pte);
 				if (unlikely(rc))
-					return rc;
+					goto out;
 
 				if (pte != UK_PAL_PT_Lx_PTE_INVALID(plvl)) {
 					skip_pt_free = 1;
@@ -1990,7 +2016,7 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx,
 					      UK_PAL_PT_Lx_PTE_INVALID(lvl));
 			if (unlikely(rc))
-				return rc;
+				goto out;
 
 			pg_mark_stale_global(pt);
 			if (vaddr != UK_PAL_VADDR_INV && pt == pg_active_pt)
@@ -2017,6 +2043,8 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 	} while (1);
 
+	rc = 0;
+out:
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
 	if (q_unmap && local_flushes > 64UL)
 		ukplat_smp_flush_local();
@@ -2024,7 +2052,7 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	if (vaddr == UK_PAL_VADDR_INV && pt == pg_active_pt)
 		uk_pal_tlb_flush();
 
-	return 0;
+	return rc;
 }
 
 int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
@@ -2136,7 +2164,7 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	do {
 		rc = uk_pal_pte_read(pt_vaddr, lvl, pte_idx, &pte);
 		if (unlikely(rc))
-			return rc;
+			goto out;
 
 		if (UK_PAL_PT_Lx_PTE_PRESENT(pte, lvl)) {
 			/* Check if there is a page table at this PTE. In that
@@ -2144,8 +2172,10 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			 */
 			if (!UK_PAL_PAGE_Lx_IS(pte, lvl)) {
 				if ((flags & UK_PAGING_PAGE_FLAG_FORCE_SIZE) &&
-				    lvl == to_lvl)
-					return -EFAULT;
+				    lvl == to_lvl) {
+					rc = -EFAULT;
+					goto out;
+				}
 
 				pt_vaddr = pgarch_pt_pte_to_vaddr(pt, pte, lvl);
 
@@ -2176,8 +2206,10 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			 * aligned to the current vaddr).
 			 */
 			if ((flags & UK_PAGING_PAGE_FLAG_FORCE_SIZE) &&
-			    lvl != to_lvl)
-				return -EFAULT;
+			    lvl != to_lvl) {
+				rc = -EFAULT;
+				goto out;
+			}
 
 			if ((page_size > len) ||
 			    (!UK_PAL_PAGE_Lx_ALIGNED(vaddr, lvl))) {
@@ -2187,7 +2219,7 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 					UK_PAL_PAGE_Lx_ALIGN_DOWN(vaddr, lvl),
 					lvl);
 				if (unlikely(rc))
-					return rc;
+					goto out;
 
 				continue;
 			}
@@ -2205,13 +2237,8 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			if (new_pte != pte) {
 				rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx,
 						      new_pte);
-				if (unlikely(rc)) {
-#if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
-					if (local_attr && local_flushes > 64UL)
-						ukplat_smp_flush_local();
-#endif
-					return rc;
-				}
+				if (unlikely(rc))
+					goto out;
 
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
 				if (local_attr) {
@@ -2277,6 +2304,8 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 	} while (1);
 
+	rc = 0;
+out:
 #if defined(CONFIG_UKPLAT_SMP_SYNC) && defined(__x86_64__)
 	if (local_attr && local_flushes > 64UL)
 		ukplat_smp_flush_local();
@@ -2284,7 +2313,7 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	if (vaddr == UK_PAL_VADDR_INV && pt == pg_active_pt)
 		uk_pal_tlb_flush();
 
-	return 0;
+	return rc;
 }
 
 int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
