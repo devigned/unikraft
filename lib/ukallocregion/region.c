@@ -135,8 +135,10 @@ static int allocregion_posix_memalign(struct uk_alloc *a, void **memptr,
 static void allocregion_free(struct uk_alloc *a __maybe_unused,
 			     void *ptr __maybe_unused)
 {
+#if !__INTERRUPTSAFE__
 	uk_pr_debug("%p: Releasing of memory is not supported by ukallocregion\n",
 		    a);
+#endif
 
 	/* Count a free operation but do not release memory from stats */
 	uk_alloc_stats_count_free(a, ptr, 0);

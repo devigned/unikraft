@@ -58,21 +58,33 @@ int uk_file_finref_try_acquire(struct uk_file_finref *r)
 }
 
 static inline
+int uk_file_finref_release_strong(struct uk_file_finref *r)
+{
+	return uk_swrefcount_release_strong(&r->cnt);
+}
+
+static inline
 int uk_file_finref_release(struct uk_file_finref *r)
 {
 	return uk_swrefcount_release(&r->cnt);
 }
 
-/* Run the finalizers in list @fin */
 static inline
-void uk_file_finref_run(struct uk_file_finalize_cb *fin)
+void uk_file_finref_finish(struct uk_file_finref *r)
 {
-	while (fin) {
-		/* The call might free fin, read next before */
-		struct uk_file_finalize_cb *next = fin->next;
+	for (;;) {
+		struct uk_file_finalize_cb *cb;
 
-		fin->fin(fin->arg);
-		fin = next;
+		uk_mutex_lock(&r->lock);
+		cb = r->fins;
+		if (cb) {
+			r->fins = cb->next;
+			cb->next = NULL;
+		}
+		uk_mutex_unlock(&r->lock);
+		if (!cb)
+			break;
+		cb->fin(cb->arg);
 	}
 }
 
@@ -94,18 +106,22 @@ void uk_file_finref_register(struct uk_file_finref *r,
 }
 
 static inline
-void uk_file_finref_unregister(struct uk_file_finref *r,
-			       struct uk_file_finalize_cb *cb)
+int uk_file_finref_unregister(struct uk_file_finref *r,
+			      struct uk_file_finalize_cb *cb)
 {
-	if (uk_refcount_read(&r->cnt.strong)) {
-		struct uk_file_finalize_cb **p;
+	struct uk_file_finalize_cb **p;
+	int found = 0;
 
-		uk_mutex_lock(&r->lock);
-		for (p = &r->fins; *p && *p != cb; p = &(*p)->next);
-		if (*p)
-			*p = (*p)->next;
-		uk_mutex_unlock(&r->lock);
+	uk_mutex_lock(&r->lock);
+	for (p = &r->fins; *p && *p != cb; p = &(*p)->next)
+		;
+	if (*p) {
+		*p = (*p)->next;
+		cb->next = NULL;
+		found = 1;
 	}
+	uk_mutex_unlock(&r->lock);
+	return found;
 }
 
 #endif /* __UKFILE_FINAL_H__ */

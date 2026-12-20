@@ -77,10 +77,18 @@ extern "C" {
 
 #endif	/* CONFIG_LIBUKLOCK_TICKETLOCK */
 
+#if CONFIG_UKPLAT_SMP_SYNC && !defined(__aarch64__) && \
+    !defined(CONFIG_LIBUKLOCK_TICKETLOCK)
+#include <uk/plat/smp.h>
+#define _uk_spin_lock_disabled(lock)		uk_smp_spin_lock_raw(lock)
+#else
+#define _uk_spin_lock_disabled(lock)		uk_spin_lock(lock)
+#endif
+
 #define uk_spin_lock_irq(lock)						\
 	do {								\
 		uk_lcpu_disable_irq();				\
-		uk_spin_lock(lock);					\
+		_uk_spin_lock_disabled(lock);				\
 	} while (0)
 
 #define uk_spin_unlock_irq(lock)					\
@@ -99,7 +107,7 @@ extern "C" {
 #define uk_spin_lock_irqsave(lock, flags)				\
 	do {								\
 		flags = uk_lcpu_save_irqf();			\
-		uk_spin_lock(lock);					\
+		_uk_spin_lock_disabled(lock);				\
 	} while (0)
 
 #define uk_spin_unlock_irqrestore(lock, flags)				\

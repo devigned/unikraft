@@ -26,6 +26,12 @@ config HAVE_SMP
 	select LIBUKINTCTLR_APIC if (ARCH_X86_64 && UKPLAT_CPU_MAXCOUNT > 1)
 	select LIBUKACPI if ARCH_X86_64
 
+# The platform implements <uk/plat/smp.h>: the memory code locks, and
+# synchronises the CPUs' translations, only then.
+config UKPLAT_SMP_SYNC
+	bool
+	depends on HAVE_SMP
+
 config ENFORCE_W_XOR_X
 	bool "Enforce W^X"
 	depends on LIBUKPAGING && ARCH_ARM_64
