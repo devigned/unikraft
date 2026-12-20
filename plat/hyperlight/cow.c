@@ -38,11 +38,18 @@
 #endif
 #include <uk/event.h>
 #include <uk/lcpu.h>
+#if CONFIG_UKPLAT_SMP_SYNC
+#include <uk/plat/smp.h>
+#include <hyperlight/smp.h>
+#endif
 
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
 
 static int cow_initialized;
+#if CONFIG_UKPLAT_SMP_SYNC
+static uk_smp_lock_t cow_lock = UK_SMP_LOCK_INITIALIZER();
+#endif
 
 /*
  * Convert a guest physical address (GPA) in the scratch region to
@@ -306,6 +313,10 @@ static int cow_handle_fault(__u64 fault_addr, unsigned long error_code)
 	__u64 pte_addr, pte;
 	__u64 new_gpa, new_gva;
 	__u64 page_base, new_pte;
+#if CONFIG_UKPLAT_SMP_SYNC
+	unsigned long irqf = 0;
+	int locked = __atomic_load_n(&hl_smp_aps_started, __ATOMIC_ACQUIRE);
+#endif
 
 #if defined(__x86_64__)
 	/*
@@ -330,13 +341,37 @@ static int cow_handle_fault(__u64 fault_addr, unsigned long error_code)
 		return 0;
 #endif
 
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (locked)
+		irqf = uk_smp_lock(&cow_lock);
+#endif
+
 	pte_addr = cow_walk_to_pte(fault_addr);
-	if (!pte_addr)
+	if (!pte_addr) {
+#if CONFIG_UKPLAT_SMP_SYNC
+		if (locked)
+			uk_smp_unlock(&cow_lock, irqf);
+#endif
 		return 0;
+	}
 
 	pte = cow_read_pte(pte_addr);
-	if (!(pte & PTE_AVL_COW))
+	if (!(pte & PTE_AVL_COW)) {
+#if CONFIG_UKPLAT_SMP_SYNC
+		if (locked) {
+			int writable =
+#if defined(__x86_64__)
+				(pte & PTE_PRESENT) && (pte & PTE_RW);
+#elif defined(__aarch64__)
+				(pte & PTE_PRESENT) && !(pte & PTE_AP_RO);
+#endif
+			uk_smp_unlock(&cow_lock, irqf);
+			if (writable)
+				return 1;
+		}
+#endif
 		return 0;
+	}
 
 	/* Allocate, copy, remap */
 	new_gpa = hl_scratch_alloc_pages(1);
@@ -350,6 +385,10 @@ static int cow_handle_fault(__u64 fault_addr, unsigned long error_code)
 	new_pte = cow_pte_writable(new_gpa |
 				   (pte & ~(PTE_ADDR_MASK | PTE_AVL_COW)));
 	cow_set_pte(pte_addr, page_base, new_pte);
+#if CONFIG_UKPLAT_SMP_SYNC
+	if (locked)
+		uk_smp_unlock(&cow_lock, irqf);
+#endif
 	return 1;
 }
 

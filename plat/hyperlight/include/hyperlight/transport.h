@@ -38,6 +38,8 @@
 #define __HYPERLIGHT_TRANSPORT_H__
 
 #include <uk/arch/types.h>
+#include <uk/config.h>
+#include <uk/plat/smp.h>
 
 /* Message kinds (hyperlight-common transport.rs MsgKind). */
 #define HL_MSG_REQUEST			0x01
@@ -62,6 +64,36 @@ int hl_transport_init(void);
  * (hl_transport_abandon(), transport.c).
  */
 int hl_transport_ready(void);
+
+/*
+ * Whether this CPU is barred from the transport: with HYPERLIGHT_SMP,
+ * the rings and the state around them (stdin buffer, async batch) are
+ * the BSP's alone.  Callers check it before taking any lock.
+ */
+static inline int hl_transport_barred(void)
+{
+#if CONFIG_HYPERLIGHT_SMP
+	return ukplat_smp_idx() != 0;
+#else
+	return 0;
+#endif
+}
+
+#if CONFIG_HYPERLIGHT_SMP
+extern int hl_smp_aps_started;
+#endif
+
+/* Whether secondary vCPUs have started, enabling per-vCPU synchronous
+ * socket calls on all vCPUs without pinning BSP callers.
+ */
+static inline int hl_smp_is_active(void)
+{
+#if CONFIG_HYPERLIGHT_SMP
+	return __atomic_load_n(&hl_smp_aps_started, __ATOMIC_ACQUIRE) != 0;
+#else
+	return 0;
+#endif
+}
 
 /**
  * Mark the rings lost, as ring state the guest cannot account for does:
@@ -170,5 +202,20 @@ int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len, int bytes);
  *         use (hl_transport_ready() is 0).
  */
 int hl_transport_init_complete(void);
+
+/**
+ * The vCPUs the transport arena is sized for: 1 unless an SMP host set
+ * HL_SCRATCH_NUM_VCPUS_OFF.  Valid after hl_transport_init().
+ */
+__u64 hl_transport_num_vcpus(void);
+
+/**
+ * The 64-byte start block and IPI control of vCPU @id in the arena, or
+ * NULL with one vCPU or @id out of range.  Start block: entry, resume,
+ * sp, percpu (GS base), arg.  IPI control: send_mask, hvf_pending,
+ * park_deadline_ns.
+ */
+volatile __u64 *hl_transport_start_block(__u64 id);
+volatile __u64 *hl_transport_ipi_control(__u64 id);
 
 #endif /* __HYPERLIGHT_TRANSPORT_H__ */

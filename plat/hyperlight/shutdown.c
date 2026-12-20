@@ -25,6 +25,14 @@
 #include <uk/print.h>
 #include <uk/plat/common/bootinfo.h>
 
+#include <uk/plat/smp.h>
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+#include <uk/sched.h>
+#include <uk/wait.h>
+#endif
+#if CONFIG_HYPERLIGHT_SMP_TEST
+#include <hyperlight/smp.h>
+#endif
 #include <hyperlight/dispatch.h>
 #include <hyperlight/hcall.h>
 #include <hyperlight/outb.h>
@@ -56,12 +64,23 @@ extern int hostsock_rescan_events(void);
  * This is the bare halt: no result is pushed and no shutdown work is
  * done.  hyperlight_halt_boot_done() ends boot with it.
  */
-static void __noreturn hyperlight_halt_to_host(void)
+static void __noreturn hyperlight_halt_to_host(__u64 value)
 {
 #if defined(__x86_64__)
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	/* The host retains an image-backed stack for the next dispatch.
+	 * The yield thread or the shutdown worker may be on a heap stack.
+	 * Dispatch installs its own scratch stack before its first push.
+	 */
+	static __u8 entry_stack[4096] __align(16);
+#endif
 	__asm__ volatile(
-		/* Hyperlight checks RSP alignment after halt */
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+		"cli\n\t"
+		"movq %1, %%rsp\n\t"
+#else
 		"andq $~0xf, %%rsp\n\t"
+#endif
 		"movq %0, %%rax\n\t"
 		"movw $108, %%dx\n\t"
 		"outl %%eax, %%dx\n\t"
@@ -70,25 +89,44 @@ static void __noreturn hyperlight_halt_to_host(void)
 		/* "memory": what the guest stored before the halt is in the
 		 * snapshot the host may take next (hl_booted, say).
 		 */
-		: : "r"((__u64)hyperlight_dispatch_function)
+		: : "r"(value)
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+		  , "r"(entry_stack + sizeof(entry_stack))
+#endif
 		: "rax", "rdx", "memory"
 	);
 #elif defined(__aarch64__)
 	extern __u64 hl_halt_tpidr_el0;	/* arm/entry64.S */
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	/* The host retains an image-backed stack for the next dispatch.
+	 * The yield thread or the shutdown worker may be on a heap stack.
+	 * Dispatch installs its own scratch stack before its first push.
+	 */
+	static __u8 entry_stack[4096] __align(16);
+#endif
 
 	__asm__ volatile(
 		"mrs x9, tpidr_el0\n\t"
 		"str x9, [%2]\n\t"
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+		"msr daifset, #0xf\n\t"
+		"mov x9, %3\n\t"
+		"mov sp, x9\n\t"
+#else
 		"mov x9, sp\n\t"
 		"and x9, x9, #~0xf\n\t"
+#endif
 		"msr sp_el0, x9\n\t"
 		"msr spsel, #0\n\t"
 		"mov x0, %0\n\t"
 		"str x0, [%1]\n\t"
 		"1: b 1b\n\t"
-		: : "r"((__u64)hyperlight_dispatch_function),
+		: : "r"(value),
 		    "r"(HL_IO_PAGE_GVA + 8 * HYPERLIGHT_PORT_HALT),
 		    "r"(&hl_halt_tpidr_el0)
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+		  , "r"(entry_stack + sizeof(entry_stack))
+#endif
 		: "x0", "x9", "memory"
 	);
 #endif
@@ -128,7 +166,7 @@ void __noreturn hyperlight_halt_boot_done(void)
 	if (hl_transport_init_complete() < 0)
 		uk_pr_err("transport: cannot ready the rings for the boot snapshot\n");
 	hl_booted = 1;
-	hyperlight_halt_to_host();
+	hyperlight_halt_to_host((__u64)hyperlight_dispatch_function);
 }
 
 /* ── Exit status ─────────────────────────────────────────────────── */
@@ -173,6 +211,36 @@ static void hyperlight_report_exit(void)
 	(void)hl_hcall_int("Exited", p, 1, &out);
 }
 
+static int hyperlight_crash(void);
+static int hyperlight_shutdown(void);
+
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+static unsigned int ap_shutdown;
+static struct uk_waitq ap_shutdown_wait;
+
+static __noreturn void bsp_shutdown(void)
+{
+	uk_waitq_wait_event(&ap_shutdown_wait,
+			    __atomic_load_n(&ap_shutdown, __ATOMIC_ACQUIRE));
+	hyperlight_shutdown();
+	UK_BUG();
+}
+
+int hyperlight_ap_shutdown_init(void)
+{
+	struct uk_thread *t;
+
+	uk_waitq_init(&ap_shutdown_wait);
+	t = uk_sched_thread_create_fn0(uk_sched_current(), bsp_shutdown,
+				       0, 0, false, false, "hl-shutdown",
+				       NULL, NULL);
+	if (!t)
+		return -ENOMEM;
+	uk_thread_pin(t);
+	return 0;
+}
+#endif
+
 static int hyperlight_shutdown(void)
 {
 	/*
@@ -195,13 +263,32 @@ static int hyperlight_shutdown(void)
 	 * action, in an entry that may not allow a host call, finds the transport
 	 * already abandoned or the canary already checked.
 	 */
+#if CONFIG_HYPERLIGHT_SMP
+	if (unlikely(ukplat_smp_idx() != 0)) {
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+		/* The BSP owns the terminal reply. We are not the idle
+		 * thread and cannot enter the AP park trampoline here.
+		 */
+		__atomic_store_n(&ap_shutdown, 1, __ATOMIC_RELEASE);
+		uk_waitq_wake_up(&ap_shutdown_wait);
+		for (;;) {
+			ukplat_smp_poll();
+			uk_arch_spinwait();
+		}
+#else
+		uk_pr_crit("Shutdown on CPU %u: only CPU 0 may shut down\n",
+			   ukplat_smp_idx());
+		hyperlight_crash();
+#endif
+	}
+#endif /* CONFIG_HYPERLIGHT_SMP */
 	if (unlikely(!hyperlight_boot_stack_intact()))
 		hyperlight_boot_stack_crash();
 	hyperlight_report_exit();
 	if (!hyperlight_booted())
 		hyperlight_halt_boot_done();
 	hyperlight_dispatch_push_empty_result();
-	hyperlight_halt_to_host();
+	hyperlight_halt_to_host(0);
 }
 
 /* Port 102 is Abort.  Since Hyperlight 0.17 the word carries up to three
@@ -213,6 +300,19 @@ static int hyperlight_shutdown(void)
  */
 static int hyperlight_crash(void)
 {
+#if CONFIG_HYPERLIGHT_SMP_TEST
+	/* An AP that crashes stops here; the test's BSP times out and
+	 * prints the AP's report.
+	 */
+	if (ukplat_smp_idx() != 0) {
+#if defined(__x86_64__)
+		for (;;)
+			__asm__ __volatile__("cli; hlt");
+#elif defined(__aarch64__)
+		hl_smp_park(0);
+#endif
+	}
+#endif /* CONFIG_HYPERLIGHT_SMP_TEST */
 	hyperlight_out32(102, 0x0000FF01);
 	__builtin_unreachable();
 }
@@ -230,9 +330,21 @@ void __noreturn hyperlight_boot_stack_crash(void)
 	__builtin_unreachable();
 }
 
+static int hyperlight_restart(void)
+{
+#if CONFIG_HYPERLIGHT_SMP
+	/* A crash may request reboot with locks held. It is not a clean
+	 * shutdown; never enqueue work on, or report success for, that AP.
+	 */
+	if (ukplat_smp_idx())
+		return hyperlight_crash();
+#endif
+	return hyperlight_shutdown();
+}
+
 static const struct uk_pm_ops hyperlight_pm_ops = {
 	.syshalt    = hyperlight_shutdown,
-	.sysrestart = hyperlight_shutdown,
+	.sysrestart = hyperlight_restart,
 	.syscrash   = hyperlight_crash,
 };
 

@@ -15,11 +15,14 @@
  * (GetWallClockNs) and moves the epoch; the monotonic clock is untouched
  * so pending timers keep their meaning.
  */
+extern unsigned long hl_async_poll_pending;
+
 void hyperlight_time_resync(void);
 /* hyperlight_time_resync() with the host's wall clock (ns) in hand. */
 void hyperlight_time_resync_to(__u64 now);
 
 #if defined(__aarch64__)
+void hyperlight_time_fold_cpus(void);
 /**
  * Carry the monotonic clock on from where it stood when the snapshot was
  * taken, after a restore.  The arm64 counter is not part of the restored
@@ -39,6 +42,8 @@ void hyperlight_time_restore(void);
  * behind where the clock stood.
  */
 void hyperlight_time_continue(int restored);
+#else
+static inline void hyperlight_time_fold_cpus(void) {}
 #endif
 
 #endif /* __HYPERLIGHT_TIME_H__ */

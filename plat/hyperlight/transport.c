@@ -24,9 +24,13 @@
 #include <uk/assert.h>
 #include <uk/essentials.h>
 #include <uk/print.h>
+#include <uk/plat/smp.h>
 
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
+#if CONFIG_HYPERLIGHT_SMP
+#include <hyperlight/smp.h>
+#endif
 #include <hyperlight/transport.h>
 #include <hyperlight/postcard.h>
 
@@ -79,11 +83,32 @@ struct msg_header {
 
 UK_CTASSERT(sizeof(struct msg_header) == HL_MSG_HEADER_SIZE);
 
-static struct vq g2h, h2g;
+/*
+ * A G2H lane: one vCPU's ring and pool.  Each vCPU notifies on its own,
+ * and the host serves the notifying vCPU's ring.  Lane 0 is the BSP's
+ * and carries guest function results; an AP's carries host calls and
+ * logs only.  A lane is driven by its own CPU, with interrupts off
+ * (hcall.c), so it needs no lock.
+ */
+struct g2h_lane {
+	struct vq q;
+	__u8 *req;		/* request half of the pool */
+	__u8 *reply;		/* reply half */
+	__u32 next_cid;
+	__u64 generation;	/* AP lanes: the one their cursors are for */
+};
 
-static __u8 *g2h_req;		/* request half of the G2H pool */
-static __u8 *g2h_reply;		/* reply half */
-static __u64 g2h_half;		/* bytes in each half */
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+#define HL_LANES	HL_MAX_VCPUS
+#else
+#define HL_LANES	1
+#endif
+
+static struct g2h_lane lanes[HL_LANES];
+static __u64 nlanes;		/* lanes attached */
+static struct vq h2g;
+
+static __u64 g2h_half;		/* bytes in each half of a pool */
 
 static __u8 *h2g_pool;
 static __u64 h2g_buf_size;
@@ -91,12 +116,13 @@ static __u64 h2g_slots;
 static __u16 h2g_bufs;		/* receive buffers posted at a time */
 
 static volatile __u64 *mbx;	/* initialisation mailbox */
+static __u64 nvcpus = 1;	/* vCPUs the arena is sized for */
+static __u8 *smp_ctl;		/* start blocks, then IPI controls */
 
 /* Mailbox values (hyperlight-common transport.rs MailboxValue). */
 #define HL_MBX_INIT_PENDING	0
 #define HL_MBX_INIT_COMPLETE	1
 
-static __u32 next_cid = 1;
 static __u64 generation;
 static int transport_ready;	/* init succeeded */
 static int transport_broken;	/* rings unusable: hl_transport_abandon() */
@@ -220,23 +246,33 @@ static void vq_notify(void)
 	 * are visible after it.
 	 */
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if CONFIG_HYPERLIGHT_SMP && defined(__x86_64__)
+	hl_smp_notify_virtq();
+#else
 	hyperlight_out32(HYPERLIGHT_PORT_VIRTQ_NOTIFY, 0);
+#endif
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
 /* ── Pools ─────────────────────────────────────────────────────── */
 
-/* Retire every G2H chain the host has completed. */
-static int g2h_reclaim(void)
+/* Retire every chain the host has completed on lane @l. */
+static int lane_reclaim(struct g2h_lane *l)
 {
 	__u16 id;
 	__u32 len;
 	int rc;
 
-	while ((rc = vq_poll_used(&g2h, &id, &len)) > 0)
-		if (id == result_id)
+	while ((rc = vq_poll_used(&l->q, &id, &len)) > 0)
+		if (l == &lanes[0] && id == result_id)
 			result_id = -1;
 	return rc;
+}
+
+/* The BSP's G2H. */
+static int g2h_reclaim(void)
+{
+	return lane_reclaim(&lanes[0]);
 }
 
 static __u8 *h2g_buf(__u16 i)
@@ -264,6 +300,25 @@ static int h2g_prefill(void)
 	return 0;
 }
 
+__u64 hl_transport_num_vcpus(void)
+{
+	return nvcpus;
+}
+
+volatile __u64 *hl_transport_start_block(__u64 id)
+{
+	if (!smp_ctl || id >= nvcpus)
+		return __NULL;
+	return (volatile __u64 *)(smp_ctl + 64 * id);
+}
+
+volatile __u64 *hl_transport_ipi_control(__u64 id)
+{
+	if (!smp_ctl || id >= nvcpus)
+		return __NULL;
+	return (volatile __u64 *)(smp_ctl + 64 * (nvcpus + id));
+}
+
 /* ── Init ──────────────────────────────────────────────────────── */
 
 static __u64 meta(__u64 off)
@@ -285,6 +340,7 @@ int hl_transport_init(void)
 	__u64 h2g_size = meta(HL_SCRATCH_H2G_QUEUE_SIZE_OFF);
 	__u64 h2g_pages = meta(HL_SCRATCH_H2G_POOL_PAGES_OFF);
 	__u64 base_gpa, arena_end, h2g_ring, mbx_off, g2h_pool, end;
+	__u64 smp_start_off = 0;
 	__u8 *arena;
 
 	h2g_buf_size = meta(HL_SCRATCH_H2G_BUFFER_SIZE_OFF);
@@ -329,8 +385,26 @@ int hl_transport_init(void)
 	/* TransportArena::new */
 	h2g_ring = ALIGN_UP(vq_ring_len(g2h_size), VQ_DESC_ALIGN);
 	mbx_off = ALIGN_UP(h2g_ring + vq_ring_len(h2g_size), sizeof(__u64));
-	g2h_pool = ALIGN_UP(mbx_off + sizeof(__u64), HL_PAGE);
-	end = g2h_pool + (g2h_pages + h2g_pages) * HL_PAGE;
+	g2h_pool = mbx_off + sizeof(__u64);
+	/* TransportArena::new_smp: with N > 1 vCPUs, the other N-1 G2H
+	 * rings, then N start blocks and N IPI controls, precede the pools;
+	 * the other G2H pools follow H2G's.  One vCPU moves nothing.
+	 */
+	nvcpus = meta(HL_SCRATCH_NUM_VCPUS_OFF);
+	if (!nvcpus)
+		nvcpus = 1;
+	if (nvcpus > HL_MAX_VCPUS) {
+		uk_pr_err("transport: %lu vCPUs\n", (unsigned long)nvcpus);
+		return -1;
+	}
+	if (nvcpus > 1) {
+		g2h_pool = ALIGN_UP(g2h_pool, VQ_DESC_ALIGN) + (nvcpus - 1) *
+			   ALIGN_UP(vq_ring_len(g2h_size), VQ_DESC_ALIGN);
+		smp_start_off = ALIGN_UP(g2h_pool, 64);
+		g2h_pool = smp_start_off + 2 * 64 * nvcpus;
+	}
+	g2h_pool = ALIGN_UP(g2h_pool, HL_PAGE);
+	end = g2h_pool + (nvcpus * g2h_pages + h2g_pages) * HL_PAGE;
 	/* The arena must end where the host's placement allows
 	 * (hl_scratch_transport_end_for).  A host that reserves fewer top or
 	 * gap pages than this kernel (scratch_top.h) fails here; one that
@@ -343,15 +417,36 @@ int hl_transport_init(void)
 		return -1;
 	}
 
-	vq_attach(&g2h, arena, g2h_size);
+	if (nvcpus > 1)
+		smp_ctl = arena + smp_start_off;
+	vq_attach(&lanes[0].q, arena, g2h_size);
 	vq_attach(&h2g, arena + h2g_ring, h2g_size);
 	mbx = (volatile __u64 *)(arena + mbx_off);
 
 	g2h_half = g2h_pages * HL_PAGE / 2;
-	g2h_req = arena + g2h_pool;
-	g2h_reply = g2h_req + g2h_half;
+	lanes[0].req = arena + g2h_pool;
+	lanes[0].reply = lanes[0].req + g2h_half;
+	lanes[0].next_cid = 1;
 
 	h2g_pool = arena + g2h_pool + g2h_pages * HL_PAGE;
+	generation = meta(HL_SCRATCH_GENERATION_OFF);
+	nlanes = 1;
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	/* Lane v: ring v-1 after the mailbox, pool v-1 after H2G's. */
+	for (; nlanes < nvcpus; nlanes++) {
+		struct g2h_lane *l = &lanes[nlanes];
+		__u64 ring = ALIGN_UP(mbx_off + sizeof(__u64), VQ_DESC_ALIGN) +
+			     (nlanes - 1) *
+			     ALIGN_UP(vq_ring_len(g2h_size), VQ_DESC_ALIGN);
+
+		vq_attach(&l->q, arena + ring, g2h_size);
+		l->req = h2g_pool + h2g_pages * HL_PAGE +
+			 (nlanes - 1) * g2h_pages * HL_PAGE;
+		l->reply = l->req + g2h_half;
+		l->next_cid = 1;
+		l->generation = generation;
+	}
+#endif
 	h2g_slots = h2g_pages * HL_PAGE / h2g_buf_size;
 	h2g_bufs = MIN(h2g_size, h2g_slots);
 	if (!h2g_bufs || h2g_prefill() < 0) {
@@ -360,7 +455,6 @@ int hl_transport_init(void)
 	}
 
 	transport_ready = 1;
-	generation = meta(HL_SCRATCH_GENERATION_OFF);
 	return 0;
 }
 
@@ -375,7 +469,7 @@ static void transport_refresh(void)
 	if (generation == current)
 		return;
 
-	vq_attach(&g2h, (__u8 *)g2h.desc, g2h.size);
+	vq_attach(&lanes[0].q, (__u8 *)lanes[0].q.desc, lanes[0].q.size);
 	vq_attach(&h2g, (__u8 *)h2g.desc, h2g.size);
 	for (i = 0; i < h2g_bufs; i++)
 		h2g.id_num[h2g.size - 1 - i] = 1;
@@ -385,12 +479,45 @@ static void transport_refresh(void)
 	generation = current;
 }
 
+/*
+ * This CPU's lane, NULL if it has none.  An AP's cursors are discarded
+ * when the generation moves, as the BSP's are (transport_refresh()):
+ * the host starts every G2H ring empty.
+ */
+static struct g2h_lane *this_lane(void)
+{
+#if CONFIG_HYPERLIGHT_SMP_SCHED
+	__u64 cpu = ukplat_smp_idx();
+	struct g2h_lane *l;
+	__u64 current;
+
+	if (cpu) {
+		if (cpu >= nlanes)
+			return NULL;
+		l = &lanes[cpu];
+		current = meta(HL_SCRATCH_GENERATION_OFF);
+		if (l->generation != current) {
+			vq_attach(&l->q, (__u8 *)l->q.desc, l->q.size);
+			l->generation = current;
+		}
+		return l;
+	}
+#endif
+	if (hl_transport_barred())
+		return NULL;
+	transport_refresh();
+	return &lanes[0];
+}
+
 int hl_transport_ready(void)
 {
+	/* The BSP drives lane 0 and H2G; an AP only its own lane, and only
+	 * with HYPERLIGHT_SMP_SCHED.  The host serves the notifying vCPU's
+	 * ring.
+	 */
 	if (!transport_ready || transport_broken)
 		return 0;
-	transport_refresh();
-	return 1;
+	return this_lane() != NULL;
 }
 
 void hl_transport_abandon(void)
@@ -430,18 +557,18 @@ static int result_queued(void)
 }
 
 /*
- * Ready G2H for a new chain: retire the completed ones and pick a free
- * descriptor ID, -1 while a result is queued.
+ * Ready lane @l for a new chain: retire the completed ones and pick a
+ * free descriptor ID, -1 while a result is queued on the BSP's.
  */
-static int g2h_begin(void)
+static int g2h_begin(struct g2h_lane *l)
 {
 	int id;
 
-	if (g2h_reclaim() < 0)
+	if (lane_reclaim(l) < 0)
 		transport_lost("corrupt G2H completion");
-	if (result_id >= 0)
+	if (l == &lanes[0] && result_id >= 0)
 		return -1;
-	id = vq_free_id(&g2h);
+	id = vq_free_id(&l->q);
 	if (id < 0)
 		transport_lost("no free G2H descriptor");
 	return id;
@@ -462,9 +589,13 @@ static void put_header(__u8 *at, __u8 kind, __u32 cid, __u32 payload_len,
 
 __u8 *hl_transport_request_buf(void)
 {
-	if (!hl_transport_ready() || result_queued())
+	struct g2h_lane *l;
+
+	if (!hl_transport_ready() || !(l = this_lane()))
 		return NULL;
-	return g2h_req + HL_MSG_HEADER_SIZE;
+	if (l == &lanes[0] && result_queued())
+		return NULL;
+	return l->req + HL_MSG_HEADER_SIZE;
 }
 
 __u64 hl_transport_payload_cap(void)
@@ -476,40 +607,43 @@ int hl_transport_call(__u64 payload_len, __u64 control_len,
 		      const __u8 **reply, __u64 *reply_len, __u64 *reply_control)
 {
 	struct msg_header h;
-	__u64 addr[2] = { (__u64)g2h_req, (__u64)g2h_reply };
+	struct g2h_lane *l;
+	__u64 addr[2];
 	__u32 len[2] = { HL_MSG_HEADER_SIZE + payload_len, g2h_half };
 	__u16 flags[2] = { 0, VQ_DESC_F_WRITE };
 	__u32 cid, written;
 	__u16 used_id;
 	int id;
 
-	if (unlikely(!hl_transport_ready() ||
+	if (unlikely(!hl_transport_ready() || !(l = this_lane()) ||
 		     payload_len > g2h_half - HL_MSG_HEADER_SIZE ||
 		     control_len > payload_len))
 		return HL_TRANSPORT_NOT_SENT;
-	id = g2h_begin();
+	id = g2h_begin(l);
 	if (id < 0)
 		return HL_TRANSPORT_NOT_SENT;
 
 	/* Correlation IDs are nonzero. */
-	cid = next_cid++;
-	if (!next_cid)
-		next_cid = 1;
+	cid = l->next_cid++;
+	if (!l->next_cid)
+		l->next_cid = 1;
 
-	put_header(g2h_req, HL_MSG_REQUEST, cid, payload_len, control_len);
-	if (vq_submit(&g2h, id, addr, len, flags, 2) < 0)
+	addr[0] = (__u64)l->req;
+	addr[1] = (__u64)l->reply;
+	put_header(l->req, HL_MSG_REQUEST, cid, payload_len, control_len);
+	if (vq_submit(&l->q, id, addr, len, flags, 2) < 0)
 		return HL_TRANSPORT_NOT_SENT;
 
 	/* The host serves the call during this exit. */
 	vq_notify();
 
-	if (vq_poll_used(&g2h, &used_id, &written) <= 0 || used_id != id)
+	if (vq_poll_used(&l->q, &used_id, &written) <= 0 || used_id != id)
 		transport_lost("host call not completed");
 
 	/* What the host says it wrote is checked against the buffer it
 	 * had: every read of the reply is bounded by what follows.
 	 */
-	memcpy(&h, g2h_reply, sizeof(h));
+	memcpy(&h, l->reply, sizeof(h));
 	if (written < HL_MSG_HEADER_SIZE || written > g2h_half ||
 	    h.kind != HL_MSG_RESPONSE ||
 	    h.cid != cid || h.payload_len != written - HL_MSG_HEADER_SIZE ||
@@ -517,7 +651,7 @@ int hl_transport_call(__u64 payload_len, __u64 control_len,
 	    h.reserved[0] || h.reserved[1] || h.reserved[2])
 		return HL_TRANSPORT_BAD_REPLY;
 
-	*reply = g2h_reply + HL_MSG_HEADER_SIZE;
+	*reply = l->reply + HL_MSG_HEADER_SIZE;
 	*reply_len = h.payload_len;
 	*reply_control = h.control_len;
 	return 0;
@@ -525,37 +659,40 @@ int hl_transport_call(__u64 payload_len, __u64 control_len,
 
 int hl_transport_log(__u64 payload_len)
 {
-	__u64 addr = (__u64)g2h_req;
+	struct g2h_lane *l;
+	__u64 addr;
 	__u32 len = HL_MSG_HEADER_SIZE + payload_len;
 	__u16 flags = 0;
 	__u16 used_id;
 	__u32 written;
 	int id;
 
-	if (unlikely(!hl_transport_ready() ||
+	if (unlikely(!hl_transport_ready() || !(l = this_lane()) ||
 		     payload_len > g2h_half - HL_MSG_HEADER_SIZE))
 		return HL_TRANSPORT_NOT_SENT;
-	id = g2h_begin();
+	id = g2h_begin(l);
 	if (id < 0)
 		return HL_TRANSPORT_NOT_SENT;
 
 	/* A log carries no correlation ID: nothing answers it. */
-	put_header(g2h_req, HL_MSG_LOG, 0, payload_len, payload_len);
-	if (vq_submit(&g2h, id, &addr, &len, &flags, 1) < 0)
+	addr = (__u64)l->req;
+	put_header(l->req, HL_MSG_LOG, 0, payload_len, payload_len);
+	if (vq_submit(&l->q, id, &addr, &len, &flags, 1) < 0)
 		return HL_TRANSPORT_NOT_SENT;
 
 	/* The host logs it during this exit; the request half is the next
 	 * message's.
 	 */
 	vq_notify();
-	if (vq_poll_used(&g2h, &used_id, &written) <= 0 || used_id != id)
+	if (vq_poll_used(&l->q, &used_id, &written) <= 0 || used_id != id)
 		transport_lost("log not acknowledged");
 	return 0;
 }
 
 int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len, int bytes)
 {
-	__u64 addr = (__u64)g2h_req;
+	struct g2h_lane *l = &lanes[0];
+	__u64 addr = (__u64)l->req;
 	__u8 control[16];
 	struct hl_pc_writer w = { .buf = control, .cap = sizeof(control) };
 	__u64 control_len = len;
@@ -571,20 +708,20 @@ int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len, int bytes)
 		hl_pc_uint(&w, 0); /* contiguous */
 		control_len = w.len;
 	}
-	if (unlikely(!hl_transport_ready() || w.failed ||
+	if (unlikely(!hl_transport_ready() || hl_transport_barred() || w.failed ||
 		     len + w.len > g2h_half - HL_MSG_HEADER_SIZE))
 		return -1;
 	dlen = HL_MSG_HEADER_SIZE + w.len + len;
-	id = g2h_begin();
+	id = g2h_begin(l);
 	if (id < 0)
 		return -1;
 
-	put_header(g2h_req, HL_MSG_RESPONSE, cid, w.len + len, control_len);
+	put_header(l->req, HL_MSG_RESPONSE, cid, w.len + len, control_len);
 	if (w.len)
-		memcpy(g2h_req + HL_MSG_HEADER_SIZE, control, w.len);
+		memcpy(l->req + HL_MSG_HEADER_SIZE, control, w.len);
 	if (len)
-		memcpy(g2h_req + HL_MSG_HEADER_SIZE + w.len, payload, len);
-	if (vq_submit(&g2h, id, &addr, &dlen, &flags, 1) < 0)
+		memcpy(l->req + HL_MSG_HEADER_SIZE + w.len, payload, len);
+	if (vq_submit(&l->q, id, &addr, &dlen, &flags, 1) < 0)
 		return -1;
 	result_id = id;
 	return 0;
@@ -662,7 +799,7 @@ __s64 hl_transport_recv(__u8 *buf, __u64 cap, __u8 *kind, __u32 *cid,
 	*kind = 0;
 	*cid = 0;
 	*control_len = 0;
-	if (unlikely(!transport_ready))
+	if (unlikely(!transport_ready || hl_transport_barred()))
 		return -1;
 
 	transport_refresh();
@@ -729,7 +866,7 @@ out:
 
 int hl_transport_init_complete(void)
 {
-	if (!transport_ready)
+	if (!transport_ready || hl_transport_barred())
 		return -1;
 	*mbx = HL_MBX_INIT_PENDING;
 	/* The host builds snapshot bootstrap images independently of live

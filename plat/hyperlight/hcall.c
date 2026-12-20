@@ -16,34 +16,47 @@
 #include <uk/arch/limits.h>
 #include <uk/assert.h>
 #include <uk/essentials.h>
-#include <uk/plat/spinlock.h>
+#include <uk/lcpu.h>
+#include <uk/plat/smp.h>
 #include <uk/print.h>
+#if CONFIG_LIBUKSCHED
+#include <uk/thread.h>
+#endif
 
 #include <hyperlight/hcall.h>
+#include <hyperlight/mem.h>
 #include <hyperlight/postcard.h>
 #include <hyperlight/transport.h>
 
-/* The transport has one request/reply buffer pair. Disable preemption
- * while using it, and reject reentrant calls (including kernel logging).
+/* Each CPU has one request/reply buffer pair: its G2H lane (transport.c).
+ * Interrupts stay disabled across the call, so the caller cannot yield or
+ * migrate while using the lane, and no other CPU touches it.
  */
-static __spinlock g_hcall_lock = UKARCH_SPINLOCK_INITIALIZER();
-static int g_hcall_busy;
+#if CONFIG_HYPERLIGHT_SMP
+#define HL_HCALL_CPUS	HL_MAX_VCPUS
+#else
+#define HL_HCALL_CPUS	1
+#endif
+static int g_hcall_busy[HL_HCALL_CPUS];
 
 static int hcall_enter(unsigned long *irqf)
 {
-	ukplat_spin_lock_irqsave(&g_hcall_lock, *irqf);
-	if (g_hcall_busy) {
-		ukplat_spin_unlock_irqrestore(&g_hcall_lock, *irqf);
+	unsigned int cpu;
+
+	*irqf = uk_lcpu_save_irqf();
+	cpu = ukplat_smp_idx();
+	if (cpu >= HL_HCALL_CPUS || g_hcall_busy[cpu]) {
+		uk_lcpu_restore_irqf(*irqf);
 		return -1;
 	}
-	g_hcall_busy = 1;
+	g_hcall_busy[cpu] = 1;
 	return 0;
 }
 
 static void hcall_exit(unsigned long irqf)
 {
-	g_hcall_busy = 0;
-	ukplat_spin_unlock_irqrestore(&g_hcall_lock, irqf);
+	g_hcall_busy[ukplat_smp_idx()] = 0;
+	uk_lcpu_restore_irqf(irqf);
 }
 
 void hl_hcall_init(void)
@@ -176,6 +189,12 @@ static int read_stdin(char *out_buf, __sz buf_sz, int async)
 	struct hl_param p = { .type = HL_PV_HLINT,
 			     .i32_val = MIN(buf_sz, (__sz)4096) };
 
+	if (hl_transport_barred())
+		return -EIO;
+#if CONFIG_LIBUKSCHED
+	if (uk_thread_current())
+		uk_thread_pin(uk_thread_current());
+#endif
 	if (!buf_sz)
 		return 0;
 

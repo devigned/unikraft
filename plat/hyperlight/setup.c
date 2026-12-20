@@ -36,12 +36,14 @@
 #include <uk/lcpu.h>
 #include <uk/paging.h>
 #include <uk/plat/memory.h>
+#include <uk/plat/smp.h>
 #include <uk/plat/common/sections.h>
 #include <uk/plat/common/bootinfo.h>
 
 #include <hyperlight/console.h>
 #include <hyperlight/dispatch.h>
 #include <hyperlight/hcall.h>
+#include <hyperlight/mem.h>
 #include <hyperlight/setup.h>
 
 /* Console init provided by console.c */
@@ -135,9 +137,10 @@ static void _ukplat_entry(struct ukplat_bootinfo *bi)
 	 */
 	{
 		volatile __u8 *p;
-		/* 3 exception stacks (IST on x86), each PAGE_SIZE << order */
-		__sz total = 3UL * (__PAGE_SIZE <<
-				    CONFIG_CPU_EXCEPT_STACK_SIZE_PAGE_ORDER);
+		/* 3 exception stacks per active CPU, each PAGE_SIZE << order */
+		__sz total = (__sz)ukplat_smp_count() * 3UL *
+			     (__PAGE_SIZE <<
+			      CONFIG_CPU_EXCEPT_STACK_SIZE_PAGE_ORDER);
 		__sz i;
 
 		p = (volatile __u8 *)uk_pal_except_get_except_stack_base();
@@ -195,6 +198,10 @@ static void _ukplat_entry(struct ukplat_bootinfo *bi)
 	 * rdmsr/wrmsr of it faults with #GP.  STAR/LSTAR/SYSCALL_MASK are
 	 * declared by the host and remain writable here.
 	 */
+#if CONFIG_HYPERLIGHT_SMP
+	/* An SMP host denies every MSR write: no SYSCALL then. */
+	if (hl_scratch_num_vcpus() <= 1)
+#endif /* CONFIG_HYPERLIGHT_SMP */
 	{
 		extern void _ukplat_syscall(void);
 

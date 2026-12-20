@@ -27,6 +27,7 @@
 #include <uk/assert.h>
 #include <uk/atomic.h>
 #include <uk/lcpu.h>
+#include <uk/plat/smp.h>
 #include <uk/plat/time.h>
 #include <uk/print.h>
 
@@ -42,6 +43,7 @@ static __u64 wall_clock_boot_ns;
 
 /* Used by lib/ukintctlr to signal pending events to the scheduler */
 unsigned long sched_have_pending_events;
+unsigned long hl_async_poll_pending;
 
 /*
  * Try CPUID leaf 0x15: TSC / core-crystal clock ratio.
@@ -214,6 +216,10 @@ void time_block_until(__snsec until)
 
 	while ((now = (__snsec)ukplat_monotonic_clock()) < until) {
 		uk_arch_x86_64_nop();
+		/* An AP may wait on this CPU's TLB acknowledgement before it
+		 * can wake it; interrupts may be off here
+		 */
+		ukplat_smp_poll();
 
 		if (uk_and_relax(&sched_have_pending_events, 0))
 			break;

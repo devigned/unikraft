@@ -23,8 +23,8 @@ config UKPLAT_CPU_MAXCOUNT
 config HAVE_SMP
 	bool
 	default y if UKPLAT_CPU_MAXCOUNT > 1
-	select LIBUKINTCTLR_APIC if (ARCH_X86_64 && UKPLAT_CPU_MAXCOUNT > 1)
-	select LIBUKACPI if ARCH_X86_64
+	select LIBUKINTCTLR_APIC if (ARCH_X86_64 && UKPLAT_CPU_MAXCOUNT > 1 && !PLAT_HYPERLIGHT)
+	select LIBUKACPI if (ARCH_X86_64 && !PLAT_HYPERLIGHT)
 
 # The platform implements <uk/plat/smp.h>: the memory code locks, and
 # synchronises the CPUs' translations, only then.

@@ -72,6 +72,13 @@ config LIBUKPLAT_NATIVE_AUXSP
 config LIBUKPLAT_NATIVE_LCPU
 	bool
 
+# x2APIC IPIs and INIT/SIPI start-up.  A platform that delivers IPIs and
+# starts CPUs through its host (Hyperlight) leaves this off and defines
+# uk_plat_native_except_send_ipi() itself.
+config LIBUKPLAT_NATIVE_X2APIC
+	bool
+	default y if (HAVE_SMP && ARCH_X86_64 && !PLAT_HYPERLIGHT)
+
 config LIBUKPLAT_NATIVE_PAGING
 	bool
 
