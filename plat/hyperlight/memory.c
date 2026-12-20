@@ -40,6 +40,35 @@
 #error "plat/hyperlight needs a boot allocator (LIBUKBOOT_INITALLOC)"
 #endif
 
+/* The host's identity-mapped pages (image, PEB, initrd: GVA == GPA, at most
+ * HL_MAX_GPA) have no VMAs.  The private-copy mmap() takes addresses from
+ * the VMEM base up, so with it no base may reach down into them, nor up
+ * into the scratch alias (upper canonical half on x86-64; top of TTBR0 on
+ * arm64).
+ */
+#if CONFIG_ARCH_ARM_64 && CONFIG_HYPERLIGHT_SMP && CONFIG_LIBUKVMEM
+#if defined(__x86_64__)
+#define HL_VMEM_WINDOW_TOP	0x0000800000000000ULL
+#elif defined(__aarch64__)
+#define HL_VMEM_WINDOW_TOP	(HL_MAX_GVA - HL_MAX_GPA)
+#endif
+#if CONFIG_LIBUKVMEM_DEFAULT_BASE <= HL_MAX_GPA || \
+	CONFIG_LIBUKVMEM_DEFAULT_BASE >= HL_VMEM_WINDOW_TOP
+#error "LIBUKVMEM_DEFAULT_BASE outside Hyperlight's window"
+#endif
+#if defined(CONFIG_LIBUKVMEM_ANON_BASE) && \
+	(CONFIG_LIBUKVMEM_ANON_BASE <= HL_MAX_GPA || \
+	 CONFIG_LIBUKVMEM_ANON_BASE >= HL_VMEM_WINDOW_TOP)
+#error "LIBUKVMEM_ANON_BASE outside Hyperlight's window"
+#endif
+#if CONFIG_ARCH_ARM_64 && CONFIG_HYPERLIGHT_SMP
+__vaddr_t hyperlight_mmap_vaddr_top(void)
+{
+	return (__vaddr_t)hl_scratch_base_gva();
+}
+#endif
+#endif /* SMP private-copy mmap window && CONFIG_LIBUKVMEM */
+
 /*
  * Called by plat/common/memory.c during ukplat_memallocator_set().
  * Hyperlight sets up page tables on the host side before guest entry,

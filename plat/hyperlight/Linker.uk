@@ -5,6 +5,7 @@ endif
 ifeq (arm64,$(CONFIG_UK_ARCH))
 HYPERLIGHT_LDFLAGS-y += -Wl,--entry=_hyperlight_entry
 HYPERLIGHT_LDFLAGS-y += -Wl,-m,aarch64elf
+HYPERLIGHT_LDLIBS-y += -lgcc
 endif
 
 ##
@@ -22,6 +23,12 @@ HYPERLIGHT_DEBUG_IMAGE := $(HYPERLIGHT_IMAGE).dbg
 ##
 HYPERLIGHT_LD_SCRIPT_FLAGS := $(addprefix -Wl$(comma)-dT$(comma), $(UK_PLAT_HYPERLIGHT_DEF_LDS))
 HYPERLIGHT_LD_SCRIPT_FLAGS += $(addprefix -Wl$(comma)-T$(comma), $(HYPERLIGHT_LD_SCRIPT-y) $(EXTRA_LD_SCRIPT-y))
+
+ifeq ($(CONFIG_HYPERLIGHT_SMP)$(CONFIG_ARCH_ARM_64),yy)
+HYPERLIGHT_STRIP_MODE := --strip-debug
+else
+HYPERLIGHT_STRIP_MODE := -s
+endif
 
 ##
 ## Link the debug image (unstripped ELF)
@@ -54,9 +61,9 @@ endif
 ##
 $(HYPERLIGHT_IMAGE): $(HYPERLIGHT_IMAGE).dbg
 	$(call build_cmd,SCSTRIP,,$@,\
-		$(STRIP) -s \
+		$(STRIP) $(HYPERLIGHT_STRIP_MODE) \
 			$(SECT_STRIP_FLAGS) $(SECT_STRIP_FLAGS-y) \
-			$(HYPERLIGHT_STRIPFLAGS) \
+			$(HYPERLIGHT_STRIPFLAGS) $(HYPERLIGHT_STRIPFLAGS-y) \
 			$< -o $@ 2>&1 | \
 			{ $(GREP) -Ev \
 				"Empty loadable segment detected|section.*lma.*adjusted to.*" || \

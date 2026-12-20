@@ -11,23 +11,25 @@
 #include <uk/arch/util.h>
 #include <uk/assert.h>
 #include <uk/event.h>
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT
 #include <uk/intctlr/gic.h>
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT */
 #include <uk/pcpuvar.h>
 #include <uk/plat/config.h>
+#include <uk/plat/smp.h>
+#include <uk/pm.h>
 #include <uk/print.h>
 
 #if CONFIG_ARM64_FEAT_MTE
 #include <arm/arm64/mte.h>
 #endif /* CONFIG_ARM64_FEAT_MTE */
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT
 /* Only SMP uses the GIC here (secondary CPU bring-up and IPIs): a
  * uniprocessor platform need not have one.
  */
 extern struct _gic_dev *gic;
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT */
 
 __uk_pcpuvar __u8 uk_plat_native_except_switch_stack;
 __uk_pcpuvar __uptr uk_plat_native_except_stack_base;
@@ -240,7 +242,7 @@ void uk_plat_native_except_err_handler(struct uk_plat_native_regs *regs,
 	 * but as we can't control that, we place halt outside
 	 * the above conditional.
 	 */
-	uk_arch_arm64_halt();
+	uk_pm_syscrash();
 }
 
 void uk_plat_native_except_irq_handler(struct uk_plat_native_regs *regs)
@@ -259,13 +261,13 @@ void uk_plat_native_except_irq_handler(struct uk_plat_native_regs *regs)
 		UK_CRASH("IRQ event handler returned error: %d\n", rc);
 }
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT
 int uk_plat_native_except_send_ipi(__u64 id, __u32 irq)
 {
 	gic->ops.gic_sgi_gen(irq, id);
 	return 0;
 }
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT */
 
 __uptr uk_plat_native_except_get_except_stack_base(void)
 {
@@ -276,15 +278,17 @@ int uk_plat_native_except_init(void)
 {
 	__uptr except_stack_base;
 	__u32 this_cpu_idx;
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT
 	__u64 this_cpu_id;
 	__u64 boot_cpu_id;
 	int ret;
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT */
 
 	this_cpu_idx = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	UK_ASSERT(this_cpu_idx < ukplat_smp_count() &&
+		  this_cpu_idx < CONFIG_UKPLAT_CPU_MAXCOUNT);
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT
 	this_cpu_id = uk_pcpuvar_current_get(uk_pcpuvar_cpu_id);
 
 	boot_cpu_id = uk_pcpuvar_lval(0, uk_pcpuvar_cpu_id);
@@ -295,7 +299,7 @@ int uk_plat_native_except_init(void)
 		if (unlikely(ret))
 			return ret;
 	}
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP && !CONFIG_PLAT_HYPERLIGHT */
 
 	/* Initialize this cpu's except stack base */
 

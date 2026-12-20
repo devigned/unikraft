@@ -63,7 +63,7 @@ config HYPERLIGHT_RANDOM
 config HYPERLIGHT_SMP
 	bool "Several vCPUs in one address space"
 	default n
-	depends on ARCH_X86_64 && HAVE_SMP
+	depends on (ARCH_X86_64 || ARCH_ARM_64) && HAVE_SMP
 	select UKPLAT_SMP_SYNC
 	help
 	  Run on up to UKPLAT_CPU_MAXCOUNT vCPUs of a Hyperlight SMP

@@ -28,6 +28,25 @@
 	 (0b0 << 5) /* T32, does not matter */ |			\
 	 (0b1101 << 6) /* D, A, I, F, only IRQ's unmasked */)
 
+#if CONFIG_PLAT_HYPERLIGHT
+#define _UK_SYSCALL_PROLOGUE_SAVE_X0_X1					\
+	"msr	sp_el0, x0\n\t"						\
+	"mrs	x0, tpidr_el1\n\t"					\
+	"str	x1, [x0, #8]\n\t"					\
+	"mrs	x1, sp_el0\n\t"						\
+	"str	x1, [x0, #0]\n\t"
+#define _UK_SYSCALL_PROLOGUE_RESTORE_X0_X1				\
+	"mrs	x0, tpidr_el1\n\t"					\
+	"ldp	x0, x1, [x0]\n\t"
+#else /* !CONFIG_PLAT_HYPERLIGHT */
+#define _UK_SYSCALL_PROLOGUE_SAVE_X0_X1					\
+	"msr	tpidrro_el0, x0\n\t"					\
+	"msr	sp_el0, x1\n\t"
+#define _UK_SYSCALL_PROLOGUE_RESTORE_X0_X1				\
+	"mrs	x0, tpidrro_el0\n\t"					\
+	"mrs	x1, sp_el0\n\t"
+#endif /* !CONFIG_PLAT_HYPERLIGHT */
+
 #define UK_SYSCALL_EXECENV_PROLOGUE_DEFINE(pname, fname, x, ...)	\
 	long __used							\
 	pname(UK_ARG_MAPx(x, UK_S_ARG_LONG_MAYBE_UNUSED, __VA_ARGS__));	\
@@ -36,20 +55,7 @@
 		"" STRINGIFY(pname) ":\n\t"				\
 		"/* No IRQ's during register saving please */\n\t"	\
 		"msr	daifset, #2\n\t"				\
-		"/* Use TPIDRRO_EL0 as a scratch register. This\n\t"	\
-		" * should be fine since the applications assume \n\t"	\
-		" * they can't change its value and, therefore, \n\t"	\
-		" * its original value will always be known by us \n\t"	\
-		" * and predictable. Thus, if we ever do decide to \n\t"\
-		" * use it for anything else, we can always just \n\t"	\
-		" * restore to that value afterwards (unless there\n\t"	\
-		" * is a better scratch registers for this job).\n\t"	\
-		" * We are however an EL1 only kernel and, \n\t"	\
-		" * therefore, we do not have an automatically \n\t"	\
-		" * indexed stack switch.\n\t"				\
-		" */\n\t"						\
-		"msr	tpidrro_el0, x0\n\t"				\
-		"msr	sp_el0, x1\n\t"					\
+		_UK_SYSCALL_PROLOGUE_SAVE_X0_X1				\
 		" /* Switch to per-CPU auxiliary stack */\n\t"		\
 		uk_pcpuvar_arm64_ldr("x0", UK_LCPU_AUXSP_SYM, "x1") "\n\t"\
 		"sub	x0, x0, #" STRINGIFY(UKARCH_AUXSPCB_SIZE) "\n\t"\
@@ -64,9 +70,8 @@
 		"sub	sp, sp, x0\n\t"					\
 		"/* Now store old sp w.r.t. `struct uk_lcpu_regs` */\n\t"\
 		"str	x0, [sp, #" STRINGIFY(UK_LCPU_REGS_OFFSETOF_SP) "]\n\t"\
-		"/* Restore x0, x1 from scratch registers */\n\t"\
-		"mrs	x0, tpidrro_el0\n\t"				\
-		"mrs	x1, sp_el0\n\t"				\
+		"/* Restore x0, x1 from scratch registers */\n\t"	\
+		_UK_SYSCALL_PROLOGUE_RESTORE_X0_X1			\
 		"/* Now just store the rest of `struct uk_lcpu_regs` */\n\t"\
 		"stp	x0, x1, [sp, #16 * 0]\n\t"			\
 		"stp	x2, x3, [sp, #16 * 1]\n\t"			\

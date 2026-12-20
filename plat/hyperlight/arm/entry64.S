@@ -114,13 +114,20 @@ ENTRY(_hyperlight_entry)
 	ldr	x9, =HL_MAIR_EL1
 	msr	mair_el1, x9
 
+	mrs	x9, cpacr_el1
+	orr	x9, x9, #(3 << 20)
+	msr	cpacr_el1, x9
+
 	msr	contextidr_el1, xzr
 	isb
 
-	/* Per-CPU data of the only CPU */
+	/* Per-CPU data of CPU 0 */
 	adrp	x9, _uk_pcpuvar_base
 	add	x9, x9, #:lo12:_uk_pcpuvar_base
 	msr	tpidr_el1, x9
+	str	xzr, [x9]
+	adrp	x10, uk_pcpuvar_cpu_idx
+	str	xzr, [x10, #:lo12:uk_pcpuvar_cpu_idx]
 
 	/*
 	 * ---- Pre-fault the boot stack ----------------------------
@@ -200,14 +207,14 @@ ENTRY(hyperlight_dispatch_function)
 1:	bl	hl_dispatch_cpu_state
 2:	bl	hyperlight_dispatch_inner
 
-	/* Halt — port 108 = dispatch complete; x0 = where to come back. */
+	/* Halt — port 108 = dispatch complete; x0 = 0. */
 	mrs	x9, tpidr_el0
 	adrp	x10, hl_halt_tpidr_el0
 	str	x9, [x10, #:lo12:hl_halt_tpidr_el0]
 	mov	x9, sp
 	msr	sp_el0, x9
 	msr	spsel, #0
-	adr	x0, hyperlight_dispatch_function
+	mov	x0, xzr
 	ldr	x9, =HL_HALT_GVA
 	str	x0, [x9]
 3:	b	3b
